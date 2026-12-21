@@ -1,0 +1,1205 @@
+use std::io::Cursor;
+use std::path::Path;
+use std::time::Instant;
+
+use image::codecs::gif::GifDecoder;
+use image::{AnimationDecoder, ImageFormat, ImageReader};
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppRGBA, IWICImagingFactory,
+    WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+};
+use windows::Win32::UI::Shell::SHCreateMemStream;
+
+use crate::archive::MemoryArchive;
+use crate::color_exif::{apply_icc_to_srgb_rgba, apply_orientation, extract_exif, extract_jpeg_icc, ExifSummary};
+use crate::fs_unlock::{is_supported_archive_ext, read_bytes_unlocked};
+
+#[derive(Debug, Clone)]
+pub struct DecodedFrame {
+    pub width: u32,
+    pub height: u32,
+    /// Straight-alpha RGBA8 pixels (`width * height * 4` bytes).
+    pub rgba: Vec<u8>,
+    /// Delay in milliseconds for animated formats (0 for static single-frame images).
+    pub delay_ms: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct DecodedImage {
+    pub width: u32,
+    pub height: u32,
+    pub frames: Vec<DecodedFrame>,
+    pub format_name: String,
+    pub color_info: String,
+    pub exif: ExifSummary,
+    pub source_bytes: usize,
+    pub decode_ms: f64,
+}
+
+impl DecodedImage {
+    pub fn is_animated(&self) -> bool {
+        self.frames.len() > 1
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecodeOptions {
+    pub enable_icc: bool,
+    pub enable_exif_orient: bool,
+}
+
+impl Default for DecodeOptions {
+    fn default() -> Self {
+        Self {
+            enable_icc: true,
+            enable_exif_orient: true,
+        }
+    }
+}
+
+/// Read file with zero lock (`FILE_SHARE_READ | WRITE | DELETE`) and decode 100% original pixels.
+pub fn decode_file_unlocked(path: &Path) -> Result<DecodedImage, String> {
+    decode_file_unlocked_with_opts(path, DecodeOptions::default())
+}
+
+/// Read file with zero lock and explicit ICC / EXIF orientation options.
+pub fn decode_file_unlocked_with_opts(path: &Path, opts: DecodeOptions) -> Result<DecodedImage, String> {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    if let Some(ref e) = ext {
+        if is_supported_archive_ext(e) {
+            let arc = MemoryArchive::open_unlocked(path).map_err(|err| format!("读取压缩包失败: {err}"))?;
+            if arc.is_empty() {
+                return Err("压缩包内未找到支持的图片".to_string());
+            }
+            let (entry_name, entry_bytes) = arc
+                .read_entry(0)
+                .map_err(|err| format!("解压封面失败: {err}"))?;
+            let entry_ext = Path::new(&entry_name)
+                .extension()
+                .and_then(|s| s.to_str());
+            return decode_bytes_with_opts(&entry_bytes, entry_ext, None, opts);
+        }
+    }
+    let bytes = read_bytes_unlocked(path).map_err(|e| format!("读取文件失败: {e}"))?;
+    decode_bytes_with_opts(&bytes, ext.as_deref(), None, opts)
+}
+
+/// Unified high-fidelity in-memory image decoder (40+ formats, zero file handle held).
+pub fn decode_bytes(
+    bytes: &[u8],
+    ext_hint: Option<&str>,
+    svg_target_max_edge: Option<u32>,
+) -> Result<DecodedImage, String> {
+    decode_bytes_with_opts(bytes, ext_hint, svg_target_max_edge, DecodeOptions::default())
+}
+
+pub fn decode_bytes_with_opts(
+    bytes: &[u8],
+    ext_hint: Option<&str>,
+    svg_target_max_edge: Option<u32>,
+    opts: DecodeOptions,
+) -> Result<DecodedImage, String> {
+    let start = Instant::now();
+    let ext = ext_hint.map(|s| s.to_ascii_lowercase());
+    let ext_ref = ext.as_deref().unwrap_or("");
+
+    // 0. ZIP / CBZ archive cover (when passed directly as in-memory archive bytes)
+    if (ext_ref == "cbz" || ext_ref == "zip")
+        || (bytes.len() >= 4 && &bytes[..4] == b"PK\x03\x04")
+    {
+        if let Ok(arc) = MemoryArchive::from_bytes(bytes.to_vec()) {
+            if !arc.is_empty() {
+                if let Ok((name, entry_bytes)) = arc.read_entry(0) {
+                    let e = Path::new(&name).extension().and_then(|s| s.to_str());
+                    return decode_bytes_with_opts(&entry_bytes, e, svg_target_max_edge, opts);
+                }
+            }
+        }
+    }
+
+    // 1. SVG / SVGZ vector graphics
+    if ext_ref == "svg" || ext_ref == "svgz" || looks_like_svg(bytes) {
+        if let Ok(mut img) = decode_svg(bytes, svg_target_max_edge) {
+            img.source_bytes = bytes.len();
+            img.decode_ms = start.elapsed().as_secs_f64() * 1000.0;
+            return Ok(img);
+        }
+    }
+
+    // 2. JPEG XL (.jxl)
+    if ext_ref == "jxl" || looks_like_jxl(bytes) {
+        if let Ok(mut img) = decode_jxl(bytes, opts) {
+            img.source_bytes = bytes.len();
+            img.decode_ms = start.elapsed().as_secs_f64() * 1000.0;
+            return Ok(img);
+        }
+    }
+
+    // 3. Photoshop PSD / PSB merged composite layer
+    if ext_ref == "psd" || ext_ref == "psb" || (bytes.len() >= 4 && &bytes[..4] == b"8BPS") {
+        if let Ok(mut img) = decode_psd(bytes) {
+            img.source_bytes = bytes.len();
+            img.decode_ms = start.elapsed().as_secs_f64() * 1000.0;
+            return Ok(img);
+        }
+    }
+
+    // 4. Animated GIF
+    if ext_ref == "gif" || (bytes.len() >= 6 && (&bytes[..6] == b"GIF89a" || &bytes[..6] == b"GIF87a")) {
+        if let Ok(mut img) = decode_gif(bytes) {
+            img.source_bytes = bytes.len();
+            img.decode_ms = start.elapsed().as_secs_f64() * 1000.0;
+            return Ok(img);
+        }
+    }
+
+    // 5. PNG / APNG (with exact iCCP ICC profile + APNG frame composition)
+    if ext_ref == "png" || ext_ref == "apng" || (bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n") {
+        if let Ok(mut img) = decode_png_or_apng(bytes, opts) {
+            img.source_bytes = bytes.len();
+            img.decode_ms = start.elapsed().as_secs_f64() * 1000.0;
+            return Ok(img);
+        }
+    }
+
+    // 6. WebP (static & animated)
+    if ext_ref == "webp" || (bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP") {
+        if let Ok(mut img) = decode_webp(bytes, opts) {
+            img.source_bytes = bytes.len();
+            img.decode_ms = start.elapsed().as_secs_f64() * 1000.0;
+            return Ok(img);
+        }
+    }
+
+    // 7. Camera RAW fast full-size embedded JPEG preview extractor
+    if matches!(
+        ext_ref,
+        "cr2" | "cr3" | "nef" | "arw" | "dng" | "raf" | "orf" | "rw2" | "pef" | "srw"
+    ) {
+        if let Some(mut img) = decode_raw_embedded_preview(bytes, ext_ref, opts) {
+            img.source_bytes = bytes.len();
+            img.decode_ms = start.elapsed().as_secs_f64() * 1000.0;
+            return Ok(img);
+        }
+    }
+
+    // 8. Standard `image` crate formats (JPEG, BMP, ICO, TIFF, TGA, DDS, EXR, HDR, QOI, PNM, Farbfeld)
+    if let Ok(mut img) = decode_via_image_crate(bytes, ext_ref, opts) {
+        img.source_bytes = bytes.len();
+        img.decode_ms = start.elapsed().as_secs_f64() * 1000.0;
+        return Ok(img);
+    }
+
+    // 9. Windows 11 WIC memory-stream fallback (HEIC, HEIF, AVIF, JXR, WDP, installed RAW codecs)
+    if let Ok(mut img) = decode_via_wic_memstream(bytes, ext_ref, opts) {
+        img.source_bytes = bytes.len();
+        img.decode_ms = start.elapsed().as_secs_f64() * 1000.0;
+        return Ok(img);
+    }
+
+    Err(format!(
+        "不支持或无法解码该图片格式 (ext={})",
+        if ext_ref.is_empty() { "unknown" } else { ext_ref }
+    ))
+}
+
+fn looks_like_svg(bytes: &[u8]) -> bool {
+    let head_len = bytes.len().min(512);
+    if let Ok(s) = std::str::from_utf8(&bytes[..head_len]) {
+        let lower = s.to_ascii_lowercase();
+        lower.contains("<svg")
+    } else {
+        false
+    }
+}
+
+fn looks_like_jxl(bytes: &[u8]) -> bool {
+    // Codestream signature FF 0A or ISO-BMFF JXL container signature
+    (bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0x0A)
+        || (bytes.len() >= 12
+            && bytes[..12] == [0x00, 0x00, 0x00, 0x0C, b'J', b'X', b'L', b' ', 0x0D, 0x0A, 0x87, 0x0A])
+}
+
+fn decode_svg(bytes: &[u8], target_max_edge: Option<u32>) -> Result<DecodedImage, String> {
+    let opt = resvg::usvg::Options::default();
+    let tree = resvg::usvg::Tree::from_data(bytes, &opt).map_err(|e| format!("SVG 解析失败: {e}"))?;
+    let size = tree.size();
+    let src_w = size.width().max(1.0);
+    let src_h = size.height().max(1.0);
+
+    let max_edge = target_max_edge.unwrap_or(2048) as f32;
+    let scale = if let Some(t) = target_max_edge {
+        (t as f32 / src_w.max(src_h)).min(4.0)
+    } else if src_w.max(src_h) < 1024.0 {
+        (1024.0 / src_w.max(src_h)).min(4.0)
+    } else if src_w.max(src_h) > max_edge {
+        max_edge / src_w.max(src_h)
+    } else {
+        1.0
+    };
+
+    let dst_w = (src_w * scale).round().clamp(1.0, 8192.0) as u32;
+    let dst_h = (src_h * scale).round().clamp(1.0, 8192.0) as u32;
+
+    let mut pixmap =
+        resvg::tiny_skia::Pixmap::new(dst_w, dst_h).ok_or_else(|| "SVG 画布分配失败".to_string())?;
+    let sx = dst_w as f32 / src_w;
+    let sy = dst_h as f32 / src_h;
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::from_scale(sx, sy),
+        &mut pixmap.as_mut(),
+    );
+
+    // Un-premultiply RGBA from tiny_skia
+    let mut rgba = pixmap.take();
+    for px in rgba.chunks_exact_mut(4) {
+        let a = px[3] as u32;
+        if a > 0 && a < 255 {
+            px[0] = ((px[0] as u32 * 255 + a / 2) / a).min(255) as u8;
+            px[1] = ((px[1] as u32 * 255 + a / 2) / a).min(255) as u8;
+            px[2] = ((px[2] as u32 * 255 + a / 2) / a).min(255) as u8;
+        }
+    }
+
+    Ok(DecodedImage {
+        width: dst_w,
+        height: dst_h,
+        frames: vec![DecodedFrame {
+            width: dst_w,
+            height: dst_h,
+            rgba,
+            delay_ms: 0,
+        }],
+        format_name: "SVG".to_string(),
+        color_info: "sRGB Vector".to_string(),
+        exif: ExifSummary::default(),
+        source_bytes: 0,
+        decode_ms: 0.0,
+    })
+}
+
+fn decode_jxl(bytes: &[u8], opts: DecodeOptions) -> Result<DecodedImage, String> {
+    let image = jxl_oxide::JxlImage::builder()
+        .read(Cursor::new(bytes))
+        .map_err(|e| format!("JXL 解析失败: {e}"))?;
+    let render = image
+        .render_frame(0)
+        .map_err(|e| format!("JXL 渲染失败: {e}"))?;
+    let fb = render.image_all_channels();
+    let w = fb.width() as u32;
+    let h = fb.height() as u32;
+    let ch = fb.channels();
+    let buf = fb.buf();
+    let mut rgba = vec![255u8; (w as usize) * (h as usize) * 4];
+
+    for i in 0..(w as usize * h as usize) {
+        let base = i * ch;
+        let dst = i * 4;
+        match ch {
+            1 => {
+                let v = float_to_u8(buf[base]);
+                rgba[dst] = v;
+                rgba[dst + 1] = v;
+                rgba[dst + 2] = v;
+                rgba[dst + 3] = 255;
+            }
+            2 => {
+                let v = float_to_u8(buf[base]);
+                rgba[dst] = v;
+                rgba[dst + 1] = v;
+                rgba[dst + 2] = v;
+                rgba[dst + 3] = float_to_u8(buf[base + 1]);
+            }
+            3 => {
+                rgba[dst] = float_to_u8(buf[base]);
+                rgba[dst + 1] = float_to_u8(buf[base + 1]);
+                rgba[dst + 2] = float_to_u8(buf[base + 2]);
+                rgba[dst + 3] = 255;
+            }
+            _ => {
+                rgba[dst] = float_to_u8(buf[base]);
+                rgba[dst + 1] = float_to_u8(buf[base + 1]);
+                rgba[dst + 2] = float_to_u8(buf[base + 2]);
+                rgba[dst + 3] = float_to_u8(buf[base + 3]);
+            }
+        }
+    }
+
+    let mut color_info = "sRGB".to_string();
+    let icc = image.rendered_icc();
+    if opts.enable_icc && !icc.is_empty() {
+        if let Some(lbl) = apply_icc_to_srgb_rgba(&mut rgba, &icc) {
+            color_info = lbl;
+        }
+    }
+
+    Ok(DecodedImage {
+        width: w,
+        height: h,
+        frames: vec![DecodedFrame {
+            width: w,
+            height: h,
+            rgba,
+            delay_ms: 0,
+        }],
+        format_name: "JPEG XL".to_string(),
+        color_info,
+        exif: ExifSummary::default(),
+        source_bytes: 0,
+        decode_ms: 0.0,
+    })
+}
+
+#[inline]
+fn float_to_u8(v: f32) -> u8 {
+    (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+}
+
+#[inline]
+fn linear_to_srgb_u8(v: f32) -> u8 {
+    let c = v.clamp(0.0, 1.0);
+    let s = if c <= 0.0031308 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    };
+    (s.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+}
+
+fn decode_gif(bytes: &[u8]) -> Result<DecodedImage, String> {
+    let decoder = GifDecoder::new(Cursor::new(bytes)).map_err(|e| format!("GIF 解码失败: {e}"))?;
+    let raw_frames = decoder
+        .into_frames()
+        .collect_frames()
+        .map_err(|e| format!("GIF 帧解码失败: {e}"))?;
+    if raw_frames.is_empty() {
+        return Err("GIF 无有效帧".to_string());
+    }
+    let mut frames = Vec::with_capacity(raw_frames.len());
+    let mut width = 0;
+    let mut height = 0;
+    for f in raw_frames {
+        let (num, den) = f.delay().numer_denom_ms();
+        let ms = if den == 0 { 100 } else { num / den };
+        let delay_ms = if ms < 10 { 100 } else { ms };
+        let img = f.into_buffer();
+        width = img.width();
+        height = img.height();
+        frames.push(DecodedFrame {
+            width,
+            height,
+            rgba: img.into_raw(),
+            delay_ms,
+        });
+    }
+    if frames.len() == 1 {
+        frames[0].delay_ms = 0;
+    }
+    Ok(DecodedImage {
+        width,
+        height,
+        frames,
+        format_name: "GIF".to_string(),
+        color_info: "sRGB".to_string(),
+        exif: ExifSummary::default(),
+        source_bytes: 0,
+        decode_ms: 0.0,
+    })
+}
+
+fn decode_png_or_apng(bytes: &[u8], opts: DecodeOptions) -> Result<DecodedImage, String> {
+    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().map_err(|e| format!("PNG 解析失败: {e}"))?;
+    let info = reader.info();
+    let width = info.width;
+    let height = info.height;
+    let icc_profile = info.icc_profile.as_ref().map(|c| c.to_vec());
+    let anim_ctl = info.animation_control;
+
+    let mut color_info = "sRGB".to_string();
+
+    if let Some(actl) = anim_ctl {
+        if actl.num_frames > 1 {
+            let mut canvas = vec![0u8; (width as usize) * (height as usize) * 4];
+            let mut frames = Vec::with_capacity(actl.num_frames as usize);
+            let mut buf = vec![0u8; reader.output_buffer_size()];
+
+            for _ in 0..actl.num_frames {
+                let fctl = reader.info().frame_control;
+                let out_info = match reader.next_frame(&mut buf) {
+                    Ok(i) => i,
+                    Err(_) => break,
+                };
+                let frame_rgba = convert_png_raw_to_rgba(
+                    &buf[..out_info.buffer_size()],
+                    out_info.width,
+                    out_info.height,
+                    out_info.color_type,
+                );
+                let (fx, fy, fw, fh, delay_ms, dispose, blend) = if let Some(fc) = fctl {
+                    let den = if fc.delay_den == 0 { 100 } else { fc.delay_den };
+                    let ms = ((fc.delay_num as u32) * 1000 / (den as u32)).max(16);
+                    (
+                        fc.x_offset,
+                        fc.y_offset,
+                        fc.width,
+                        fc.height,
+                        ms,
+                        fc.dispose_op,
+                        fc.blend_op,
+                    )
+                } else {
+                    (
+                        0,
+                        0,
+                        out_info.width,
+                        out_info.height,
+                        100,
+                        png::DisposeOp::None,
+                        png::BlendOp::Source,
+                    )
+                };
+
+                let prev_canvas = if dispose == png::DisposeOp::Previous {
+                    Some(canvas.clone())
+                } else {
+                    None
+                };
+
+                blit_subframe(
+                    &mut canvas,
+                    width,
+                    height,
+                    &frame_rgba,
+                    fx,
+                    fy,
+                    fw,
+                    fh,
+                    blend == png::BlendOp::Over,
+                );
+
+                let mut snap = canvas.clone();
+                if opts.enable_icc {
+                    if let Some(ref icc) = icc_profile {
+                        if let Some(lbl) = apply_icc_to_srgb_rgba(&mut snap, icc) {
+                            color_info = lbl;
+                        }
+                    }
+                }
+                frames.push(DecodedFrame {
+                    width,
+                    height,
+                    rgba: snap,
+                    delay_ms,
+                });
+
+                match dispose {
+                    png::DisposeOp::None => {}
+                    png::DisposeOp::Background => clear_rect(&mut canvas, width, height, fx, fy, fw, fh),
+                    png::DisposeOp::Previous => {
+                        if let Some(prev) = prev_canvas {
+                            canvas = prev;
+                        }
+                    }
+                }
+            }
+
+            if !frames.is_empty() {
+                return Ok(DecodedImage {
+                    width,
+                    height,
+                    frames,
+                    format_name: "APNG".to_string(),
+                    color_info,
+                    exif: ExifSummary::default(),
+                    source_bytes: 0,
+                    decode_ms: 0.0,
+                });
+            }
+        }
+    }
+
+    // Static PNG
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let out_info = reader.next_frame(&mut buf).map_err(|e| format!("PNG 帧读取失败: {e}"))?;
+    let mut rgba = convert_png_raw_to_rgba(
+        &buf[..out_info.buffer_size()],
+        out_info.width,
+        out_info.height,
+        out_info.color_type,
+    );
+    if opts.enable_icc {
+        if let Some(ref icc) = icc_profile {
+            if let Some(lbl) = apply_icc_to_srgb_rgba(&mut rgba, icc) {
+                color_info = lbl;
+            }
+        }
+    }
+    let exif = extract_exif(bytes);
+    let (rgba, w, h) = if opts.enable_exif_orient {
+        apply_orientation(rgba, out_info.width, out_info.height, exif.orientation)
+    } else {
+        (rgba, out_info.width, out_info.height)
+    };
+    Ok(DecodedImage {
+        width: w,
+        height: h,
+        frames: vec![DecodedFrame {
+            width: w,
+            height: h,
+            rgba,
+            delay_ms: 0,
+        }],
+        format_name: "PNG".to_string(),
+        color_info,
+        exif,
+        source_bytes: 0,
+        decode_ms: 0.0,
+    })
+}
+
+fn convert_png_raw_to_rgba(raw: &[u8], w: u32, h: u32, color_type: png::ColorType) -> Vec<u8> {
+    let count = (w as usize) * (h as usize);
+    match color_type {
+        png::ColorType::Rgba => raw[..count * 4].to_vec(),
+        png::ColorType::Rgb => {
+            let mut out = vec![255u8; count * 4];
+            for i in 0..count {
+                out[i * 4] = raw[i * 3];
+                out[i * 4 + 1] = raw[i * 3 + 1];
+                out[i * 4 + 2] = raw[i * 3 + 2];
+            }
+            out
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let mut out = vec![255u8; count * 4];
+            for i in 0..count {
+                let g = raw[i * 2];
+                out[i * 4] = g;
+                out[i * 4 + 1] = g;
+                out[i * 4 + 2] = g;
+                out[i * 4 + 3] = raw[i * 2 + 1];
+            }
+            out
+        }
+        png::ColorType::Grayscale => {
+            let mut out = vec![255u8; count * 4];
+            for i in 0..count {
+                let g = raw[i];
+                out[i * 4] = g;
+                out[i * 4 + 1] = g;
+                out[i * 4 + 2] = g;
+            }
+            out
+        }
+        png::ColorType::Indexed => raw.to_vec(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blit_subframe(
+    canvas: &mut [u8],
+    cw: u32,
+    ch: u32,
+    sub: &[u8],
+    fx: u32,
+    fy: u32,
+    fw: u32,
+    fh: u32,
+    alpha_over: bool,
+) {
+    for y in 0..fh {
+        let dy = fy + y;
+        if dy >= ch {
+            break;
+        }
+        for x in 0..fw {
+            let dx = fx + x;
+            if dx >= cw {
+                break;
+            }
+            let si = ((y * fw + x) as usize) * 4;
+            let di = ((dy * cw + dx) as usize) * 4;
+            if !alpha_over {
+                canvas[di..di + 4].copy_from_slice(&sub[si..si + 4]);
+            } else {
+                let sa = sub[si + 3] as u32;
+                if sa == 255 {
+                    canvas[di..di + 4].copy_from_slice(&sub[si..si + 4]);
+                } else if sa > 0 {
+                    let da = canvas[di + 3] as u32;
+                    let inv_sa = 255 - sa;
+                    let out_a = sa + (da * inv_sa + 127) / 255;
+                    if out_a > 0 {
+                        for c in 0..3 {
+                            let sc = sub[si + c] as u32;
+                            let dc = canvas[di + c] as u32;
+                            let num = sc * sa * 255 + dc * da * inv_sa;
+                            canvas[di + c] = ((num + out_a * 127) / (out_a * 255)).min(255) as u8;
+                        }
+                        canvas[di + 3] = out_a.min(255) as u8;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn clear_rect(canvas: &mut [u8], cw: u32, ch: u32, fx: u32, fy: u32, fw: u32, fh: u32) {
+    for y in 0..fh {
+        let dy = fy + y;
+        if dy >= ch {
+            break;
+        }
+        for x in 0..fw {
+            let dx = fx + x;
+            if dx >= cw {
+                break;
+            }
+            let di = ((dy * cw + dx) as usize) * 4;
+            canvas[di..di + 4].fill(0);
+        }
+    }
+}
+
+fn decode_webp(bytes: &[u8], opts: DecodeOptions) -> Result<DecodedImage, String> {
+    let mut decoder =
+        image_webp::WebPDecoder::new(Cursor::new(bytes)).map_err(|e| format!("WebP 解析失败: {e}"))?;
+    let (w, h) = decoder.dimensions();
+    let has_alpha = decoder.has_alpha();
+    let icc = decoder.icc_profile().ok().flatten();
+    let mut color_info = "sRGB".to_string();
+
+    if decoder.is_animated() {
+        let num_frames = decoder.num_frames();
+        let mut frames = Vec::with_capacity(num_frames as usize);
+        let bpp = if has_alpha { 4 } else { 3 };
+        let mut raw = vec![0u8; (w as usize) * (h as usize) * bpp];
+        for _ in 0..num_frames {
+            let delay = match decoder.read_frame(&mut raw) {
+                Ok(d) => d,
+                Err(_) => break,
+            };
+            let mut rgba = if has_alpha {
+                raw.clone()
+            } else {
+                rgb_to_rgba(&raw, w, h)
+            };
+            if opts.enable_icc {
+                if let Some(ref icc_bytes) = icc {
+                    if let Some(lbl) = apply_icc_to_srgb_rgba(&mut rgba, icc_bytes) {
+                        color_info = lbl;
+                    }
+                }
+            }
+            frames.push(DecodedFrame {
+                width: w,
+                height: h,
+                rgba,
+                delay_ms: if delay < 10 { 100 } else { delay },
+            });
+        }
+        if !frames.is_empty() {
+            return Ok(DecodedImage {
+                width: w,
+                height: h,
+                frames,
+                format_name: "WebP (Anim)".to_string(),
+                color_info,
+                exif: ExifSummary::default(),
+                source_bytes: 0,
+                decode_ms: 0.0,
+            });
+        }
+    }
+
+    let bpp = if has_alpha { 4 } else { 3 };
+    let mut raw = vec![0u8; (w as usize) * (h as usize) * bpp];
+    decoder
+        .read_image(&mut raw)
+        .map_err(|e| format!("WebP 像素解码失败: {e}"))?;
+    let mut rgba = if has_alpha {
+        raw
+    } else {
+        rgb_to_rgba(&raw, w, h)
+    };
+    if opts.enable_icc {
+        if let Some(ref icc_bytes) = icc {
+            if let Some(lbl) = apply_icc_to_srgb_rgba(&mut rgba, icc_bytes) {
+                color_info = lbl;
+            }
+        }
+    }
+    let exif = extract_exif(bytes);
+    let (rgba, w, h) = if opts.enable_exif_orient {
+        apply_orientation(rgba, w, h, exif.orientation)
+    } else {
+        (rgba, w, h)
+    };
+    Ok(DecodedImage {
+        width: w,
+        height: h,
+        frames: vec![DecodedFrame {
+            width: w,
+            height: h,
+            rgba,
+            delay_ms: 0,
+        }],
+        format_name: "WebP".to_string(),
+        color_info,
+        exif,
+        source_bytes: 0,
+        decode_ms: 0.0,
+    })
+}
+
+fn rgb_to_rgba(rgb: &[u8], w: u32, h: u32) -> Vec<u8> {
+    let count = (w as usize) * (h as usize);
+    let mut out = vec![255u8; count * 4];
+    for i in 0..count {
+        out[i * 4] = rgb[i * 3];
+        out[i * 4 + 1] = rgb[i * 3 + 1];
+        out[i * 4 + 2] = rgb[i * 3 + 2];
+    }
+    out
+}
+
+/// Fast pure-Rust Photoshop PSD/PSB merged composite-layer decoder (Raw & PackBits RLE, 8/16-bit RGB/Gray/CMYK).
+fn decode_psd(bytes: &[u8]) -> Result<DecodedImage, String> {
+    if bytes.len() < 26 || &bytes[..4] != b"8BPS" {
+        return Err("无效 PSD 文件头".to_string());
+    }
+    let version = u16::from_be_bytes([bytes[4], bytes[5]]);
+    if version != 1 && version != 2 {
+        return Err(format!("不支持的 PSD 版本: {version}"));
+    }
+    let is_psb = version == 2;
+    let channels = u16::from_be_bytes([bytes[12], bytes[13]]) as usize;
+    let height = u32::from_be_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]) as usize;
+    let width = u32::from_be_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]) as usize;
+    let depth = u16::from_be_bytes([bytes[22], bytes[23]]);
+    let color_mode = u16::from_be_bytes([bytes[24], bytes[25]]);
+
+    if width == 0 || height == 0 || channels == 0 || (depth != 8 && depth != 16) {
+        return Err("不支持的 PSD 像素参数".to_string());
+    }
+
+    let mut pos = 26usize;
+    // Skip Color Mode Data
+    if pos + 4 > bytes.len() {
+        return Err("PSD ColorMode 截断".into());
+    }
+    let cm_len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+    pos = pos.checked_add(4 + cm_len).ok_or("PSD 偏移溢出")?;
+
+    // Skip Image Resources
+    if pos + 4 > bytes.len() {
+        return Err("PSD ImageResources 截断".into());
+    }
+    let ir_len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+    pos = pos.checked_add(4 + ir_len).ok_or("PSD 偏移溢出")?;
+
+    // Skip Layer and Mask Info
+    let lm_len = if is_psb {
+        if pos + 8 > bytes.len() {
+            return Err("PSB LayerInfo 截断".into());
+        }
+        let v = u64::from_be_bytes(bytes[pos..pos + 8].try_into().unwrap()) as usize;
+        pos += 8;
+        v
+    } else {
+        if pos + 4 > bytes.len() {
+            return Err("PSD LayerInfo 截断".into());
+        }
+        let v = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        v
+    };
+    pos = pos.checked_add(lm_len).ok_or("PSD LayerInfo 溢出")?;
+
+    // Image Data Section
+    if pos + 2 > bytes.len() {
+        return Err("PSD 缺少合成图像数据".into());
+    }
+    let compression = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]);
+    pos += 2;
+
+    let bytes_per_sample = (depth / 8) as usize;
+    let row_bytes = width * bytes_per_sample;
+    let plane_bytes = row_bytes * height;
+    let needed_planes = channels.min(4);
+    let mut planes = vec![vec![0u8; plane_bytes]; needed_planes];
+
+    match compression {
+        0 => {
+            // Raw uncompressed planar data
+            for plane in planes.iter_mut() {
+                if pos + plane_bytes > bytes.len() {
+                    return Err("PSD Raw 像素数据截断".into());
+                }
+                plane.copy_from_slice(&bytes[pos..pos + plane_bytes]);
+                pos += plane_bytes;
+            }
+        }
+        1 => {
+            // PackBits RLE
+            let count_entry_size = if is_psb { 4 } else { 2 };
+            let total_rows = channels * height;
+            let table_bytes = total_rows * count_entry_size;
+            if pos + table_bytes > bytes.len() {
+                return Err("PSD RLE 行表截断".into());
+            }
+            let mut row_counts = Vec::with_capacity(total_rows);
+            for i in 0..total_rows {
+                let off = pos + i * count_entry_size;
+                let rc = if is_psb {
+                    u32::from_be_bytes(bytes[off..off + 4].try_into().unwrap()) as usize
+                } else {
+                    u16::from_be_bytes(bytes[off..off + 2].try_into().unwrap()) as usize
+                };
+                row_counts.push(rc);
+            }
+            pos += table_bytes;
+
+            for ch in 0..channels {
+                for row in 0..height {
+                    let rc = row_counts[ch * height + row];
+                    if pos + rc > bytes.len() {
+                        return Err("PSD RLE 数据截断".into());
+                    }
+                    let src = &bytes[pos..pos + rc];
+                    pos += rc;
+                    if ch < needed_planes {
+                        let dst = &mut planes[ch][row * row_bytes..(row + 1) * row_bytes];
+                        decode_packbits(src, dst);
+                    }
+                }
+            }
+        }
+        _ => return Err(format!("不支持的 PSD 压缩方式: {compression}")),
+    }
+
+    let sample_u8 = |ch: usize, idx: usize| -> u8 {
+        if depth == 8 {
+            planes[ch][idx]
+        } else {
+            // Big-endian 16-bit: MSB is byte 0
+            planes[ch][idx * 2]
+        }
+    };
+
+    let count = width * height;
+    let mut rgba = vec![255u8; count * 4];
+    match color_mode {
+        1 => {
+            // Grayscale
+            let has_alpha = needed_planes >= 2;
+            for i in 0..count {
+                let g = sample_u8(0, i);
+                rgba[i * 4] = g;
+                rgba[i * 4 + 1] = g;
+                rgba[i * 4 + 2] = g;
+                if has_alpha {
+                    rgba[i * 4 + 3] = sample_u8(1, i);
+                }
+            }
+        }
+        3 => {
+            // RGB
+            if needed_planes < 3 {
+                return Err("PSD RGB 通道不足".into());
+            }
+            let has_alpha = needed_planes >= 4;
+            for i in 0..count {
+                rgba[i * 4] = sample_u8(0, i);
+                rgba[i * 4 + 1] = sample_u8(1, i);
+                rgba[i * 4 + 2] = sample_u8(2, i);
+                if has_alpha {
+                    rgba[i * 4 + 3] = sample_u8(3, i);
+                }
+            }
+        }
+        4 => {
+            // CMYK (inverted in PSD: 255 = 0% ink)
+            if needed_planes < 4 {
+                return Err("PSD CMYK 通道不足".into());
+            }
+            for i in 0..count {
+                let c = sample_u8(0, i) as u32;
+                let m = sample_u8(1, i) as u32;
+                let y = sample_u8(2, i) as u32;
+                let k = sample_u8(3, i) as u32;
+                rgba[i * 4] = ((c * k + 127) / 255) as u8;
+                rgba[i * 4 + 1] = ((m * k + 127) / 255) as u8;
+                rgba[i * 4 + 2] = ((y * k + 127) / 255) as u8;
+                rgba[i * 4 + 3] = 255;
+            }
+        }
+        _ => return Err(format!("暂不支持的 PSD 色彩模式: {color_mode}")),
+    }
+
+    Ok(DecodedImage {
+        width: width as u32,
+        height: height as u32,
+        frames: vec![DecodedFrame {
+            width: width as u32,
+            height: height as u32,
+            rgba,
+            delay_ms: 0,
+        }],
+        format_name: if is_psb { "PSB" } else { "PSD" }.to_string(),
+        color_info: format!("{depth}-bit Composite"),
+        exif: ExifSummary::default(),
+        source_bytes: 0,
+        decode_ms: 0.0,
+    })
+}
+
+fn decode_packbits(src: &[u8], dst: &mut [u8]) {
+    let mut si = 0usize;
+    let mut di = 0usize;
+    while si < src.len() && di < dst.len() {
+        let n = src[si] as i8;
+        si += 1;
+        if n >= 0 {
+            let count = (n as usize + 1).min(src.len() - si).min(dst.len() - di);
+            dst[di..di + count].copy_from_slice(&src[si..si + count]);
+            si += count;
+            di += count;
+        } else if n != -128 {
+            if si >= src.len() {
+                break;
+            }
+            let val = src[si];
+            si += 1;
+            let count = ((-n as isize + 1) as usize).min(dst.len() - di);
+            dst[di..di + count].fill(val);
+            di += count;
+        }
+    }
+}
+
+/// Fast Camera RAW full-size embedded JPEG preview extractor.
+fn decode_raw_embedded_preview(bytes: &[u8], ext: &str, opts: DecodeOptions) -> Option<DecodedImage> {
+    let mut best_slice: Option<&[u8]> = None;
+    let mut i = 0usize;
+    while i + 4 < bytes.len() {
+        if bytes[i] == 0xFF && bytes[i + 1] == 0xD8 && bytes[i + 2] == 0xFF {
+            // Find matching EOI (FF D9) up to reasonable limit
+            if let Some(end_rel) = find_jpeg_eoi(&bytes[i..]) {
+                if end_rel > 8192 {
+                    let cand = &bytes[i..i + end_rel];
+                    if best_slice.map(|b| cand.len() > b.len()).unwrap_or(true) {
+                        best_slice = Some(cand);
+                    }
+                    i += end_rel;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let jpeg_bytes = best_slice?;
+    let mut decoded = decode_via_image_crate(jpeg_bytes, "jpg", opts).ok()?;
+    let raw_exif = extract_exif(bytes);
+    if opts.enable_exif_orient && raw_exif.orientation != 1 && decoded.exif.orientation == 1 {
+        let f = &mut decoded.frames[0];
+        let (rot, nw, nh) = apply_orientation(
+            std::mem::take(&mut f.rgba),
+            f.width,
+            f.height,
+            raw_exif.orientation,
+        );
+        f.rgba = rot;
+        f.width = nw;
+        f.height = nh;
+        decoded.width = nw;
+        decoded.height = nh;
+    }
+    if decoded.exif.camera.is_none() {
+        decoded.exif = raw_exif;
+    }
+    decoded.format_name = format!("RAW ({})", ext.to_ascii_uppercase());
+    Some(decoded)
+}
+
+fn find_jpeg_eoi(slice: &[u8]) -> Option<usize> {
+    let mut i = 2usize;
+    while i + 1 < slice.len() {
+        if slice[i] == 0xFF && slice[i + 1] == 0xD9 {
+            return Some(i + 2);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn decode_via_image_crate(bytes: &[u8], ext: &str, opts: DecodeOptions) -> Result<DecodedImage, String> {
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("读取格式头失败: {e}"))?;
+    if reader.format().is_none() {
+        if let Some(fmt) = ImageFormat::from_extension(ext) {
+            reader.set_format(fmt);
+        }
+    }
+    let format = reader.format();
+    let format_name = match format {
+        Some(ImageFormat::Jpeg) => "JPEG",
+        Some(ImageFormat::Png) => "PNG",
+        Some(ImageFormat::Gif) => "GIF",
+        Some(ImageFormat::WebP) => "WebP",
+        Some(ImageFormat::Bmp) => "BMP",
+        Some(ImageFormat::Ico) => "ICO",
+        Some(ImageFormat::Tiff) => "TIFF",
+        Some(ImageFormat::Tga) => "TGA",
+        Some(ImageFormat::Dds) => "DDS",
+        Some(ImageFormat::Hdr) => "Radiance HDR",
+        Some(ImageFormat::OpenExr) => "OpenEXR",
+        Some(ImageFormat::Qoi) => "QOI",
+        Some(ImageFormat::Pnm) => "PNM",
+        Some(ImageFormat::Farbfeld) => "Farbfeld",
+        _ => if !ext.is_empty() { ext } else { "Image" },
+    }
+    .to_string();
+
+    let dyn_img = reader.decode().map_err(|e| format!("解码失败: {e}"))?;
+
+    let (w, h, mut rgba, mut color_info) = if matches!(format, Some(ImageFormat::OpenExr | ImageFormat::Hdr)) {
+        let f32_img = dyn_img.to_rgba32f();
+        let (w, h) = f32_img.dimensions();
+        let mut out = vec![255u8; (w as usize) * (h as usize) * 4];
+        for (i, px) in f32_img.pixels().enumerate() {
+            out[i * 4] = linear_to_srgb_u8(px[0]);
+            out[i * 4 + 1] = linear_to_srgb_u8(px[1]);
+            out[i * 4 + 2] = linear_to_srgb_u8(px[2]);
+            out[i * 4 + 3] = float_to_u8(px[3]);
+        }
+        (w, h, out, "Linear Float → sRGB".to_string())
+    } else {
+        let rgba8 = dyn_img.to_rgba8();
+        let (w, h) = rgba8.dimensions();
+        (w, h, rgba8.into_raw(), "sRGB".to_string())
+    };
+
+    if opts.enable_icc && format == Some(ImageFormat::Jpeg) {
+        if let Some(icc) = extract_jpeg_icc(bytes) {
+            if let Some(lbl) = apply_icc_to_srgb_rgba(&mut rgba, &icc) {
+                color_info = lbl;
+            }
+        }
+    }
+
+    let exif = extract_exif(bytes);
+    let (rgba, w, h) = if opts.enable_exif_orient {
+        apply_orientation(rgba, w, h, exif.orientation)
+    } else {
+        (rgba, w, h)
+    };
+
+    Ok(DecodedImage {
+        width: w,
+        height: h,
+        frames: vec![DecodedFrame {
+            width: w,
+            height: h,
+            rgba,
+            delay_ms: 0,
+        }],
+        format_name,
+        color_info,
+        exif,
+        source_bytes: 0,
+        decode_ms: 0.0,
+    })
+}
+
+/// Zero-lock Windows 11 WIC decoder using `SHCreateMemStream` (unlocks HEIC, HEIF, AVIF, JXR, WDP, installed RAW codecs).
+fn decode_via_wic_memstream(bytes: &[u8], ext: &str, opts: DecodeOptions) -> Result<DecodedImage, String> {
+    if bytes.is_empty() || bytes.len() > u32::MAX as usize {
+        return Err("WIC 输入大小越界".into());
+    }
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let stream = SHCreateMemStream(Some(bytes))
+            .ok_or_else(|| "SHCreateMemStream 失败".to_string())?;
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| format!("WIC Factory 创建失败: {e}"))?;
+        let decoder = factory
+            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+            .map_err(|e| format!("WIC 解码器打开失败: {e}"))?;
+        let frame = decoder
+            .GetFrame(0)
+            .map_err(|e| format!("WIC 获取帧失败: {e}"))?;
+
+        let mut w = 0u32;
+        let mut h = 0u32;
+        frame
+            .GetSize(&mut w, &mut h)
+            .map_err(|e| format!("WIC 获取尺寸失败: {e}"))?;
+        if w == 0 || h == 0 {
+            return Err("WIC 返回空尺寸".into());
+        }
+
+        let converter = factory
+            .CreateFormatConverter()
+            .map_err(|e| format!("WIC FormatConverter 创建失败: {e}"))?;
+        converter
+            .Initialize(
+                &frame,
+                &GUID_WICPixelFormat32bppRGBA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+            .map_err(|e| format!("WIC 像素转换初始化失败: {e}"))?;
+
+        let stride = w.checked_mul(4).ok_or("WIC stride 溢出")?;
+        let total = (stride as usize)
+            .checked_mul(h as usize)
+            .ok_or("WIC 缓冲区溢出")?;
+        let mut rgba = vec![0u8; total];
+        converter
+            .CopyPixels(std::ptr::null(), stride, &mut rgba)
+            .map_err(|e| format!("WIC 拷贝像素失败: {e}"))?;
+
+        let exif = extract_exif(bytes);
+        let (rgba, w, h) = if opts.enable_exif_orient {
+            apply_orientation(rgba, w, h, exif.orientation)
+        } else {
+            (rgba, w, h)
+        };
+        let label = if ext.is_empty() {
+            "WIC".to_string()
+        } else {
+            format!("{} (WIC)", ext.to_ascii_uppercase())
+        };
+
+        Ok(DecodedImage {
+            width: w,
+            height: h,
+            frames: vec![DecodedFrame {
+                width: w,
+                height: h,
+                rgba,
+                delay_ms: 0,
+            }],
+            format_name: label,
+            color_info: "sRGB (WIC)".to_string(),
+            exif,
+            source_bytes: 0,
+            decode_ms: 0.0,
+        })
+    }
+}

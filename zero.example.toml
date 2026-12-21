@@ -1,0 +1,113 @@
+# Zero (零) — 便携配置文件示例（v1.0.0）
+# 将本文件重命名为 zero.toml 并放在 Zero.exe 同目录，或直接在程序内按 F5 打开「设置」可视化配置并导出/导入。
+# 默认情况下不创建任何配置文件、不写注册表、不留后台进程。
+
+[general]
+# 界面主题：light_card（清爽卡片，默认）| liquid_glass（液态玻璃）
+ui_theme = "light_card"
+# 明暗模式：auto（自动，默认）| light（浅色）| dark（深色）
+theme_tone = "auto"
+# 液态玻璃动态壁纸（16 款内置：紫曜丝绸/流金丝绸/绯焰丝绸/霓虹流光/暮紫流光/晴海流光/幻紫微粒/金浪微粒/极夜光幕/苍穹光幕/霓彩棱镜/晶透棱镜/电光脉络/曜金日冕/晴空流云/糖果漩涡）
+dynamic_wallpaper = "warp_default"
+# 清爽卡片背景（0=粉霞 1=冰川 2=暖砂 3=薄荷 4=暮紫 5=曜石）
+card_bg_preset = 0
+# 主题配色（支持任意 HEX 十六进制色值，内置 8 种配色及自定义取色）
+accent_hex = "#EB457D"
+# 自定义壁纸路径（留空使用内置壁纸或背景；自动填充无留白，零文件锁定）
+wallpaper_path = ""
+# 液态玻璃光学参数（0..=100，可在 F5「常规」实时滑块调节：折射 68 / 色散 65 / 磨砂 0 / 浓度 12）
+glass_refraction = 68
+glass_dispersion = 65
+glass_frost = 0
+glass_tint = 12
+# 记住上次关闭时的窗口位置与空白页尺寸（默认 true）
+remember_window = true
+# 互换鼠标上下侧键（适配不同品牌鼠标物理前后键位差异）
+swap_side_buttons = false
+# 透明图片（PNG/WebP/SVG/ICO/GIF）的底层衬底：transparent（全透明直透桌面，默认）| checkerboard | dark_gray | pure_black | pure_white
+backdrop_style = "transparent"
+# 自定义暗色背景 HEX（backdrop_style = "dark_gray" 时使用）
+canvas_bg_hex = "#141414"
+# 每次滚轮缩放倍率（默认 1.15，即 15%）
+zoom_step = 1.15
+# 启动时是否默认窗口置顶
+always_on_top = false
+# 窗口不透明度（30..=100）
+window_opacity = 100
+# 控制栏显示：edge_only（默认：边缘唤出）| move_show（移入显示）| always_hidden（始终隐藏）
+auto_hide_osc = "edge_only"
+# 窗口模式下缩放时整体缩放窗口（无相框黑边，默认 true）
+resize_window_on_zoom = true
+# 拖拽边缘缩放窗口时锁定原图宽高比（默认 true）
+lock_aspect_on_resize = true
+# 自动应用内嵌 ICC 色彩配置文件（原汁原味不加滤镜）
+enable_icc = true
+# 自动识别 EXIF 拍摄方向
+enable_exif_orient = true
+# 目录浏览排序：natural_name（自然名称）| modified_time（修改时间）| file_size（文件大小）
+sort_order = "natural_name"
+# 到达目录首末张时循环浏览
+loop_folder = true
+# 后台预解相邻 2 张图片（零文件锁定）
+prefetch_neighbors = true
+
+[mouse]
+# 可选动作：
+# exit | close_media | toggle_fullscreen | toggle_maximize | zoom_in | zoom_out
+# zoom_reset_fit | zoom_actual_100 | zoom_scale_50 | zoom_scale_150 | zoom_scale_200 | center_window
+# next_image | prev_image | first_image | last_image | rotate_cw | rotate_ccw
+# flip_horizontal | flip_vertical | toggle_always_on_top | toggle_osd | toggle_playlist
+# open_preferences | open_properties | play_pause | next_frame | prev_frame
+# copy_image | copy_path | reveal_in_explorer | open_file | open_folder | reopen_current
+# context_menu | none
+wheel_up = "zoom_in"
+wheel_down = "zoom_out"
+middle_click = "exit"
+side_up = "next_image"
+side_down = "prev_image"
+left_click = "none"
+left_double_click = "toggle_fullscreen"
+right_click = "context_menu"
+
+[keyboard]
+Escape = "exit"
+Enter = "toggle_fullscreen"
+F = "toggle_fullscreen"
+F11 = "toggle_fullscreen"
+F2 = "open_folder"
+F3 = "open_file"
+F4 = "close_media"
+F5 = "open_preferences"
+F6 = "toggle_playlist"
+"Ctrl+F1" = "open_properties"
+Right = "next_image"
+PageDown = "next_image"
+Left = "prev_image"
+PageUp = "prev_image"
+Home = "first_image"
+End = "last_image"
+Up = "zoom_in"
+Plus = "zoom_in"
+Down = "zoom_out"
+Minus = "zoom_out"
+"0" = "zoom_reset_fit"
+Backtick = "zoom_reset_fit"
+"1" = "zoom_scale_50"
+"2" = "zoom_actual_100"
+"3" = "zoom_scale_150"
+"4" = "zoom_scale_200"
+"6" = "toggle_maximize"
+R = "rotate_cw"
+L = "rotate_ccw"
+H = "flip_horizontal"
+V = "flip_vertical"
+Tab = "toggle_osd"
+Space = "play_pause"
+Period = "next_frame"
+Comma = "prev_frame"
+"Ctrl+T" = "toggle_always_on_top"
+"Ctrl+C" = "copy_image"
+"Ctrl+Shift+C" = "copy_path"
+"Ctrl+E" = "reveal_in_explorer"
+"Ctrl+O" = "open_file"
+"Ctrl+Y" = "reopen_current"

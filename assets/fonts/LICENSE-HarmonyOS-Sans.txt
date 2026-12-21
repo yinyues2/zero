@@ -1,0 +1,10 @@
+HarmonyOS Sans SC Font Notice
+=============================
+
+Zero (零) bundles the open-source HarmonyOS Sans SC font family
+(`HarmonyOS_Sans_SC_Regular.ttf`, `HarmonyOS_Sans_SC_Bold.ttf`) created by
+Huawei Technologies Co., Ltd.
+
+HarmonyOS Sans is licensed under the Huawei HarmonyOS Sans Font License, which
+permits free personal, commercial, and open-source redistribution and embedding.
+Official source: https://developer.huawei.com/consumer/cn/design/resource/

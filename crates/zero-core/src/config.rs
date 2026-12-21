@@ -1,0 +1,829 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::fs_unlock::read_bytes_unlocked;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    Exit,
+    CloseMedia,
+    ToggleFullscreen,
+    ToggleMaximize,
+    ZoomIn,
+    ZoomOut,
+    ZoomResetFit,
+    ZoomActual100,
+    ZoomScale50,
+    ZoomScale150,
+    ZoomScale200,
+    CenterWindow,
+    NextImage,
+    PrevImage,
+    FirstImage,
+    LastImage,
+    RotateCw,
+    RotateCcw,
+    FlipHorizontal,
+    FlipVertical,
+    ToggleAlwaysOnTop,
+    ToggleOsd,
+    TogglePlaylist,
+    OpenPreferences,
+    OpenProperties,
+    PlayPause,
+    NextFrame,
+    PrevFrame,
+    CopyImage,
+    CopyPath,
+    RevealInExplorer,
+    OpenFile,
+    OpenFolder,
+    ReopenCurrent,
+    ContextMenu,
+    None,
+}
+
+impl Action {
+    pub fn display_zh(&self) -> &'static str {
+        match self {
+            Self::Exit => "退出",
+            Self::CloseMedia => "关闭图片",
+            Self::ToggleFullscreen => "全屏",
+            Self::ToggleMaximize => "最大化",
+            Self::ZoomIn => "放大",
+            Self::ZoomOut => "缩小",
+            Self::ZoomResetFit => "适应屏幕",
+            Self::ZoomActual100 => "原分辨率",
+            Self::ZoomScale50 => "50%",
+            Self::ZoomScale150 => "150%",
+            Self::ZoomScale200 => "200%",
+            Self::CenterWindow => "窗口居中",
+            Self::NextImage => "下一张",
+            Self::PrevImage => "上一张",
+            Self::FirstImage => "第一张",
+            Self::LastImage => "最后一张",
+            Self::RotateCw => "顺时针旋转",
+            Self::RotateCcw => "逆时针旋转",
+            Self::FlipHorizontal => "水平翻转",
+            Self::FlipVertical => "垂直翻转",
+            Self::ToggleAlwaysOnTop => "窗口置顶",
+            Self::ToggleOsd => "图片信息",
+            Self::TogglePlaylist => "文件列表",
+            Self::OpenPreferences => "设置",
+            Self::OpenProperties => "图片属性",
+            Self::PlayPause => "播放 / 暂停",
+            Self::NextFrame => "下一帧",
+            Self::PrevFrame => "上一帧",
+            Self::CopyImage => "复制图片",
+            Self::CopyPath => "复制路径",
+            Self::RevealInExplorer => "定位文件",
+            Self::OpenFile => "打开图片",
+            Self::OpenFolder => "打开文件夹",
+            Self::ReopenCurrent => "重新加载",
+            Self::ContextMenu => "右键菜单",
+            Self::None => "无动作",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoHideMode {
+    MoveShow,
+    EdgeOnly,
+    AlwaysHidden,
+}
+
+impl Default for AutoHideMode {
+    fn default() -> Self {
+        Self::EdgeOnly
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackdropStyle {
+    Transparent,
+    Checkerboard,
+    DarkGray,
+    PureBlack,
+    PureWhite,
+}
+
+impl Default for BackdropStyle {
+    fn default() -> Self {
+        Self::Transparent
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SortOrder {
+    NaturalName,
+    ModifiedTime,
+    FileSize,
+}
+
+impl Default for SortOrder {
+    fn default() -> Self {
+        Self::NaturalName
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiTheme {
+    #[serde(alias = "telegram_k", alias = "classic_dark")]
+    LightCard,
+    LiquidGlass,
+}
+
+impl Default for UiTheme {
+    fn default() -> Self {
+        Self::LightCard
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeTone {
+    Auto,
+    Light,
+    Dark,
+}
+
+impl Default for ThemeTone {
+    fn default() -> Self {
+        Self::Auto
+    }
+}
+
+/// 16 procedural animated wallpapers ported across 8 dynamic shader engines:
+/// `(id, display_zh, default_is_light_backdrop)`.
+pub const DYNAMIC_WALLPAPERS: &[(&str, &str, bool)] = &[
+    ("warp_default", "紫曜丝绸", false),
+    ("warp_nectar", "流金丝绸", false),
+    ("warp_passion", "绯焰丝绸", false),
+    ("mesh_default", "霓虹流光", false),
+    ("mesh_purple", "暮紫流光", false),
+    ("mesh_beach", "晴海流光", true),
+    ("grain_aurora", "幻紫微粒", false),
+    ("grain_wave", "金浪微粒", false),
+    ("godrays_aurora", "极夜光幕", false),
+    ("godrays_ether", "苍穹光幕", false),
+    ("panels_prism", "霓彩棱镜", false),
+    ("panels_glass", "晶透棱镜", true),
+    ("neuro_electric", "电光脉络", false),
+    ("smoke_solar", "曜金日冕", false),
+    ("smoke_cloud", "晴空流云", true),
+    ("swirl_candy", "糖果漩涡", true),
+];
+
+pub fn dynamic_wallpaper_index(id: &str) -> usize {
+    DYNAMIC_WALLPAPERS
+        .iter()
+        .position(|(slug, _, _)| slug.eq_ignore_ascii_case(id.trim()))
+        .unwrap_or(0)
+}
+
+/// 6 curated studio backgrounds for the LightCard theme: `(id, display_zh, is_light_backdrop)`.
+pub const CARD_BG_PRESETS: &[(&str, &str, bool)] = &[
+    ("pastel_dawn", "粉霞", true),
+    ("glacier_mist", "冰川", true),
+    ("warm_sand", "暖砂", true),
+    ("mint_sage", "薄荷", true),
+    ("twilight_iris", "暮紫", true),
+    ("obsidian_slate", "曜石", false),
+];
+
+/// 8 professionally color-graded accent swatches for LightCard (plus native custom color picker).
+pub const ACCENT_PRESETS: &[(&str, &str)] = &[
+    ("胭脂粉", "#EB457D"),
+    ("科技蓝", "#2563EB"),
+    ("靛青紫", "#6366F1"),
+    ("松石绿", "#0D9488"),
+    ("琥珀橙", "#EA580C"),
+    ("珊瑚红", "#E11D48"),
+    ("青柠翠", "#16A34A"),
+    ("石板灰", "#334155"),
+];
+
+pub fn parse_hex_color(hex: &str) -> Option<[u8; 3]> {
+    let s = hex.trim().trim_start_matches('#');
+    if s.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&s[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&s[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+    Some([r, g, b])
+}
+
+/// Resolve `[r, g, b]` in `0.0..=1.0` plus `on_accent_text_is_dark` for WCAG-safe button contrast.
+pub fn resolve_accent_rgb_f32(hex: &str, dark_card: bool) -> ([f32; 3], bool) {
+    let mut rgb = parse_hex_color(hex).unwrap_or([235, 69, 125]);
+    let mut r = rgb[0] as f32 / 255.0;
+    let mut g = rgb[1] as f32 / 255.0;
+    let mut b = rgb[2] as f32 / 255.0;
+    let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    // Lift very dark custom/slate accents on DarkCard surfaces so primary pills remain vibrant & legible.
+    if dark_card && lum < 0.18 {
+        rgb = [96, 165, 250]; // #60A5FA crisp sky accent on dark surface
+        r = rgb[0] as f32 / 255.0;
+        g = rgb[1] as f32 / 255.0;
+        b = rgb[2] as f32 / 255.0;
+    }
+    let final_lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    ([r, g, b], final_lum >= 0.64)
+}
+
+/// Fast (<0.1 ms) strided BT.709 perceptual luminance estimator (`0.0` black .. `1.0` white) for RGBA8 images.
+pub fn estimate_rgba_luminance(rgba: &[u8], w: u32, h: u32) -> f32 {
+    let total_px = (w as usize).saturating_mul(h as usize);
+    if total_px == 0 || rgba.len() < total_px * 4 {
+        return 0.5;
+    }
+    let step = (total_px / 2048).max(1);
+    let mut sum = 0.0f64;
+    let mut count = 0u64;
+    let mut idx = 0usize;
+    while idx < total_px {
+        let o = idx * 4;
+        let a = rgba[o + 3] as f64 / 255.0;
+        if a > 0.05 {
+            let r = rgba[o] as f64 / 255.0;
+            let g = rgba[o + 1] as f64 / 255.0;
+            let b = rgba[o + 2] as f64 / 255.0;
+            sum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            count += 1;
+        }
+        idx += step;
+    }
+    if count == 0 {
+        0.5
+    } else {
+        (sum / count as f64).clamp(0.0, 1.0) as f32
+    }
+}
+
+/// User-tunable optical parameters for LiquidGlass panels & hero cards (each `0..=100`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlassOptics {
+    pub refraction_pct: u8,
+    pub dispersion_pct: u8,
+    pub frost_pct: u8,
+    pub tint_pct: u8,
+}
+
+impl Default for GlassOptics {
+    fn default() -> Self {
+        Self {
+            refraction_pct: 68,
+            dispersion_pct: 65,
+            frost_pct: 0,
+            tint_pct: 12,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GeneralConfig {
+    pub ui_theme: UiTheme,
+    pub theme_tone: ThemeTone,
+    pub dynamic_wallpaper: String,
+    pub card_bg_preset: u8,
+    pub accent_hex: String,
+    pub wallpaper_path: String,
+    pub glass_refraction: u8,
+    pub glass_dispersion: u8,
+    pub glass_frost: u8,
+    pub glass_tint: u8,
+    pub remember_window: bool,
+    pub last_win_x: Option<i32>,
+    pub last_win_y: Option<i32>,
+    pub last_welcome_w: Option<i32>,
+    pub last_welcome_h: Option<i32>,
+    pub swap_side_buttons: bool,
+    pub canvas_bg_hex: String,
+    pub backdrop_style: BackdropStyle,
+    pub zoom_step: f64,
+    pub always_on_top: bool,
+    pub window_opacity: u8,
+    pub auto_hide_osc: AutoHideMode,
+    pub resize_window_on_zoom: bool,
+    pub lock_aspect_on_resize: bool,
+    pub enable_icc: bool,
+    pub enable_exif_orient: bool,
+    pub sort_order: SortOrder,
+    pub loop_folder: bool,
+    pub prefetch_neighbors: bool,
+}
+
+impl Default for GeneralConfig {
+    fn default() -> Self {
+        Self {
+            ui_theme: UiTheme::LightCard,
+            theme_tone: ThemeTone::Auto,
+            dynamic_wallpaper: "warp_default".to_string(),
+            card_bg_preset: 0,
+            accent_hex: "#EB457D".to_string(),
+            wallpaper_path: String::new(),
+            glass_refraction: 68,
+            glass_dispersion: 65,
+            glass_frost: 0,
+            glass_tint: 12,
+            remember_window: true,
+            last_win_x: None,
+            last_win_y: None,
+            last_welcome_w: None,
+            last_welcome_h: None,
+            swap_side_buttons: false,
+            canvas_bg_hex: "#141414".to_string(),
+            backdrop_style: BackdropStyle::Transparent,
+            zoom_step: 1.15,
+            always_on_top: false,
+            window_opacity: 100,
+            auto_hide_osc: AutoHideMode::EdgeOnly,
+            resize_window_on_zoom: true,
+            lock_aspect_on_resize: true,
+            enable_icc: true,
+            enable_exif_orient: true,
+            sort_order: SortOrder::NaturalName,
+            loop_folder: true,
+            prefetch_neighbors: true,
+        }
+    }
+}
+
+impl GeneralConfig {
+    pub fn glass_optics(&self) -> GlassOptics {
+        GlassOptics {
+            refraction_pct: self.glass_refraction.min(100),
+            dispersion_pct: self.glass_dispersion.min(100),
+            frost_pct: self.glass_frost.min(100),
+            tint_pct: self.glass_tint.min(100),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MouseConfig {
+    pub wheel_up: Action,
+    pub wheel_down: Action,
+    pub middle_click: Action,
+    pub side_up: Action,
+    pub side_down: Action,
+    pub left_click: Action,
+    pub left_double_click: Action,
+    pub right_click: Action,
+}
+
+impl Default for MouseConfig {
+    fn default() -> Self {
+        Self {
+            wheel_up: Action::ZoomIn,
+            wheel_down: Action::ZoomOut,
+            middle_click: Action::Exit,
+            side_up: Action::NextImage,
+            side_down: Action::PrevImage,
+            left_click: Action::None,
+            left_double_click: Action::ToggleFullscreen,
+            right_click: Action::ContextMenu,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ZeroConfig {
+    pub general: GeneralConfig,
+    pub mouse: MouseConfig,
+    pub keyboard: BTreeMap<String, Action>,
+}
+
+impl Default for ZeroConfig {
+    fn default() -> Self {
+        let mut keyboard = BTreeMap::new();
+        keyboard.insert("Escape".into(), Action::Exit);
+        keyboard.insert("Enter".into(), Action::ToggleFullscreen);
+        keyboard.insert("F".into(), Action::ToggleFullscreen);
+        keyboard.insert("F11".into(), Action::ToggleFullscreen);
+        keyboard.insert("F2".into(), Action::OpenFolder);
+        keyboard.insert("F3".into(), Action::OpenFile);
+        keyboard.insert("F4".into(), Action::CloseMedia);
+        keyboard.insert("F5".into(), Action::OpenPreferences);
+        keyboard.insert("F6".into(), Action::TogglePlaylist);
+        keyboard.insert("Ctrl+F1".into(), Action::OpenProperties);
+        keyboard.insert("Right".into(), Action::NextImage);
+        keyboard.insert("PageDown".into(), Action::NextImage);
+        keyboard.insert("Left".into(), Action::PrevImage);
+        keyboard.insert("PageUp".into(), Action::PrevImage);
+        keyboard.insert("Home".into(), Action::FirstImage);
+        keyboard.insert("End".into(), Action::LastImage);
+        keyboard.insert("Up".into(), Action::ZoomIn);
+        keyboard.insert("Plus".into(), Action::ZoomIn);
+        keyboard.insert("Down".into(), Action::ZoomOut);
+        keyboard.insert("Minus".into(), Action::ZoomOut);
+        keyboard.insert("0".into(), Action::ZoomResetFit);
+        keyboard.insert("Backtick".into(), Action::ZoomResetFit);
+        keyboard.insert("1".into(), Action::ZoomScale50);
+        keyboard.insert("2".into(), Action::ZoomActual100);
+        keyboard.insert("3".into(), Action::ZoomScale150);
+        keyboard.insert("4".into(), Action::ZoomScale200);
+        keyboard.insert("6".into(), Action::ToggleMaximize);
+        keyboard.insert("R".into(), Action::RotateCw);
+        keyboard.insert("L".into(), Action::RotateCcw);
+        keyboard.insert("H".into(), Action::FlipHorizontal);
+        keyboard.insert("V".into(), Action::FlipVertical);
+        keyboard.insert("Tab".into(), Action::ToggleOsd);
+        keyboard.insert("Space".into(), Action::PlayPause);
+        keyboard.insert("Period".into(), Action::NextFrame);
+        keyboard.insert("Comma".into(), Action::PrevFrame);
+        keyboard.insert("Ctrl+T".into(), Action::ToggleAlwaysOnTop);
+        keyboard.insert("Ctrl+C".into(), Action::CopyImage);
+        keyboard.insert("Ctrl+Shift+C".into(), Action::CopyPath);
+        keyboard.insert("Ctrl+E".into(), Action::RevealInExplorer);
+        keyboard.insert("Ctrl+O".into(), Action::OpenFile);
+        keyboard.insert("Ctrl+Y".into(), Action::ReopenCurrent);
+
+        Self {
+            general: GeneralConfig::default(),
+            mouse: MouseConfig::default(),
+            keyboard,
+        }
+    }
+}
+
+impl ZeroConfig {
+    pub fn config_path(exe_dir: &Path) -> PathBuf {
+        exe_dir.join("zero.toml")
+    }
+
+    pub fn load_or_default(exe_dir: &Path) -> Self {
+        let path = Self::config_path(exe_dir);
+        if !path.exists() {
+            return Self::default();
+        }
+        match read_bytes_unlocked(&path)
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok())
+            .and_then(|s| toml::from_str::<ZeroConfig>(s.trim_start_matches('\u{feff}')).ok())
+        {
+            Some(cfg) => cfg,
+            None => Self::default(),
+        }
+    }
+
+    pub fn save(&self, exe_dir: &Path) -> std::io::Result<PathBuf> {
+        let path = Self::config_path(exe_dir);
+        let header = "# Zero (零) 便携配置文件\n# 所有主题外观、窗口行为、控制栏及键鼠快捷键均可自定义。\n\n";
+        let body = toml::to_string_pretty(self)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let tmp = exe_dir.join("zero.toml.tmp");
+        std::fs::write(&tmp, format!("{header}{body}"))?;
+        if let Err(err) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&path);
+            if std::fs::rename(&tmp, &path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(err);
+            }
+        }
+        Ok(path)
+    }
+
+    /// Export full global configuration to an arbitrary `.toml` file atomically for cross-device backup/transfer.
+    pub fn export_to_file(&self, dest: &Path) -> Result<(), String> {
+        if let Some(parent) = dest.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("无法创建目标目录：{e}"))?;
+            }
+        }
+        let header = "# Zero (零) 全局配置备份（可直接导入至其它设备）\n# 导入时若本机不存在原自定义壁纸路径，将自动安全回退默认背景。\n\n";
+        let body = toml::to_string_pretty(self)
+            .map_err(|e| format!("配置序列化失败：{e}"))?;
+        let tmp = PathBuf::from(format!("{}.tmp", dest.display()));
+        std::fs::write(&tmp, format!("{header}{body}"))
+            .map_err(|e| format!("写入临时配置文件失败：{e}"))?;
+        if let Err(err) = std::fs::rename(&tmp, dest) {
+            let _ = std::fs::remove_file(dest);
+            if std::fs::rename(&tmp, dest).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("保存导出配置文件失败：{err}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Import full global configuration from an external `.toml` file with zero file locking,
+    /// numeric safety clamping, and cross-device path fallback.
+    pub fn import_from_file(src: &Path, exe_dir: &Path) -> Result<(Self, String), String> {
+        let bytes = read_bytes_unlocked(src)
+            .map_err(|e| format!("读取配置文件失败：{e}"))?;
+        let raw = String::from_utf8(bytes)
+            .map_err(|_| "配置文件不是有效的 UTF-8 文本".to_string())?;
+        let text = raw.trim_start_matches('\u{feff}');
+        let mut cfg: ZeroConfig = toml::from_str(text)
+            .map_err(|e| format!("配置文件格式解析失败：{e}"))?;
+
+        // Clamp numeric & preset bounds defensively for cross-version / hand-edited files
+        cfg.general.window_opacity = cfg.general.window_opacity.clamp(30, 100);
+        cfg.general.zoom_step = if cfg.general.zoom_step.is_finite() {
+            cfg.general.zoom_step.clamp(1.05, 1.50)
+        } else {
+            1.15
+        };
+        cfg.general.card_bg_preset = cfg
+            .general
+            .card_bg_preset
+            .min(CARD_BG_PRESETS.len().saturating_sub(1) as u8);
+        cfg.general.glass_refraction = cfg.general.glass_refraction.min(100);
+        cfg.general.glass_dispersion = cfg.general.glass_dispersion.min(100);
+        cfg.general.glass_frost = cfg.general.glass_frost.min(100);
+        cfg.general.glass_tint = cfg.general.glass_tint.min(100);
+        if !DYNAMIC_WALLPAPERS
+            .iter()
+            .any(|(slug, _, _)| slug.eq_ignore_ascii_case(cfg.general.dynamic_wallpaper.trim()))
+        {
+            cfg.general.dynamic_wallpaper = "warp_default".to_string();
+        }
+        if parse_hex_color(&cfg.general.accent_hex).is_none() {
+            cfg.general.accent_hex = "#EB457D".to_string();
+        }
+
+        let mut notes: Vec<&'static str> = Vec::new();
+        let wp = cfg.general.wallpaper_path.trim().to_string();
+        if !wp.is_empty() && !Path::new(&wp).is_file() {
+            let relocated = Path::new(&wp)
+                .file_name()
+                .map(|name| exe_dir.join(name))
+                .filter(|cand| cand.is_file());
+            if let Some(local_wp) = relocated {
+                cfg.general.wallpaper_path = local_wp.to_string_lossy().to_string();
+            } else {
+                cfg.general.wallpaper_path.clear();
+                notes.push("原设备壁纸路径在本机不存在，已自动回退默认背景");
+            }
+        }
+
+        let fname = src
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("zero.toml");
+        let summary = if notes.is_empty() {
+            format!("已导入配置：{fname}")
+        } else {
+            format!("已导入配置：{fname}（{}）", notes.join("；"))
+        };
+        Ok((cfg, summary))
+    }
+
+    pub fn resolve_side_up(&self) -> Action {
+        if self.general.swap_side_buttons {
+            self.mouse.side_down
+        } else {
+            self.mouse.side_up
+        }
+    }
+
+    pub fn resolve_side_down(&self) -> Action {
+        if self.general.swap_side_buttons {
+            self.mouse.side_up
+        } else {
+            self.mouse.side_down
+        }
+    }
+
+    /// Returns `[r, g, b, mode]` where:
+    /// - `mode == 0.0`: opaque solid backdrop `rgb`
+    /// - `mode == 1.0`: alpha checkerboard backdrop
+    /// - `mode == 2.0`: real per-pixel transparent backdrop (DirectComposition premultiplied alpha)
+    pub fn canvas_bg_rgba_mode(&self) -> [f32; 4] {
+        match self.general.backdrop_style {
+            BackdropStyle::Transparent => [0.0, 0.0, 0.0, 2.0],
+            BackdropStyle::PureBlack => [0.0, 0.0, 0.0, 0.0],
+            BackdropStyle::PureWhite => [1.0, 1.0, 1.0, 0.0],
+            BackdropStyle::Checkerboard => [0.14, 0.14, 0.16, 1.0],
+            BackdropStyle::DarkGray => {
+                let hex = self.general.canvas_bg_hex.trim().trim_start_matches('#');
+                if hex.len() == 6 {
+                    if let (Ok(r), Ok(g), Ok(b)) = (
+                        u8::from_str_radix(&hex[0..2], 16),
+                        u8::from_str_radix(&hex[2..4], 16),
+                        u8::from_str_radix(&hex[4..6], 16),
+                    ) {
+                        return [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 0.0];
+                    }
+                }
+                [0x14 as f32 / 255.0, 0x14 as f32 / 255.0, 0x14 as f32 / 255.0, 0.0]
+            }
+        }
+    }
+
+    pub fn lookup_key(&self, key_combo: &str) -> Action {
+        if let Some(&act) = self.keyboard.get(key_combo) {
+            return act;
+        }
+        for (k, &act) in &self.keyboard {
+            if k.eq_ignore_ascii_case(key_combo) {
+                return act;
+            }
+        }
+        Action::None
+    }
+
+    pub fn key_for_action(&self, target: Action) -> Option<String> {
+        self.keyboard
+            .iter()
+            .find(|(_, &a)| a == target)
+            .map(|(k, _)| k.clone())
+    }
+
+    pub fn set_key_for_action(&mut self, action: Action, new_combo: String) {
+        self.keyboard.retain(|_, v| *v != action);
+        self.keyboard.insert(new_combo, action);
+    }
+
+    pub fn clear_key_for_action(&mut self, action: Action) {
+        self.keyboard.retain(|_, v| *v != action);
+    }
+}
+
+/// Pure borderless auto-fit sizing:
+/// - If image <= monitor work area: exact original pixels (window wraps image with zero black bars).
+/// - If image > monitor work area: aspect-ratio inscribed so window NEVER exceeds monitor work area.
+pub fn compute_autofit_window_size(img_w: u32, img_h: u32, work_w: i32, work_h: i32) -> (i32, i32, f64) {
+    let iw = img_w.max(1) as f64;
+    let ih = img_h.max(1) as f64;
+    let max_w = work_w.max(128) as f64;
+    let max_h = work_h.max(128) as f64;
+
+    let fit_scale = (max_w / iw).min(max_h / ih).min(1.0);
+    let rendered_w = (iw * fit_scale).round() as i32;
+    let rendered_h = (ih * fit_scale).round() as i32;
+
+    let win_w = rendered_w.clamp(1, work_w);
+    let win_h = rendered_h.clamp(1, work_h);
+    (win_w, win_h, fit_scale)
+}
+
+pub const MAX_WINDOW_ZOOM_DIM: i32 = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WinRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl WinRect {
+    pub fn width(&self) -> i32 {
+        (self.right - self.left).max(1)
+    }
+    pub fn height(&self) -> i32 {
+        (self.bottom - self.top).max(1)
+    }
+}
+
+/// Magnetic screen-edge snapping: snaps a dragged window rect flush to monitor work-area
+/// (or full monitor) edges whenever within `snap_px`, preserving exact width and height.
+pub fn snap_window_rect(mut rc: WinRect, work: WinRect, mon: WinRect, snap_px: i32) -> WinRect {
+    if snap_px <= 0 {
+        return rc;
+    }
+    let w = rc.width();
+    let h = rc.height();
+
+    if (rc.left - work.left).abs() <= snap_px {
+        rc.left = work.left;
+        rc.right = work.left + w;
+    } else if (rc.right - work.right).abs() <= snap_px {
+        rc.right = work.right;
+        rc.left = work.right - w;
+    } else if (rc.left - mon.left).abs() <= snap_px {
+        rc.left = mon.left;
+        rc.right = mon.left + w;
+    } else if (rc.right - mon.right).abs() <= snap_px {
+        rc.right = mon.right;
+        rc.left = mon.right - w;
+    }
+
+    if (rc.top - work.top).abs() <= snap_px {
+        rc.top = work.top;
+        rc.bottom = work.top + h;
+    } else if (rc.bottom - work.bottom).abs() <= snap_px {
+        rc.bottom = work.bottom;
+        rc.top = work.bottom - h;
+    } else if (rc.top - mon.top).abs() <= snap_px {
+        rc.top = mon.top;
+        rc.bottom = mon.top + h;
+    } else if (rc.bottom - mon.bottom).abs() <= snap_px {
+        rc.bottom = mon.bottom;
+        rc.top = mon.bottom - h;
+    }
+
+    rc
+}
+
+/// Center-anchored whole-window zoom without picture-frame borders:
+/// - Resizes the ENTIRE window to exact image aspect ratio `(iw * new_zoom, ih * new_zoom)` cleanly,
+///   even beyond the monitor work area up to `MAX_WINDOW_ZOOM_DIM` (`4096px`), with ZERO black bars!
+/// - Keeps the window's desktop center `(win_cx, win_cy)` anchored in place so zooming in/out NEVER
+///   causes the window to drift sideways across the desktop when the cursor is off-center.
+/// - Beyond `MAX_WINDOW_ZOOM_DIM`, caps the window aspect-locked at 4096px and switches seamlessly to internal pan.
+/// Returns `(new_window_rect, clamped_new_zoom, new_pan_x, new_pan_y)`.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_window_zoom_rect(
+    img_w: u32,
+    img_h: u32,
+    old_zoom: f64,
+    desired_zoom: f64,
+    old_win: WinRect,
+    old_pan_x: f64,
+    old_pan_y: f64,
+    cursor_screen_x: i32,
+    cursor_screen_y: i32,
+    work: WinRect,
+) -> (WinRect, f64, f64, f64) {
+    let iw = img_w.max(1) as f64;
+    let ih = img_h.max(1) as f64;
+    let work_w = work.width().max(128);
+    let work_h = work.height().max(128);
+
+    // Compact zoom-out floor: allows shrinking down to a crisp small desktop reference window
+    // (where Tier 0 shows only the Close button) without ever collapsing to an unusable dot.
+    let min_long = 120.0_f64.min(iw.max(ih));
+    let min_short = 80.0_f64.min(iw.min(ih));
+    let min_zoom = if iw / ih > 4.0 || ih / iw > 4.0 {
+        (min_long / iw.max(ih)).min(1.0).max(0.02)
+    } else {
+        (min_long / iw.max(ih))
+            .max(min_short / iw.min(ih))
+            .min(1.0)
+            .max(0.02)
+    };
+    let new_zoom = desired_zoom.clamp(min_zoom, 32.0);
+
+    let sw_f = (iw * new_zoom).max(1.0);
+    let sh_f = (ih * new_zoom).max(1.0);
+    let max_dim = MAX_WINDOW_ZOOM_DIM as f64;
+
+    let (new_w, new_h, capped) = if sw_f <= max_dim && sh_f <= max_dim {
+        (sw_f.round().max(1.0) as i32, sh_f.round().max(1.0) as i32, false)
+    } else {
+        // Aspect-ratio-locked 4096px GPU swapchain cap (zero black bars!)
+        let cap_scale = (max_dim / sw_f).min(max_dim / sh_f);
+        (
+            (sw_f * cap_scale).round().max(1.0) as i32,
+            (sh_f * cap_scale).round().max(1.0) as i32,
+            true,
+        )
+    };
+
+    // Anchor window desktop center so zooming with cursor on left/right NEVER drifts the window sideways!
+    let win_cx = (old_win.left + old_win.right) as f64 * 0.5;
+    let win_cy = (old_win.top + old_win.bottom) as f64 * 0.5;
+    let min_vis_x = 80.min(new_w).min(work_w);
+    let min_vis_y = 60.min(new_h).min(work_h);
+    let new_left = ((win_cx - new_w as f64 * 0.5).round() as i32)
+        .clamp(work.left - new_w + min_vis_x, work.right - min_vis_x);
+    let new_top = ((win_cy - new_h as f64 * 0.5).round() as i32)
+        .clamp(work.top - new_h + min_vis_y, work.bottom - min_vis_y);
+
+    let (new_pan_x, new_pan_y) = if !capped {
+        (0.0, 0.0)
+    } else {
+        let old_w = old_win.width() as f64;
+        let old_h = old_win.height() as f64;
+        let cx_cur = (cursor_screen_x as f64).clamp(old_win.left as f64, old_win.right as f64);
+        let cy_cur = (cursor_screen_y as f64).clamp(old_win.top as f64, old_win.bottom as f64);
+        let old_ox = (old_w - iw * old_zoom) * 0.5 + old_pan_x;
+        let old_oy = (old_h - ih * old_zoom) * 0.5 + old_pan_y;
+        let u = ((cx_cur - old_win.left as f64) - old_ox) / old_zoom.max(1e-6);
+        let v = ((cy_cur - old_win.top as f64) - old_oy) / old_zoom.max(1e-6);
+
+        let max_px = ((sw_f - new_w as f64) * 0.5).max(0.0);
+        let max_py = ((sh_f - new_h as f64) * 0.5).max(0.0);
+        let ideal_px = (cx_cur - new_left as f64) - (new_w as f64 - sw_f) * 0.5 - u * new_zoom;
+        let ideal_py = (cy_cur - new_top as f64) - (new_h as f64 - sh_f) * 0.5 - v * new_zoom;
+        (ideal_px.clamp(-max_px, max_px), ideal_py.clamp(-max_py, max_py))
+    };
+
+    (
+        WinRect {
+            left: new_left,
+            top: new_top,
+            right: new_left + new_w,
+            bottom: new_top + new_h,
+        },
+        new_zoom,
+        new_pan_x,
+        new_pan_y,
+    )
+}

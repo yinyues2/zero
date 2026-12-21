@@ -1,0 +1,3950 @@
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, BITMAPINFOHEADER, BI_RGB, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST,
+};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Ole::{CF_DIB, CF_UNICODETEXT};
+use windows::Win32::System::Threading::WaitForSingleObject;
+use windows::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
+    OPENFILENAMEW,
+};
+use windows::Win32::UI::HiDpi::{
+    GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    VK_ESCAPE, VK_SHIFT,
+};
+use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
+    GetWindowLongPtrW, GetWindowRect, IsIconic, KillTimer, LoadCursorW, LoadIconW,
+    MsgWaitForMultipleObjectsEx, PeekMessageW, PostQuitMessage, RegisterClassExW, SendMessageW,
+    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+    ShowWindow, TranslateMessage, CS_DBLCLKS, GWL_EXSTYLE, GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT,
+    HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST,
+    HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MINMAXINFO, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE,
+    QS_ALLINPUT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOREDRAW,
+    SWP_NOSIZE, SWP_NOZORDER, SW_MINIMIZE, SW_SHOW, SW_SHOWNOACTIVATE, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT,
+    WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WM_ACTIVATE,
+    WM_CLOSE, WM_DESTROY, WM_DROPFILES, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE,
+    WM_GETMINMAXINFO,
+    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_MOVING, WM_NCCALCSIZE, WM_NCHITTEST, WM_RBUTTONUP, WM_SIZE, WM_SIZING,
+    WM_SYSCOMMAND, WM_TIMER, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_ACCEPTFILES, WS_EX_LAYERED,
+    WS_EX_NOREDIRECTIONBITMAP, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+};
+
+use zero_core::{
+    compute_autofit_window_size, compute_window_zoom_rect, dynamic_wallpaper_index,
+    resolve_accent_rgb_f32, snap_window_rect, Action, AutoHideMode, BackdropStyle, DecodeOptions,
+    DecodedImage, SortOrder, UiTheme, WinRect, ZeroConfig, CARD_BG_PRESETS, DYNAMIC_WALLPAPERS,
+    MAX_WINDOW_ZOOM_DIM,
+};
+
+use crate::glass::{Spring1D, TactileSpring};
+use crate::input::{resolve_keyboard_action, DragMode, MouseDragState};
+use crate::integration::{get_current_exe_dir, pick_folder_dialog};
+use crate::loader::ImageLibrary;
+use crate::menu::{
+    show_context_menu, MenuKind, MenuState, CMD_ALWAYS_ON_TOP, CMD_BG_BLACK, CMD_BG_CHECKER,
+    CMD_BG_TRANSPARENT, CMD_BG_WHITE, CMD_CARD_BG_BASE, CMD_CENTER_WIN, CMD_CLEAR_WALLPAPER,
+    CMD_CLOSE_MEDIA, CMD_COPY_IMAGE, CMD_DYN_WALLPAPER_BASE, CMD_EXIT, CMD_FIRST_IMAGE, CMD_FLIP_H,
+    CMD_FLIP_V, CMD_FULLSCREEN, CMD_LAST_IMAGE, CMD_MINIMIZE, CMD_NEXT_FRAME, CMD_NEXT_IMAGE,
+    CMD_NEXT_WALLPAPER, CMD_OPEN_ABOUT, CMD_OPEN_FILE, CMD_OPEN_FOLDER, CMD_OPEN_PREFS,
+    CMD_OPEN_PROPERTIES, CMD_PICK_WALLPAPER, CMD_PLAY_PAUSE, CMD_PREV_FRAME, CMD_PREV_IMAGE,
+    CMD_REOPEN_CURRENT, CMD_REVEAL_EXPLORER, CMD_ROTATE_0, CMD_ROTATE_CCW, CMD_ROTATE_CW,
+    CMD_SCALE_100, CMD_SCALE_200, CMD_SCALE_50, CMD_SORT_NAME, CMD_SORT_SIZE, CMD_SORT_TIME,
+    CMD_THEME_LIGHT_CARD, CMD_THEME_LIQUID_GLASS, CMD_TOGGLE_LOOP, CMD_TOGGLE_MAX, CMD_TOGGLE_OSD,
+    CMD_TOGGLE_PLAYLIST, CMD_ZOOM_FIT,
+};
+use crate::osc::{
+    hit_test as osc_hit_test, playlist_scrollbar_metrics, scrub_track_bounds, ImageHudData, OscHit,
+    OscViewData,
+};
+use crate::prefs_window::{
+    EmbeddedPrefs, PrefsOutcome, PrefsTab, PropGroup, StructuredProps, PREFS_PANEL_H,
+    PREFS_PANEL_W,
+};
+use crate::renderer::{FrameStyle, Renderer};
+
+const WM_MOUSELEAVE: u32 = 0x02A3;
+const SC_DRAGMOVE: usize = 0xF012;
+const TIMER_ANIM_ID: usize = 1;
+const TIMER_OSC_HIDE_ID: usize = 2;
+const TIMER_MODAL_ANIM_ID: usize = 3;
+const TIMER_ZOOM_SETTLE_ID: usize = 4;
+const TIMER_SELFTEST_CLOSE_ID: usize = 5;
+const OSC_HIDE_DELAY_MS: u32 = 1500;
+const ZOOM_ENVELOPE_SETTLE_IDLE_MS: u32 = 480;
+const ZOOM_TOAST_DURATION_MS: u64 = 750;
+const ZOOM_TOAST_FADE_MS: f32 = 220.0;
+const XBUTTON1_ID: u16 = 0x0001;
+const XBUTTON2_ID: u16 = 0x0002;
+
+/// Atomic re-entrancy guard for synchronous `SetWindowPos` -> `WM_SIZE` callbacks.
+/// MUST be an atomic static (never a `&mut self` field) so LLVM `noalias` optimization
+/// cannot dead-store-eliminate `true` across `SetWindowPos`, and so `WM_SIZE` never
+/// constructs a second `&mut ViewerApp` alias during programmatic resize.
+static IN_PROGRAMMATIC_RESIZE: AtomicBool = AtomicBool::new(false);
+
+/// Immediately engage Win32 native DWM window dragging via `SC_DRAGMOVE` (`SC_MOVE | 0x02`),
+/// bypassing `WM_NCLBUTTONDOWN(HTCAPTION)`'s internal 4px `DragDetect` freeze & jump!
+unsafe fn begin_instant_dwm_drag(hwnd: HWND) {
+    let _ = ReleaseCapture();
+    let _ = SendMessageW(hwnd, WM_SYSCOMMAND, WPARAM(SC_DRAGMOVE), LPARAM(0));
+}
+
+fn clean_display_path(p: impl AsRef<Path>) -> PathBuf {
+    let p = p.as_ref();
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        p.to_path_buf()
+    }
+}
+
+/// Compute a 1D envelope span `(origin, len)` <= `max_dim` that strictly contains `[req_lo, req_hi]`
+/// while expanding up to `[opt_lo, opt_hi]` when budget permits.
+fn compute_envelope_span(req_lo: i32, req_hi: i32, opt_lo: i32, opt_hi: i32, max_dim: i32) -> (i32, i32) {
+    let max_dim = max_dim.max(1);
+    let (rlo, rhi) = if req_hi - req_lo <= max_dim {
+        (req_lo, req_hi)
+    } else {
+        let mid = (req_lo as i64 + req_hi as i64) / 2;
+        let lo = (mid - (max_dim as i64) / 2) as i32;
+        (lo, lo + max_dim)
+    };
+    let dlo = rlo.min(opt_lo);
+    let dhi = rhi.max(opt_hi);
+    if dhi - dlo <= max_dim {
+        return (dlo, (dhi - dlo).max(1));
+    }
+    let req_mid = (rlo as i64 + rhi as i64) / 2;
+    let mut lo = ((req_mid - (max_dim as i64) / 2) as i32).min(rlo);
+    let hi = (lo + max_dim).max(rhi);
+    lo = (hi - max_dim).min(rlo);
+    (lo, (hi - lo).clamp(1, max_dim))
+}
+
+fn default_welcome_window_size(dpi_scale: f32, work_w: i32, work_h: i32) -> (i32, i32) {
+    let s = dpi_scale.clamp(1.0, 2.5);
+    let w = ((PREFS_PANEL_W * s).round() as i32).min(work_w).max(320.min(work_w));
+    let h = ((PREFS_PANEL_H * s).round() as i32).min(work_h).max(240.min(work_h));
+    (w, h)
+}
+
+fn is_interactive_osc_button(hit: OscHit) -> bool {
+    !matches!(
+        hit,
+        OscHit::None
+            | OscHit::TopTitleDrag
+            | OscHit::BottomBarBg
+            | OscHit::PlaylistHeader
+            | OscHit::ScrubBar(_)
+            | OscHit::PlaylistScrollbar(_)
+    )
+}
+
+struct ViewerApp {
+    hwnd: HWND,
+    exe_dir: PathBuf,
+    config: ZeroConfig,
+    config_dirty: bool,
+    no_activate: bool,
+    saved_on_close: bool,
+    library: Option<ImageLibrary>,
+    playlist_names: Vec<String>,
+    current_image: Option<Arc<DecodedImage>>,
+    current_frame_idx: usize,
+    anim_playing: bool,
+    rotation_quarters: u8,
+    flip_h: bool,
+    flip_v: bool,
+    zoom: f64,
+    pan_x: f64,
+    pan_y: f64,
+    target_zoom: f64,
+    target_pan_x: f64,
+    target_pan_y: f64,
+    win_zoom_anim: bool,
+    zoom_envelope_active: bool,
+    zoom_envelope_origin: (i32, i32),
+    win_zoom_center: (f64, f64),
+    last_zoom_input_at: Option<Instant>,
+    zoom_toast_pct: u32,
+    zoom_toast_until: Option<Instant>,
+    is_fullscreen: bool,
+    is_maximized: bool,
+    in_sizemove: bool,
+    modal_last_tick: Instant,
+    needs_redraw: bool,
+    closing: bool,
+    pre_fs_rect: RECT,
+    pre_fs_zoom: f64,
+    pre_fs_pan_x: f64,
+    pre_fs_pan_y: f64,
+    pre_fs_img_ptr: usize,
+    always_on_top: bool,
+    show_osd: bool,
+    top_osc_visible: bool,
+    top_osc_spring: Spring1D,
+    bot_osc_visible: bool,
+    bot_osc_spring: Spring1D,
+    welcome_enter: Spring1D,
+    playlist_spring: Spring1D,
+    osd_spring: Spring1D,
+    playlist_scroll_spring: Spring1D,
+    ambient_phase: f32,
+    playlist_visible: bool,
+    playlist_scroll: i32,
+    playlist_dragging_scroll: bool,
+    hover_hit: OscHit,
+    pressed_hit: OscHit,
+    hit_springs: Vec<(OscHit, TactileSpring)>,
+    hit_spring_snapshot: Vec<(OscHit, f32, f32)>,
+    hover_x: f32,
+    mouse_tracked: bool,
+    scrubbing: bool,
+    drag: MouseDragState,
+    prefs: Option<EmbeddedPrefs>,
+    saved_cfg_before_prefs: Option<ZeroConfig>,
+    pre_prefs_rect: Option<RECT>,
+    self_test_prefs_close_at: Option<Instant>,
+    renderer: Renderer,
+    client_w: i32,
+    client_h: i32,
+}
+
+impl ViewerApp {
+    fn open_path_initial(
+        hwnd: HWND,
+        initial_path: Option<&Path>,
+        no_activate: bool,
+        use_dcomp: bool,
+        initial_prefs: Option<(PrefsTab, Option<u32>)>,
+    ) -> Result<Box<Self>, String> {
+        let exe_dir = get_current_exe_dir();
+        let config = ZeroConfig::load_or_default(&exe_dir);
+        let always_on_top = config.general.always_on_top;
+
+        let mut library = None;
+        let mut playlist_names = Vec::new();
+        let mut current_image = None;
+
+        if let Some(p) = initial_path {
+            if p.exists() {
+                let d_opts = DecodeOptions {
+                    enable_icc: config.general.enable_icc,
+                    enable_exif_orient: config.general.enable_exif_orient,
+                };
+                let mut lib = ImageLibrary::open_with_options(
+                    p,
+                    config.general.sort_order,
+                    config.general.prefetch_neighbors,
+                    d_opts,
+                )?;
+                let img = lib.load_current()?;
+                playlist_names = lib.all_display_names();
+                library = Some(lib);
+                current_image = Some(img);
+            }
+        }
+
+        let init_dpi = (unsafe { GetDpiForWindow(hwnd).max(96) } as f32 / 96.0).clamp(1.0, 2.5);
+        let mem_enabled = config.general.remember_window && initial_prefs.is_none();
+
+        let (x, y, win_w, win_h, fit_zoom) = if let Some(ref img) = current_image {
+            let work = if mem_enabled {
+                if let (Some(lx), Some(ly)) = (config.general.last_win_x, config.general.last_win_y) {
+                    let lw = config.general.last_welcome_w.unwrap_or(860);
+                    let lh = config.general.last_welcome_h.unwrap_or(620);
+                    get_monitor_work_rect_for_pt(lx + lw / 2, ly + lh / 2)
+                } else {
+                    get_cursor_monitor_work_rect()
+                }
+            } else {
+                get_cursor_monitor_work_rect()
+            };
+            let work_w = (work.right - work.left).max(320);
+            let work_h = (work.bottom - work.top).max(240);
+            let (ww, wh, fz) = compute_autofit_window_size(img.width, img.height, work_w, work_h);
+            let (px, py) = if mem_enabled {
+                if let (Some(lx), Some(ly)) = (config.general.last_win_x, config.general.last_win_y) {
+                    let lw = config.general.last_welcome_w.unwrap_or(ww);
+                    let lh = config.general.last_welcome_h.unwrap_or(wh);
+                    let cx = lx + lw / 2;
+                    let cy = ly + lh / 2;
+                    (
+                        (cx - ww / 2).clamp(work.left, (work.right - ww).max(work.left)),
+                        (cy - wh / 2).clamp(work.top, (work.bottom - wh).max(work.top)),
+                    )
+                } else {
+                    (work.left + (work_w - ww) / 2, work.top + (work_h - wh) / 2)
+                }
+            } else {
+                (work.left + (work_w - ww) / 2, work.top + (work_h - wh) / 2)
+            };
+            (px, py, ww, wh, fz)
+        } else {
+            let work = if mem_enabled {
+                if let (Some(lx), Some(ly)) = (config.general.last_win_x, config.general.last_win_y) {
+                    let lw = config.general.last_welcome_w.unwrap_or(860);
+                    let lh = config.general.last_welcome_h.unwrap_or(620);
+                    get_monitor_work_rect_for_pt(lx + lw / 2, ly + lh / 2)
+                } else {
+                    get_cursor_monitor_work_rect()
+                }
+            } else {
+                get_cursor_monitor_work_rect()
+            };
+            let work_w = (work.right - work.left).max(320);
+            let work_h = (work.bottom - work.top).max(240);
+            let (def_w, def_h) = default_welcome_window_size(init_dpi, work_w, work_h);
+            let min_w = ((560.0 * init_dpi).round() as i32).min(work_w);
+            let min_h = ((420.0 * init_dpi).round() as i32).min(work_h);
+            let (ww, wh) = if mem_enabled {
+                let rw = config.general.last_welcome_w.unwrap_or(def_w).clamp(min_w, work_w);
+                let rh = config.general.last_welcome_h.unwrap_or(def_h).clamp(min_h, work_h);
+                (rw, rh)
+            } else {
+                (def_w, def_h)
+            };
+            let (px, py) = if mem_enabled {
+                if let (Some(lx), Some(ly)) = (config.general.last_win_x, config.general.last_win_y) {
+                    (
+                        lx.clamp(work.left, (work.right - ww).max(work.left)),
+                        ly.clamp(work.top, (work.bottom - wh).max(work.top)),
+                    )
+                } else {
+                    (work.left + (work_w - ww) / 2, work.top + (work_h - wh) / 2)
+                }
+            } else {
+                (work.left + (work_w - ww) / 2, work.top + (work_h - wh) / 2)
+            };
+            (px, py, ww, wh, 1.0)
+        };
+
+        unsafe {
+            let z_after = if always_on_top { HWND_TOPMOST } else { HWND_NOTOPMOST };
+            let _ = SetWindowPos(hwnd, z_after, x, y, win_w, win_h, SWP_NOACTIVATE | SWP_FRAMECHANGED);
+            apply_shadowless_win11_style(hwnd);
+        }
+
+        let mut renderer = Renderer::new(hwnd, win_w as u32, win_h as u32, use_dcomp)?;
+        if !renderer.has_dcomp() {
+            unsafe {
+                apply_window_opacity(hwnd, config.general.window_opacity);
+            }
+        }
+        if !config.general.wallpaper_path.trim().is_empty() {
+            renderer.ensure_wallpaper_loaded(&config.general.wallpaper_path);
+        }
+        if let Some(ref img) = current_image {
+            if let Some(frame0) = img.frames.first() {
+                renderer.upload_frame(frame0, 0, false, false)?;
+            }
+        }
+
+        let has_img = current_image.is_some();
+        let init_top_alpha = if has_img { 0.0 } else { 1.0 };
+        let init_img_ptr = current_image
+            .as_ref()
+            .map(Arc::as_ptr)
+            .map(|p| p as usize)
+            .unwrap_or(0);
+        let mut welcome_enter = Spring1D::new(if has_img || initial_prefs.is_some() { 1.0 } else { 0.0 });
+        welcome_enter.target = 1.0;
+
+        let mut app = Box::new(Self {
+            hwnd,
+            exe_dir,
+            config,
+            config_dirty: false,
+            no_activate,
+            saved_on_close: false,
+            library,
+            playlist_names,
+            current_image,
+            current_frame_idx: 0,
+            anim_playing: true,
+            rotation_quarters: 0,
+            flip_h: false,
+            flip_v: false,
+            zoom: fit_zoom,
+            pan_x: 0.0,
+            pan_y: 0.0,
+            target_zoom: fit_zoom,
+            target_pan_x: 0.0,
+            target_pan_y: 0.0,
+            win_zoom_anim: false,
+            zoom_envelope_active: false,
+            zoom_envelope_origin: (x, y),
+            win_zoom_center: (x as f64 + win_w as f64 * 0.5, y as f64 + win_h as f64 * 0.5),
+            last_zoom_input_at: None,
+            zoom_toast_pct: 100,
+            zoom_toast_until: None,
+            is_fullscreen: false,
+            is_maximized: false,
+            in_sizemove: false,
+            modal_last_tick: Instant::now(),
+            needs_redraw: false,
+            closing: false,
+            pre_fs_rect: RECT {
+                left: x,
+                top: y,
+                right: x + win_w,
+                bottom: y + win_h,
+            },
+            pre_fs_zoom: fit_zoom,
+            pre_fs_pan_x: 0.0,
+            pre_fs_pan_y: 0.0,
+            pre_fs_img_ptr: init_img_ptr,
+            always_on_top,
+            show_osd: false,
+            top_osc_visible: !has_img,
+            top_osc_spring: Spring1D::new(init_top_alpha),
+            bot_osc_visible: false,
+            bot_osc_spring: Spring1D::new(0.0),
+            welcome_enter,
+            playlist_spring: Spring1D::new(0.0),
+            osd_spring: Spring1D::new(0.0),
+            playlist_scroll_spring: Spring1D::new(0.0),
+            ambient_phase: 0.4,
+            playlist_visible: false,
+            playlist_scroll: 0,
+            playlist_dragging_scroll: false,
+            hover_hit: OscHit::None,
+            pressed_hit: OscHit::None,
+            hit_springs: Vec::new(),
+            hit_spring_snapshot: Vec::new(),
+            hover_x: 0.0,
+            mouse_tracked: false,
+            scrubbing: false,
+            drag: MouseDragState::default(),
+            prefs: None,
+            saved_cfg_before_prefs: None,
+            pre_prefs_rect: None,
+            self_test_prefs_close_at: None,
+            renderer,
+            client_w: win_w,
+            client_h: win_h,
+        });
+
+        if let Some((tab, close_ms)) = initial_prefs {
+            app.open_preferences_window(tab);
+            if let Some(ms) = close_ms {
+                let dur = Duration::from_millis(ms.max(50) as u64);
+                app.self_test_prefs_close_at = Some(Instant::now() + dur);
+                unsafe {
+                    let _ = SetTimer(hwnd, TIMER_SELFTEST_CLOSE_ID, ms.max(50), None);
+                }
+            }
+        }
+
+        app.update_window_title();
+        app.redraw();
+        app.schedule_anim_timer();
+
+        unsafe {
+            let _ = ShowWindow(hwnd, if no_activate { SW_SHOWNOACTIVATE } else { SW_SHOW });
+        }
+        Ok(app)
+    }
+
+    fn set_window_pos_guarded(
+        &mut self,
+        insert_after: Option<HWND>,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        flags: windows::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS,
+    ) {
+        IN_PROGRAMMATIC_RESIZE.store(true, Ordering::SeqCst);
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, insert_after.unwrap_or_default(), x, y, cx, cy, flags);
+        }
+        IN_PROGRAMMATIC_RESIZE.store(false, Ordering::SeqCst);
+    }
+
+    fn current_img_ptr(&self) -> usize {
+        self.current_image
+            .as_ref()
+            .map(Arc::as_ptr)
+            .map(|p| p as usize)
+            .unwrap_or(0)
+    }
+
+    fn sync_hit_spring_targets(&mut self) {
+        let mut active_hits = [OscHit::None; 2];
+        let mut count = 0usize;
+        if is_interactive_osc_button(self.hover_hit) {
+            active_hits[count] = self.hover_hit;
+            count += 1;
+        }
+        if is_interactive_osc_button(self.pressed_hit) && self.pressed_hit != self.hover_hit {
+            active_hits[count] = self.pressed_hit;
+            count += 1;
+        }
+        for h in active_hits[..count].iter().copied() {
+            if !self.hit_springs.iter().any(|(k, _)| *k == h) {
+                self.hit_springs.push((h, TactileSpring::new()));
+            }
+        }
+        for (k, sp) in &mut self.hit_springs {
+            sp.hover.target = if *k == self.hover_hit { 1.0 } else { 0.0 };
+            sp.press.target = if *k == self.pressed_hit { 1.0 } else { 0.0 };
+        }
+    }
+
+    fn is_dynamic_wallpaper_live(&self) -> bool {
+        self.current_image.is_none()
+            && self.config.general.ui_theme == UiTheme::LiquidGlass
+            && self.config.general.wallpaper_path.trim().is_empty()
+    }
+
+    fn show_zoom_toast(&mut self, zoom: f64) {
+        self.zoom_toast_pct = (zoom * 100.0).round().clamp(1.0, 9999.0) as u32;
+        self.zoom_toast_until = Some(Instant::now() + Duration::from_millis(ZOOM_TOAST_DURATION_MS));
+    }
+
+    fn zoom_toast_state(&self) -> Option<(u32, f32)> {
+        let until = self.zoom_toast_until?;
+        let now = Instant::now();
+        if now >= until {
+            return None;
+        }
+        let rem_ms = until.duration_since(now).as_secs_f32() * 1000.0;
+        let alpha = (rem_ms / ZOOM_TOAST_FADE_MS).clamp(0.0, 1.0);
+        Some((self.zoom_toast_pct, alpha))
+    }
+
+    fn compute_tight_rect_for_zoom(&self, zoom: f64) -> (i32, i32, i32, i32) {
+        let (iw, ih) = self.effective_image_dims();
+        let sw_f = (iw.max(1) as f64 * zoom).max(1.0);
+        let sh_f = (ih.max(1) as f64 * zoom).max(1.0);
+        let max_dim = MAX_WINDOW_ZOOM_DIM as f64;
+        let (nw, nh) = if sw_f <= max_dim && sh_f <= max_dim {
+            (sw_f.round().max(1.0) as i32, sh_f.round().max(1.0) as i32)
+        } else {
+            let cap_scale = (max_dim / sw_f).min(max_dim / sh_f);
+            (
+                (sw_f * cap_scale).round().max(1.0) as i32,
+                (sh_f * cap_scale).round().max(1.0) as i32,
+            )
+        };
+        let work = get_window_monitor_work_rect(self.hwnd);
+        let work_w = (work.right - work.left).max(128);
+        let work_h = (work.bottom - work.top).max(128);
+        let (win_cx, win_cy) = self.win_zoom_center;
+        let min_vis_x = 80.min(nw).min(work_w);
+        let min_vis_y = 60.min(nh).min(work_h);
+        let nx = ((win_cx - nw as f64 * 0.5).round() as i32)
+            .clamp(work.left - nw + min_vis_x, work.right - min_vis_x);
+        let ny = ((win_cy - nh as f64 * 0.5).round() as i32)
+            .clamp(work.top - nh + min_vis_y, work.bottom - min_vis_y);
+        (nx, ny, nw, nh)
+    }
+
+    fn schedule_zoom_settle_timer(&mut self) {
+        self.last_zoom_input_at = Some(Instant::now());
+        unsafe {
+            let _ = SetTimer(
+                self.hwnd,
+                TIMER_ZOOM_SETTLE_ID,
+                ZOOM_ENVELOPE_SETTLE_IDLE_MS,
+                None,
+            );
+        }
+    }
+
+    fn cancel_zoom_settle_timer(&mut self) {
+        self.last_zoom_input_at = None;
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_ZOOM_SETTLE_ID);
+        }
+    }
+
+    fn live_envelope_quad_center(&self) -> (f32, f32) {
+        let (iw, ih) = self.effective_image_dims();
+        let sw_f = (iw.max(1) as f64 * self.zoom).max(1.0);
+        let sh_f = (ih.max(1) as f64 * self.zoom).max(1.0);
+        let max_dim = MAX_WINDOW_ZOOM_DIM as f64;
+        let (eff_w, eff_h) = if sw_f <= max_dim && sh_f <= max_dim {
+            (sw_f, sh_f)
+        } else {
+            let cap = (max_dim / sw_f).min(max_dim / sh_f);
+            (sw_f * cap, sh_f * cap)
+        };
+        let work = get_window_monitor_work_rect(self.hwnd);
+        let work_w = (work.right - work.left).max(128) as f64;
+        let work_h = (work.bottom - work.top).max(128) as f64;
+        let min_vis_x = 80.0_f64.min(eff_w).min(work_w);
+        let min_vis_y = 60.0_f64.min(eff_h).min(work_h);
+        let cx = self.win_zoom_center.0.clamp(
+            work.left as f64 - eff_w * 0.5 + min_vis_x,
+            work.right as f64 + eff_w * 0.5 - min_vis_x,
+        );
+        let cy = self.win_zoom_center.1.clamp(
+            work.top as f64 - eff_h * 0.5 + min_vis_y,
+            work.bottom as f64 + eff_h * 0.5 - min_vis_y,
+        );
+        (
+            (cx - self.zoom_envelope_origin.0 as f64) as f32,
+            (cy - self.zoom_envelope_origin.1 as f64) as f32,
+        )
+    }
+
+    /// Zero-flicker two-phase DirectComposition envelope transition (both Expand and Settle):
+    /// 1. Stage a new composition swapchain while keeping the old swapchain live on `dcomp_visual`.
+    /// 2. Render & `Present(0)` the exact screen-matching frame into the new swapchain.
+    /// 3. Atomically switch `dcomp_visual.SetContent(&new_sc)` + `SetOffsetX2/Y2(new - old)` + `Commit()` + `DwmFlush()`.
+    /// 4. At the start of the fresh VBlank, reset visual offset to `(0, 0)`, commit, and move/resize the HWND with `SWP_NOREDRAW`.
+    fn transition_dcomp_envelope(
+        &mut self,
+        new_x: i32,
+        new_y: i32,
+        new_w: i32,
+        new_h: i32,
+        active_after: bool,
+    ) {
+        let mut wr = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(self.hwnd, &mut wr);
+        }
+        let old_x = wr.left;
+        let old_y = wr.top;
+        let old_w = self.client_w;
+        let old_h = self.client_h;
+
+        self.zoom_envelope_active = active_after;
+        if active_after {
+            self.zoom_envelope_origin = (new_x, new_y);
+        }
+        self.client_w = new_w;
+        self.client_h = new_h;
+
+        if old_x == new_x && old_y == new_y && old_w == new_w && old_h == new_h {
+            self.renderer.reset_dcomp_offset_and_commit();
+            if !active_after {
+                self.renderer.release_unused_glass_targets();
+            }
+            self.redraw_with_sync(0);
+            return;
+        }
+
+        if self.renderer.has_dcomp() {
+            if let Ok(staged_old) = self.renderer.stage_new_dcomp_swapchain(new_w as u32, new_h as u32) {
+                self.redraw_with_sync(0);
+                self.renderer
+                    .commit_staged_dcomp_visual((new_x - old_x) as f32, (new_y - old_y) as f32);
+                self.renderer.reset_dcomp_offset_and_commit();
+                self.set_window_pos_guarded(
+                    None,
+                    new_x,
+                    new_y,
+                    new_w,
+                    new_h,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOREDRAW,
+                );
+                drop(staged_old);
+                if !active_after {
+                    self.renderer.release_unused_glass_targets();
+                }
+                return;
+            }
+        }
+
+        let _ = self
+            .renderer
+            .resize_streaming(new_w as u32, new_h as u32, active_after);
+        self.redraw_with_sync(0);
+        self.set_window_pos_guarded(
+            None,
+            new_x,
+            new_y,
+            new_w,
+            new_h,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOREDRAW,
+        );
+    }
+
+    fn settle_zoom_envelope_now(&mut self) {
+        self.cancel_zoom_settle_timer();
+        if !self.zoom_envelope_active {
+            self.win_zoom_anim = false;
+            return;
+        }
+        self.win_zoom_anim = false;
+        self.zoom = self.target_zoom;
+        self.pan_x = self.target_pan_x;
+        self.pan_y = self.target_pan_y;
+        if self.current_image.is_some() && !self.is_fullscreen && !self.is_maximized {
+            let (nx, ny, nw, nh) = self.compute_tight_rect_for_zoom(self.zoom);
+            if self.closing {
+                self.zoom_envelope_active = false;
+                self.client_w = nw;
+                self.client_h = nh;
+                self.renderer.reset_dcomp_offset_and_commit();
+                self.set_window_pos_guarded(
+                    None,
+                    nx,
+                    ny,
+                    nw,
+                    nh,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOREDRAW,
+                );
+            } else {
+                self.transition_dcomp_envelope(nx, ny, nw, nh, false);
+            }
+        } else {
+            self.zoom_envelope_active = false;
+            self.renderer.reset_dcomp_offset_and_commit();
+        }
+    }
+
+    fn resolved_theme_visuals(&mut self) -> (bool, bool, [f32; 3], bool) {
+        if !self.config.general.wallpaper_path.trim().is_empty() {
+            self.renderer
+                .ensure_wallpaper_loaded(&self.config.general.wallpaper_path);
+        }
+        let (backdrop_is_light, card_is_dark) = self.renderer.resolve_theme_polarity(
+            self.config.general.ui_theme,
+            self.config.general.theme_tone,
+            &self.config.general.wallpaper_path,
+            &self.config.general.dynamic_wallpaper,
+            self.config.general.card_bg_preset,
+        );
+        let eff_hex = if self.config.general.accent_hex.trim().is_empty() {
+            if self.config.general.ui_theme == UiTheme::LiquidGlass {
+                "#0A84FF"
+            } else {
+                "#EB457D"
+            }
+        } else {
+            self.config.general.accent_hex.as_str()
+        };
+        let is_dark_ui = if self.config.general.ui_theme == UiTheme::LiquidGlass {
+            !backdrop_is_light
+        } else {
+            card_is_dark
+        };
+        let (accent_rgb, accent_fg_dark) = resolve_accent_rgb_f32(eff_hex, is_dark_ui);
+        (backdrop_is_light, card_is_dark, accent_rgb, accent_fg_dark)
+    }
+
+    fn save_window_memory_if_needed(&mut self) {
+        if self.saved_on_close {
+            return;
+        }
+        self.saved_on_close = true;
+        if self.no_activate || self.self_test_prefs_close_at.is_some() {
+            return;
+        }
+        self.settle_zoom_envelope_now();
+        let mut need_save = self.config_dirty;
+        if self.config.general.remember_window {
+            let rc = if self.is_fullscreen || self.is_maximized {
+                self.pre_fs_rect
+            } else if let Some(pre) = self.pre_prefs_rect {
+                pre
+            } else {
+                let mut cur = RECT::default();
+                unsafe {
+                    let _ = GetWindowRect(self.hwnd, &mut cur);
+                }
+                cur
+            };
+            let rw = rc.right - rc.left;
+            let rh = rc.bottom - rc.top;
+            if rw >= 120 && rh >= 80 {
+                self.config.general.last_win_x = Some(rc.left);
+                self.config.general.last_win_y = Some(rc.top);
+                if self.current_image.is_none() {
+                    self.config.general.last_welcome_w = Some(rw);
+                    self.config.general.last_welcome_h = Some(rh);
+                }
+                need_save = true;
+            }
+        }
+        if need_save {
+            let _ = self.config.save(&self.exe_dir);
+            self.config_dirty = false;
+        }
+    }
+
+    fn has_fast_motion(&self) -> bool {
+        self.win_zoom_anim
+            || self.zoom_toast_until.is_some()
+            || self.prefs.as_ref().map(|p| p.is_animating()).unwrap_or(false)
+            || self.top_osc_spring.is_active()
+            || self.bot_osc_spring.is_active()
+            || self.welcome_enter.is_active()
+            || self.playlist_spring.is_active()
+            || self.osd_spring.is_active()
+            || self.playlist_scroll_spring.is_active()
+            || (self.target_zoom - self.zoom).abs() > 1e-4
+            || (self.target_pan_x - self.pan_x).abs() > 0.25
+            || (self.target_pan_y - self.pan_y).abs() > 0.25
+            || self
+                .hit_springs
+                .iter()
+                .any(|(_, sp)| sp.hover.is_active() || sp.press.is_active())
+    }
+
+    fn sync_window_opacity(&mut self) {
+        unsafe {
+            if self.renderer.has_dcomp() {
+                apply_window_opacity(self.hwnd, 100);
+            } else {
+                apply_window_opacity(self.hwnd, self.config.general.window_opacity);
+            }
+        }
+    }
+
+    fn is_animating(&self) -> bool {
+        if self.closing || self.in_sizemove {
+            return false;
+        }
+        self.needs_redraw || self.has_fast_motion() || self.is_dynamic_wallpaper_live()
+    }
+
+    fn step_animations(&mut self, dt: f32) {
+        let dt = dt.clamp(0.001, 0.05);
+
+        // 1. Continuous smooth hardware-VSync dynamic wallpaper (zero start-stop decay stutter!)
+        if self.is_dynamic_wallpaper_live() {
+            self.ambient_phase += dt;
+        }
+
+        // 2. Embedded Preferences spring physics
+        if let Some(ref mut prefs) = self.prefs {
+            prefs.step_animations(dt);
+        }
+
+        // 3. Zoom percentage toast fade timer
+        if let Some(until) = self.zoom_toast_until {
+            if Instant::now() >= until {
+                self.zoom_toast_until = None;
+                self.needs_redraw = true;
+            }
+        }
+
+        // 4. Smooth damped springs for OSC & overlays
+        self.welcome_enter.step(340.0, 26.0, dt, 0.0, 1.03);
+        let (tk, td) = if self.top_osc_spring.target > 0.5 { (380.0, 27.0) } else { (340.0, 31.0) };
+        self.top_osc_spring.step(tk, td, dt, 0.0, 1.03);
+        let (bk, bd) = if self.bot_osc_spring.target > 0.5 { (380.0, 27.0) } else { (340.0, 31.0) };
+        self.bot_osc_spring.step(bk, bd, dt, 0.0, 1.03);
+        self.playlist_spring.step(380.0, 27.0, dt, 0.0, 1.03);
+        self.osd_spring.step(420.0, 28.0, dt, 0.0, 1.03);
+        self.playlist_scroll_spring.step(360.0, 32.0, dt, 0.0, self.playlist_names.len() as f32);
+
+        // 5. Per-button tactile hover/press elastic springs
+        for (_, sp) in &mut self.hit_springs {
+            sp.step(dt);
+        }
+        self.hit_springs.retain(|(_, sp)| !sp.is_idle_zero());
+
+        // 6. Smooth whole-window zoom interpolation:
+        //    - With DirectComposition: Transparent Envelope GPU Zoom (0 SetWindowPos, 0 ResizeBuffers, 0 ghosting!)
+        //    - Fallback (non-DComp): direct resize streaming
+        if self.win_zoom_anim {
+            if self.current_image.is_none() || self.is_fullscreen || self.is_maximized {
+                self.win_zoom_anim = false;
+                self.zoom_envelope_active = false;
+            } else {
+                let ln_cur = self.zoom.max(1e-4).ln();
+                let ln_tgt = self.target_zoom.max(1e-4).ln();
+                let a = 1.0 - (-22.0 * dt as f64).exp();
+                let settled = (ln_tgt - ln_cur).abs() < 8e-4;
+                let next_z = if settled {
+                    self.target_zoom
+                } else {
+                    (ln_cur + (ln_tgt - ln_cur) * a).exp()
+                };
+
+                self.zoom = next_z;
+                if settled {
+                    self.pan_x = self.target_pan_x;
+                    self.pan_y = self.target_pan_y;
+                } else {
+                    self.pan_x += (self.target_pan_x - self.pan_x) * a;
+                    self.pan_y += (self.target_pan_y - self.pan_y) * a;
+                }
+
+                if self.zoom_envelope_active {
+                    if settled {
+                        self.win_zoom_anim = false;
+                        let idle_ready = self
+                            .last_zoom_input_at
+                            .map(|t| t.elapsed() >= Duration::from_millis(ZOOM_ENVELOPE_SETTLE_IDLE_MS as u64))
+                            .unwrap_or(true);
+                        if idle_ready {
+                            self.settle_zoom_envelope_now();
+                        }
+                    }
+                } else {
+                    if settled {
+                        self.win_zoom_anim = false;
+                    }
+                    let (nx, ny, nw, nh) = self.compute_tight_rect_for_zoom(next_z);
+                    let mut cur_r = RECT::default();
+                    unsafe {
+                        let _ = GetWindowRect(self.hwnd, &mut cur_r);
+                    }
+                    if nx != cur_r.left || ny != cur_r.top || nw != self.client_w || nh != self.client_h {
+                        self.client_w = nw;
+                        self.client_h = nh;
+                        self.set_window_pos_guarded(
+                            None,
+                            nx,
+                            ny,
+                            nw,
+                            nh,
+                            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOREDRAW,
+                        );
+                        let _ = self.renderer.resize_streaming(nw as u32, nh as u32, self.win_zoom_anim);
+                    } else if !self.win_zoom_anim {
+                        let _ = self.renderer.resize_streaming(nw as u32, nh as u32, false);
+                    }
+                }
+            }
+        } else {
+            // 7. Smooth cursor-anchored zoom & pan interpolation (Fullscreen / Maximized / Oversized)
+            let dz = (self.target_zoom - self.zoom).abs();
+            let dpx = (self.target_pan_x - self.pan_x).abs();
+            let dpy = (self.target_pan_y - self.pan_y).abs();
+            if dz > 1e-4 || dpx > 0.25 || dpy > 0.25 {
+                let a = 1.0 - (-24.0 * dt as f64).exp();
+                self.zoom += (self.target_zoom - self.zoom) * a;
+                self.pan_x += (self.target_pan_x - self.pan_x) * a;
+                self.pan_y += (self.target_pan_y - self.pan_y) * a;
+                if (self.target_zoom - self.zoom).abs() <= 1e-4 {
+                    self.zoom = self.target_zoom;
+                }
+                if (self.target_pan_x - self.pan_x).abs() <= 0.25 {
+                    self.pan_x = self.target_pan_x;
+                }
+                if (self.target_pan_y - self.pan_y).abs() <= 0.25 {
+                    self.pan_y = self.target_pan_y;
+                }
+            }
+        }
+    }
+
+    fn dpi_scale(&self) -> f32 {
+        let dpi = unsafe { GetDpiForWindow(self.hwnd).max(96) };
+        (dpi as f32 / 96.0).clamp(1.0, 2.5)
+    }
+
+    fn effective_image_dims(&self) -> (u32, u32) {
+        let Some(ref img) = self.current_image else {
+            return (1, 1);
+        };
+        if self.rotation_quarters % 2 == 1 {
+            (img.height, img.width)
+        } else {
+            (img.width, img.height)
+        }
+    }
+
+    fn update_window_title(&self) {
+        let title = if let Some(ref lib) = self.library {
+            format!(
+                "{} [{}/{}] — Zero",
+                lib.current_display_name(),
+                lib.current_index() + 1,
+                lib.len()
+            )
+        } else {
+            "Zero (零)".to_string()
+        };
+        let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let _ = SetWindowTextW(self.hwnd, PCWSTR(wide.as_ptr()));
+        }
+    }
+
+    fn apply_loaded_image(&mut self, img: Arc<DecodedImage>) {
+        self.stop_anim_timer();
+        self.cancel_zoom_settle_timer();
+        self.win_zoom_anim = false;
+        self.zoom_envelope_active = false;
+        self.renderer.reset_dcomp_offset_and_commit();
+        self.zoom_toast_until = None;
+        self.prefs = None;
+        self.pre_prefs_rect = None;
+        self.saved_cfg_before_prefs = None;
+        let was_blank = self.current_image.is_none();
+        self.current_image = Some(img);
+        self.current_frame_idx = 0;
+        self.anim_playing = true;
+        self.rotation_quarters = 0;
+        self.flip_h = false;
+        self.flip_v = false;
+        self.pan_x = 0.0;
+        self.pan_y = 0.0;
+        self.target_pan_x = 0.0;
+        self.target_pan_y = 0.0;
+
+        self.upload_current_frame();
+        self.refit_window_to_image();
+        if was_blank {
+            // Immediately clear welcome top bar unless cursor is genuinely inside the top hover zone!
+            self.set_top_osc_visible(false);
+            self.set_bot_osc_visible(false);
+            self.top_osc_spring.snap(0.0);
+            self.bot_osc_spring.snap(0.0);
+        }
+        self.update_window_title();
+        self.redraw();
+        self.schedule_anim_timer();
+    }
+
+    fn upload_current_frame(&mut self) {
+        if let Some(ref img) = self.current_image {
+            if let Some(frame) = img.frames.get(self.current_frame_idx) {
+                let _ = self
+                    .renderer
+                    .upload_frame(frame, self.rotation_quarters, self.flip_h, self.flip_v);
+            }
+        }
+    }
+
+    fn refit_window_to_image(&mut self) {
+        let prev_env_center = if self.zoom_envelope_active {
+            Some((
+                self.win_zoom_center.0.round() as i32,
+                self.win_zoom_center.1.round() as i32,
+            ))
+        } else {
+            None
+        };
+        self.cancel_zoom_settle_timer();
+        self.win_zoom_anim = false;
+        if self.zoom_envelope_active {
+            self.zoom_envelope_active = false;
+            self.renderer.reset_dcomp_offset_and_commit();
+        }
+        // Blank Welcome Page: NEVER shrink to (1,1) -> 64x64 tiny square!
+        if self.current_image.is_none() {
+            if self.is_fullscreen || self.is_maximized {
+                return;
+            }
+            let work = get_window_monitor_work_rect(self.hwnd);
+            let work_w = (work.right - work.left).max(320);
+            let work_h = (work.bottom - work.top).max(240);
+            let (win_w, win_h) = default_welcome_window_size(self.dpi_scale(), work_w, work_h);
+            let new_x = work.left + (work_w - win_w) / 2;
+            let new_y = work.top + (work_h - win_h) / 2;
+            self.zoom = 1.0;
+            self.target_zoom = 1.0;
+            self.pan_x = 0.0;
+            self.pan_y = 0.0;
+            self.target_pan_x = 0.0;
+            self.target_pan_y = 0.0;
+            self.client_w = win_w;
+            self.client_h = win_h;
+            self.set_window_pos_guarded(None, new_x, new_y, win_w, win_h, SWP_NOZORDER | SWP_NOACTIVATE);
+            let _ = self.renderer.resize(win_w as u32, win_h as u32);
+            return;
+        }
+
+        let (iw, ih) = self.effective_image_dims();
+        if self.is_fullscreen {
+            let fit = (self.client_w as f64 / iw as f64).min(self.client_h as f64 / ih as f64);
+            self.zoom = fit;
+            self.target_zoom = fit;
+            self.pan_x = 0.0;
+            self.pan_y = 0.0;
+            self.target_pan_x = 0.0;
+            self.target_pan_y = 0.0;
+            return;
+        }
+
+        if self.is_maximized {
+            // Aspect-ratio-locked Maximize: fills work_w x work_h cleanly with ZERO black bars!
+            let work = get_window_monitor_work_rect(self.hwnd);
+            let work_w = (work.right - work.left).max(320);
+            let work_h = (work.bottom - work.top).max(240);
+            let fit = (work_w as f64 / iw.max(1) as f64).min(work_h as f64 / ih.max(1) as f64);
+            let mw = ((iw as f64 * fit).round() as i32).clamp(1, work_w);
+            let mh = ((ih as f64 * fit).round() as i32).clamp(1, work_h);
+            let mx = work.left + (work_w - mw) / 2;
+            let my = work.top + (work_h - mh) / 2;
+            self.zoom = fit;
+            self.target_zoom = fit;
+            self.pan_x = 0.0;
+            self.pan_y = 0.0;
+            self.target_pan_x = 0.0;
+            self.target_pan_y = 0.0;
+            self.client_w = mw;
+            self.client_h = mh;
+            self.set_window_pos_guarded(None, mx, my, mw, mh, SWP_NOZORDER | SWP_NOACTIVATE);
+            let _ = self.renderer.resize(mw as u32, mh as u32);
+            return;
+        }
+
+        let work = get_window_monitor_work_rect(self.hwnd);
+        let work_w = (work.right - work.left).max(320);
+        let work_h = (work.bottom - work.top).max(240);
+        let (win_w, win_h, fit_zoom) = compute_autofit_window_size(iw, ih, work_w, work_h);
+
+        let (cx, cy) = if let Some(pc) = prev_env_center {
+            pc
+        } else {
+            let mut cur = RECT::default();
+            unsafe {
+                let _ = GetWindowRect(self.hwnd, &mut cur);
+            }
+            ((cur.left + cur.right) / 2, (cur.top + cur.bottom) / 2)
+        };
+        let new_x = (cx - win_w / 2).clamp(work.left, (work.right - win_w).max(work.left));
+        let new_y = (cy - win_h / 2).clamp(work.top, (work.bottom - win_h).max(work.top));
+
+        self.zoom = fit_zoom;
+        self.target_zoom = fit_zoom;
+        self.pan_x = 0.0;
+        self.pan_y = 0.0;
+        self.target_pan_x = 0.0;
+        self.target_pan_y = 0.0;
+        self.client_w = win_w;
+        self.client_h = win_h;
+
+        self.set_window_pos_guarded(None, new_x, new_y, win_w, win_h, SWP_NOZORDER | SWP_NOACTIVATE);
+        let _ = self.renderer.resize(win_w as u32, win_h as u32);
+    }
+
+    fn set_zoom_scale_centered(&mut self, desired_zoom: f64) {
+        if self.current_image.is_none() {
+            return;
+        }
+        let mut wr = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(self.hwnd, &mut wr);
+        }
+        let cx = (wr.left + wr.right) / 2;
+        let cy = (wr.top + wr.bottom) / 2;
+        self.apply_zoom_at_screen_pt(desired_zoom, cx, cy);
+    }
+
+    fn zoom_by_factor_at_screen_pt(&mut self, factor: f64, screen_x: i32, screen_y: i32) {
+        if self.current_image.is_none() {
+            return;
+        }
+        let base_zoom = if self.is_fullscreen || self.is_maximized {
+            self.target_zoom
+        } else {
+            self.target_zoom
+        };
+        let desired = base_zoom * factor;
+        self.apply_zoom_at_screen_pt(desired, screen_x, screen_y);
+    }
+
+    fn zoom_step_at_screen_pt(&mut self, zoom_in: bool, screen_x: i32, screen_y: i32) {
+        let step = self.config.general.zoom_step.clamp(1.05, 1.5);
+        let factor = if zoom_in { step } else { 1.0 / step };
+        self.zoom_by_factor_at_screen_pt(factor, screen_x, screen_y);
+    }
+
+    /// DirectComposition Transparent Envelope GPU Zoom (zero per-frame SetWindowPos/ResizeBuffers -> zero ghosting!)
+    fn apply_zoom_at_screen_pt(&mut self, desired_zoom: f64, screen_x: i32, screen_y: i32) {
+        let (iw, ih) = self.effective_image_dims();
+
+        // Zooming via wheel/hotkey while maximized smoothly exits maximized state so window scales freely (zero black frame!)
+        if !self.is_fullscreen && self.is_maximized && self.config.general.resize_window_on_zoom {
+            self.is_maximized = false;
+        }
+
+        if !self.is_fullscreen && !self.is_maximized && self.config.general.resize_window_on_zoom {
+            let mut wr = RECT::default();
+            unsafe {
+                let _ = GetWindowRect(self.hwnd, &mut wr);
+            }
+            if !self.win_zoom_anim && !self.zoom_envelope_active {
+                self.win_zoom_center = (
+                    (wr.left + wr.right) as f64 * 0.5,
+                    (wr.top + wr.bottom) as f64 * 0.5,
+                );
+                self.zoom_envelope_origin = (wr.left, wr.top);
+            }
+            let work = get_window_monitor_work_rect(self.hwnd);
+            let old_win = WinRect {
+                left: wr.left,
+                top: wr.top,
+                right: wr.right,
+                bottom: wr.bottom,
+            };
+            let work_r = WinRect {
+                left: work.left,
+                top: work.top,
+                right: work.right,
+                bottom: work.bottom,
+            };
+            let (_, new_zoom, new_px, new_py) = compute_window_zoom_rect(
+                iw,
+                ih,
+                self.target_zoom,
+                desired_zoom,
+                old_win,
+                self.target_pan_x,
+                self.target_pan_y,
+                screen_x,
+                screen_y,
+                work_r,
+            );
+
+            self.show_zoom_toast(new_zoom);
+            self.target_zoom = new_zoom;
+            self.target_pan_x = new_px;
+            self.target_pan_y = new_py;
+
+            let (tx, ty, tw, th) = self.compute_tight_rect_for_zoom(new_zoom);
+            let same_zoom = (new_zoom - self.zoom).abs() <= 1e-4 && !self.zoom_envelope_active;
+            if same_zoom && tw == self.client_w && th == self.client_h {
+                self.win_zoom_anim = false;
+                self.needs_redraw = true;
+                return;
+            }
+
+            if self.renderer.has_dcomp() {
+                self.schedule_zoom_settle_timer();
+                let cur_l = wr.left;
+                let cur_t = wr.top;
+                let cur_r = wr.left + self.client_w;
+                let cur_b = wr.top + self.client_h;
+                let fits_inside_cur = tx >= cur_l && ty >= cur_t && (tx + tw) <= cur_r && (ty + th) <= cur_b;
+
+                if !fits_inside_cur {
+                    // Expand transparent DComp envelope ONCE to cover monitor work area + current/target quads (+ 1.6x headroom beyond work)!
+                    let (cur_ql, cur_qt, cur_qr, cur_qb) = if self.zoom_envelope_active {
+                        let (qcx, qcy) = self.live_envelope_quad_center();
+                        let cur_sw = ((iw.max(1) as f64 * self.zoom).max(1.0)).min(MAX_WINDOW_ZOOM_DIM as f64);
+                        let cur_sh = ((ih.max(1) as f64 * self.zoom).max(1.0)).min(MAX_WINDOW_ZOOM_DIM as f64);
+                        let scx = self.zoom_envelope_origin.0 as f64 + qcx as f64;
+                        let scy = self.zoom_envelope_origin.1 as f64 + qcy as f64;
+                        (
+                            (scx - cur_sw * 0.5).floor() as i32,
+                            (scy - cur_sh * 0.5).floor() as i32,
+                            (scx + cur_sw * 0.5).ceil() as i32,
+                            (scy + cur_sh * 0.5).ceil() as i32,
+                        )
+                    } else {
+                        (cur_l, cur_t, cur_r, cur_b)
+                    };
+
+                    let work_w = (work.right - work.left).max(128);
+                    let work_h = (work.bottom - work.top).max(128);
+                    let (cx, cy) = self.win_zoom_center;
+                    let headroom = if tw > work_w || th > work_h { 1.6 } else { 1.0 };
+                    let hw = ((tw as f64 * headroom).round() as i32).min(MAX_WINDOW_ZOOM_DIM);
+                    let hh = ((th as f64 * headroom).round() as i32).min(MAX_WINDOW_ZOOM_DIM);
+                    let hl = (cx - hw as f64 * 0.5).floor() as i32;
+                    let ht = (cy - hh as f64 * 0.5).floor() as i32;
+                    let hr = hl + hw;
+                    let hb = ht + hh;
+
+                    let req_l = cur_ql.min(tx);
+                    let req_r = cur_qr.max(tx + tw);
+                    let req_t = cur_qt.min(ty);
+                    let req_b = cur_qb.max(ty + th);
+
+                    let mut opt_l = req_l.min(hl);
+                    let mut opt_r = req_r.max(hr);
+                    let mut opt_t = req_t.min(ht);
+                    let mut opt_b = req_b.max(hb);
+                    if work_w <= MAX_WINDOW_ZOOM_DIM {
+                        opt_l = opt_l.min(work.left);
+                        opt_r = opt_r.max(work.right);
+                    }
+                    if work_h <= MAX_WINDOW_ZOOM_DIM {
+                        opt_t = opt_t.min(work.top);
+                        opt_b = opt_b.max(work.bottom);
+                    }
+                    if cur_r.max(opt_r) - cur_l.min(opt_l) <= MAX_WINDOW_ZOOM_DIM {
+                        opt_l = opt_l.min(cur_l);
+                        opt_r = opt_r.max(cur_r);
+                    }
+                    if cur_b.max(opt_b) - cur_t.min(opt_t) <= MAX_WINDOW_ZOOM_DIM {
+                        opt_t = opt_t.min(cur_t);
+                        opt_b = opt_b.max(cur_b);
+                    }
+
+                    let (env_l, env_w) = compute_envelope_span(req_l, req_r, opt_l, opt_r, MAX_WINDOW_ZOOM_DIM);
+                    let (env_t, env_h) = compute_envelope_span(req_t, req_b, opt_t, opt_b, MAX_WINDOW_ZOOM_DIM);
+
+                    self.transition_dcomp_envelope(env_l, env_t, env_w, env_h, true);
+                } else {
+                    self.zoom_envelope_active = true;
+                    self.zoom_envelope_origin = (cur_l, cur_t);
+                }
+                self.win_zoom_anim = true;
+                self.needs_redraw = true;
+            } else {
+                self.win_zoom_anim = true;
+                self.needs_redraw = true;
+            }
+        } else {
+            // Fullscreen / Maximized viewport smooth GPU zoom anchored at cursor
+            let mut wr = RECT::default();
+            unsafe {
+                let _ = GetWindowRect(self.hwnd, &mut wr);
+            }
+            let client_x = (screen_x - wr.left) as f64;
+            let client_y = (screen_y - wr.top) as f64;
+            let fs_fit = (self.client_w as f64 / iw.max(1) as f64)
+                .min(self.client_h as f64 / ih.max(1) as f64);
+            let min_z = (fs_fit * 0.25)
+                .max(220.0 / iw.max(ih).max(1) as f64)
+                .min(fs_fit)
+                .max(0.02);
+            let old_zoom = self.target_zoom;
+            let new_zoom = desired_zoom.clamp(min_z, 32.0);
+            self.show_zoom_toast(new_zoom);
+            let cx = self.client_w as f64 * 0.5;
+            let cy = self.client_h as f64 * 0.5;
+            let ratio = new_zoom / old_zoom.max(1e-6);
+            self.target_pan_x = (client_x - cx) - ((client_x - cx) - self.target_pan_x) * ratio;
+            self.target_pan_y = (client_y - cy) - ((client_y - cy) - self.target_pan_y) * ratio;
+            self.target_zoom = new_zoom;
+            self.clamp_target_pan();
+            self.needs_redraw = true;
+        }
+    }
+
+    fn snapshot_pre_fs_state(&mut self) {
+        self.settle_zoom_envelope_now();
+        let mut cur = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(self.hwnd, &mut cur);
+        }
+        self.pre_fs_rect = cur;
+        self.pre_fs_zoom = self.target_zoom;
+        self.pre_fs_pan_x = self.target_pan_x;
+        self.pre_fs_pan_y = self.target_pan_y;
+        self.pre_fs_img_ptr = self.current_img_ptr();
+    }
+
+    fn restore_from_fs_or_max(&mut self) {
+        let z_after = if self.always_on_top { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        let work = get_window_monitor_work_rect(self.hwnd);
+        let work_w = (work.right - work.left).max(320);
+        let work_h = (work.bottom - work.top).max(240);
+
+        if self.current_image.is_none() {
+            let s = self.dpi_scale();
+            let (def_w, def_h) = default_welcome_window_size(s, work_w, work_h);
+            let r = self.pre_fs_rect;
+            let min_w = ((560.0 * s).round() as i32).min(def_w);
+            let min_h = ((360.0 * s).round() as i32).min(def_h);
+            let mut rw = r.right - r.left;
+            let mut rh = r.bottom - r.top;
+            let (rx, ry) = if rw < min_w || rh < min_h || rw >= work_w && rh >= work_h {
+                rw = def_w;
+                rh = def_h;
+                (work.left + (work_w - rw) / 2, work.top + (work_h - rh) / 2)
+            } else {
+                rw = rw.min(work_w);
+                rh = rh.min(work_h);
+                (
+                    r.left.clamp(work.left, (work.right - rw).max(work.left)),
+                    r.top.clamp(work.top, (work.bottom - rh).max(work.top)),
+                )
+            };
+            self.zoom = 1.0;
+            self.target_zoom = 1.0;
+            self.pan_x = 0.0;
+            self.pan_y = 0.0;
+            self.target_pan_x = 0.0;
+            self.target_pan_y = 0.0;
+            self.client_w = rw;
+            self.client_h = rh;
+            self.set_window_pos_guarded(Some(z_after), rx, ry, rw, rh, SWP_FRAMECHANGED);
+            let _ = self.renderer.resize(rw as u32, rh as u32);
+            return;
+        }
+
+        let r = self.pre_fs_rect;
+        let rw = r.right - r.left;
+        let rh = r.bottom - r.top;
+        let same_img = self.current_img_ptr() == self.pre_fs_img_ptr && self.pre_fs_img_ptr != 0;
+        if same_img && rw >= 120 && rh >= 80 && rw <= work_w && rh <= work_h && self.pre_fs_zoom > 0.01 {
+            let rx = r.left.clamp(work.left, (work.right - rw).max(work.left));
+            let ry = r.top.clamp(work.top, (work.bottom - rh).max(work.top));
+            self.zoom = self.pre_fs_zoom;
+            self.target_zoom = self.pre_fs_zoom;
+            self.pan_x = self.pre_fs_pan_x;
+            self.pan_y = self.pre_fs_pan_y;
+            self.target_pan_x = self.pre_fs_pan_x;
+            self.target_pan_y = self.pre_fs_pan_y;
+            self.client_w = rw;
+            self.client_h = rh;
+            self.set_window_pos_guarded(Some(z_after), rx, ry, rw, rh, SWP_FRAMECHANGED);
+            let _ = self.renderer.resize(rw as u32, rh as u32);
+            self.clamp_pan();
+            self.clamp_target_pan();
+        } else {
+            self.set_window_pos_guarded(
+                Some(z_after),
+                work.left,
+                work.top,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOMOVE | SWP_FRAMECHANGED,
+            );
+            self.refit_window_to_image();
+        }
+    }
+
+    fn toggle_fullscreen(&mut self) {
+        self.settle_zoom_envelope_now();
+        if !self.is_fullscreen {
+            if !self.is_maximized {
+                self.snapshot_pre_fs_state();
+            }
+            let mon = get_window_monitor_full_rect(self.hwnd);
+            let mw = (mon.right - mon.left).max(320);
+            let mh = (mon.bottom - mon.top).max(240);
+            self.is_fullscreen = true;
+            self.is_maximized = false;
+            self.client_w = mw;
+            self.client_h = mh;
+            let z_after = if self.always_on_top { HWND_TOPMOST } else { HWND_NOTOPMOST };
+            self.set_window_pos_guarded(Some(z_after), mon.left, mon.top, mw, mh, SWP_FRAMECHANGED);
+            let _ = self.renderer.resize(mw as u32, mh as u32);
+            if self.current_image.is_some() {
+                let (iw, ih) = self.effective_image_dims();
+                let fit = (mw as f64 / iw.max(1) as f64).min(mh as f64 / ih.max(1) as f64);
+                self.zoom = fit;
+                self.target_zoom = fit;
+                self.pan_x = 0.0;
+                self.pan_y = 0.0;
+                self.target_pan_x = 0.0;
+                self.target_pan_y = 0.0;
+            }
+        } else {
+            self.is_fullscreen = false;
+            self.restore_from_fs_or_max();
+        }
+        self.redraw();
+    }
+
+    fn toggle_maximize(&mut self) {
+        self.settle_zoom_envelope_now();
+        if self.is_fullscreen {
+            self.toggle_fullscreen();
+            return;
+        }
+        if !self.is_maximized {
+            self.snapshot_pre_fs_state();
+            let work = get_window_monitor_work_rect(self.hwnd);
+            let ww = (work.right - work.left).max(320);
+            let wh = (work.bottom - work.top).max(240);
+            self.is_maximized = true;
+            if self.current_image.is_some() {
+                // Aspect-locked max inside work area -> ZERO black bars!
+                let (iw, ih) = self.effective_image_dims();
+                let fit = (ww as f64 / iw.max(1) as f64).min(wh as f64 / ih.max(1) as f64);
+                let mw = ((iw as f64 * fit).round() as i32).clamp(1, ww);
+                let mh = ((ih as f64 * fit).round() as i32).clamp(1, wh);
+                let mx = work.left + (ww - mw) / 2;
+                let my = work.top + (wh - mh) / 2;
+                self.client_w = mw;
+                self.client_h = mh;
+                self.zoom = fit;
+                self.target_zoom = fit;
+                self.pan_x = 0.0;
+                self.pan_y = 0.0;
+                self.target_pan_x = 0.0;
+                self.target_pan_y = 0.0;
+                self.set_window_pos_guarded(None, mx, my, mw, mh, SWP_NOZORDER);
+                let _ = self.renderer.resize(mw as u32, mh as u32);
+            } else {
+                self.client_w = ww;
+                self.client_h = wh;
+                self.set_window_pos_guarded(None, work.left, work.top, ww, wh, SWP_NOZORDER);
+                let _ = self.renderer.resize(ww as u32, wh as u32);
+            }
+        } else {
+            self.is_maximized = false;
+            self.restore_from_fs_or_max();
+        }
+        self.redraw();
+    }
+
+    fn center_window_on_monitor(&mut self) {
+        self.settle_zoom_envelope_now();
+        if self.is_fullscreen || self.is_maximized {
+            return;
+        }
+        let work = get_window_monitor_work_rect(self.hwnd);
+        let nx = work.left + ((work.right - work.left) - self.client_w) / 2;
+        let ny = work.top + ((work.bottom - work.top) - self.client_h) / 2;
+        self.set_window_pos_guarded(None, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+
+    fn clamp_pan(&mut self) {
+        let (iw, ih) = self.effective_image_dims();
+        let sw = iw as f64 * self.zoom;
+        let sh = ih as f64 * self.zoom;
+        let vw = self.client_w as f64;
+        let vh = self.client_h as f64;
+
+        if sw <= vw {
+            self.pan_x = 0.0;
+        } else {
+            let max_x = (sw - vw) * 0.5;
+            self.pan_x = self.pan_x.clamp(-max_x, max_x);
+        }
+        if sh <= vh {
+            self.pan_y = 0.0;
+        } else {
+            let max_y = (sh - vh) * 0.5;
+            self.pan_y = self.pan_y.clamp(-max_y, max_y);
+        }
+    }
+
+    fn clamp_target_pan(&mut self) {
+        let (iw, ih) = self.effective_image_dims();
+        let sw = iw as f64 * self.target_zoom;
+        let sh = ih as f64 * self.target_zoom;
+        let vw = self.client_w as f64;
+        let vh = self.client_h as f64;
+
+        if sw <= vw {
+            self.target_pan_x = 0.0;
+        } else {
+            let max_x = (sw - vw) * 0.5;
+            self.target_pan_x = self.target_pan_x.clamp(-max_x, max_x);
+        }
+        if sh <= vh {
+            self.target_pan_y = 0.0;
+        } else {
+            let max_y = (sh - vh) * 0.5;
+            self.target_pan_y = self.target_pan_y.clamp(-max_y, max_y);
+        }
+    }
+
+    fn is_image_larger_than_viewport(&self) -> bool {
+        let (iw, ih) = self.effective_image_dims();
+        (iw as f64 * self.zoom) > self.client_w as f64 + 1.0
+            || (ih as f64 * self.zoom) > self.client_h as f64 + 1.0
+    }
+
+    fn build_hud_data(&self) -> Option<ImageHudData> {
+        if !self.show_osd && self.osd_spring.val <= 0.005 {
+            return None;
+        }
+        let img = self.current_image.as_ref()?;
+        let (title, index_badge) = match &self.library {
+            Some(l) => (
+                l.current_display_name(),
+                format!("[{}/{}]", l.current_index() + 1, l.len()),
+            ),
+            None => ("Zero".into(), String::new()),
+        };
+        let size_kb = img.source_bytes as f64 / 1024.0;
+        let size_str = if size_kb >= 1024.0 {
+            format!("{:.2} MB", size_kb / 1024.0)
+        } else {
+            format!("{:.1} KB", size_kb)
+        };
+        let mp = (img.width as f64 * img.height as f64) / 1_000_000.0;
+        let mut rows: Vec<(&'static str, String)> = vec![
+            ("尺寸", format!("{} × {} px ({:.2} MP)", img.width, img.height, mp)),
+            (
+                "缩放",
+                if (self.zoom - 1.0).abs() < 0.01 {
+                    "100%（原分辨率）".to_string()
+                } else {
+                    format!("{:.0}%", self.zoom * 100.0)
+                },
+            ),
+            ("大小", size_str),
+            ("色彩", img.color_info.clone()),
+            ("解码", format!("{:.1} ms", img.decode_ms)),
+        ];
+        if img.is_animated() {
+            rows.push((
+                "帧数",
+                format!(
+                    "{} / {}（{}）",
+                    self.current_frame_idx + 1,
+                    img.frames.len(),
+                    if self.anim_playing { "播放中" } else { "已暂停" }
+                ),
+            ));
+        }
+        if let Some(ref cam) = img.exif.camera {
+            rows.push(("设备", cam.clone()));
+        }
+        if let Some(exif_line) = img.exif.format_one_line() {
+            rows.push(("参数", exif_line));
+        }
+        Some(ImageHudData {
+            title,
+            index_badge,
+            format_badge: img.format_name.clone(),
+            rows,
+        })
+    }
+
+    fn build_structured_props(&self) -> StructuredProps {
+        let Some(ref img) = self.current_image else {
+            return StructuredProps::empty();
+        };
+        let file_path = self.library.as_ref().map(|l| clean_display_path(l.current_fs_path()));
+        let folder_path = file_path.as_ref().and_then(|p| p.parent().map(|d| d.to_path_buf()));
+        let dir_str = folder_path
+            .as_ref()
+            .map(|d| d.to_string_lossy().to_string())
+            .unwrap_or_else(|| "—".into());
+        let name = self
+            .library
+            .as_ref()
+            .map(|l| format!("{}  ({}/{})", l.current_display_name(), l.current_index() + 1, l.len()))
+            .unwrap_or_else(|| "Zero".into());
+        let size_kb = img.source_bytes as f64 / 1024.0;
+        let size_str = if size_kb >= 1024.0 {
+            format!("{:.2} MB（{} 字节）", size_kb / 1024.0, img.source_bytes)
+        } else {
+            format!("{:.1} KB（{} 字节）", size_kb, img.source_bytes)
+        };
+        let mp = (img.width as f64 * img.height as f64) / 1_000_000.0;
+
+        let file_rows = vec![
+            ("名称", name),
+            ("目录", dir_str),
+            ("大小", size_str),
+        ];
+
+        let mut img_rows = vec![
+            ("尺寸", format!("{} × {} px ({:.2} MP)", img.width, img.height, mp)),
+            (
+                "缩放",
+                if (self.zoom - 1.0).abs() < 0.01 {
+                    "100%（原分辨率）".to_string()
+                } else {
+                    format!("{:.0}%", self.zoom * 100.0)
+                },
+            ),
+            ("格式", format!("{}  ·  {}", img.format_name, img.color_info)),
+            ("解码", format!("{:.2} ms", img.decode_ms)),
+        ];
+        if img.is_animated() {
+            img_rows.push(("帧数", format!("{} 帧", img.frames.len())));
+        }
+
+        let mut exif_rows = Vec::new();
+        if let Some(ref cam) = img.exif.camera {
+            exif_rows.push(("相机", cam.clone()));
+        }
+        if let Some(ref lens) = img.exif.lens {
+            exif_rows.push(("镜头", lens.clone()));
+        }
+        if let Some(exif_line) = img.exif.format_one_line() {
+            exif_rows.push(("曝光", exif_line));
+        }
+        if let Some(ref dt) = img.exif.date_time {
+            exif_rows.push(("时间", dt.clone()));
+        }
+
+        let mut groups = vec![
+            PropGroup { title: "文件信息", rows: file_rows },
+            PropGroup { title: "图片规格", rows: img_rows },
+        ];
+        if !exif_rows.is_empty() {
+            groups.push(PropGroup { title: "拍摄信息", rows: exif_rows });
+        }
+
+        let mut plain_lines = Vec::new();
+        for g in &groups {
+            plain_lines.push(format!("[{}]", g.title));
+            for (k, v) in &g.rows {
+                plain_lines.push(format!("{k}：{v}"));
+            }
+        }
+        if let Some(ref p) = file_path {
+            plain_lines.push(format!("完整路径：{}", p.display()));
+        }
+
+        StructuredProps {
+            has_image: true,
+            groups,
+            plain_text: plain_lines.join("\n"),
+            file_path,
+        }
+    }
+
+    fn visible_client_rect(&self) -> [f32; 4] {
+        let cw = self.client_w.max(1) as f32;
+        let ch = self.client_h.max(1) as f32;
+        if self.is_fullscreen || self.prefs.is_some() {
+            return [0.0, 0.0, cw, ch];
+        }
+        if self.zoom_envelope_active {
+            let (iw, ih) = self.effective_image_dims();
+            let sw = (iw as f64 * self.zoom) as f32;
+            let sh = (ih as f64 * self.zoom) as f32;
+            let (qcx, qcy) = self.live_envelope_quad_center();
+            let l = (qcx - sw * 0.5).clamp(0.0, cw);
+            let t = (qcy - sh * 0.5).clamp(0.0, ch);
+            let r = (qcx + sw * 0.5).clamp(l + 1.0, cw);
+            let b = (qcy + sh * 0.5).clamp(t + 1.0, ch);
+            return [l, t, r, b];
+        }
+        let mut wr = RECT::default();
+        unsafe {
+            if GetWindowRect(self.hwnd, &mut wr).is_err() {
+                return [0.0, 0.0, cw, ch];
+            }
+        }
+        let mon = get_window_monitor_work_rect(self.hwnd);
+        let mon_w = (mon.right - mon.left).max(1);
+        let mon_h = (mon.bottom - mon.top).max(1);
+
+        // NEVER squeeze, shift, or collapse menus when a normal-sized window is dragged off left/right/bottom/taskbar edges!
+        // Only clamp a full monitor-sized viewport along an axis when the window itself is zoomed LARGER than the monitor.
+        let (l, r) = if self.client_w <= mon_w {
+            (0.0, cw)
+        } else {
+            let mut vl = (mon.left - wr.left).clamp(0, (self.client_w - mon_w).max(0));
+            let vr = (vl + mon_w).min(self.client_w);
+            vl = (vr - mon_w).max(0);
+            (vl as f32, vr as f32)
+        };
+        let (t, b) = if self.client_h <= mon_h {
+            (0.0, ch)
+        } else {
+            let mut vt = (mon.top - wr.top).clamp(0, (self.client_h - mon_h).max(0));
+            let vb = (vt + mon_h).min(self.client_h);
+            vt = (vb - mon_h).max(0);
+            (vt as f32, vb as f32)
+        };
+        [l, t, r, b]
+    }
+
+    fn make_osc_view(&self) -> OscViewData<'_> {
+        let (backdrop_is_light, card_is_dark) = self.renderer.resolve_theme_polarity(
+            self.config.general.ui_theme,
+            self.config.general.theme_tone,
+            &self.config.general.wallpaper_path,
+            &self.config.general.dynamic_wallpaper,
+            self.config.general.card_bg_preset,
+        );
+        let eff_hex = if self.config.general.accent_hex.trim().is_empty() {
+            if self.config.general.ui_theme == UiTheme::LiquidGlass {
+                "#0A84FF"
+            } else {
+                "#EB457D"
+            }
+        } else {
+            self.config.general.accent_hex.as_str()
+        };
+        let is_dark_ui = if self.config.general.ui_theme == UiTheme::LiquidGlass {
+            !backdrop_is_light
+        } else {
+            card_is_dark
+        };
+        let (accent_rgb, accent_fg_dark) = resolve_accent_rgb_f32(eff_hex, is_dark_ui);
+        let (img_w, img_h) = if self.current_image.is_some() {
+            self.effective_image_dims()
+        } else {
+            (0, 0)
+        };
+        let (is_animated, frame_count, format_badge) = match &self.current_image {
+            Some(img) => (img.is_animated(), img.frames.len(), img.format_name.as_str()),
+            None => (false, 0, ""),
+        };
+        let (item_index, item_count, filename) = match &self.library {
+            Some(lib) => (
+                lib.current_index(),
+                lib.len(),
+                self.playlist_names
+                    .get(lib.current_index())
+                    .map(|s| s.as_str())
+                    .unwrap_or("Zero"),
+            ),
+            None => (0, 0, "Zero（零）"),
+        };
+        OscViewData {
+            vis_rect: self.visible_client_rect(),
+            dpi_scale: self.dpi_scale(),
+            ui_theme: self.config.general.ui_theme,
+            glass_optics: self.config.general.glass_optics(),
+            backdrop_is_light,
+            card_is_dark,
+            accent_rgb,
+            accent_fg_dark,
+            has_image: self.current_image.is_some(),
+            top_alpha: self.top_osc_spring.val.clamp(0.0, 1.0),
+            top_slide: self.top_osc_spring.val,
+            bot_alpha: self.bot_osc_spring.val.clamp(0.0, 1.0),
+            bot_slide: self.bot_osc_spring.val,
+            welcome_enter: self.welcome_enter.val,
+            playlist_visible: self.playlist_visible,
+            playlist_anim: self.playlist_spring.val,
+            osd_anim: self.osd_spring.val,
+            is_fullscreen: self.is_fullscreen,
+            is_maximized: self.is_maximized,
+            always_on_top: self.always_on_top,
+            show_osd: self.show_osd,
+            is_animated,
+            anim_playing: self.anim_playing,
+            filename,
+            format_badge,
+            img_w,
+            img_h,
+            zoom: self.zoom,
+            item_index,
+            item_count,
+            frame_index: self.current_frame_idx,
+            frame_count,
+            hover_hit: self.hover_hit,
+            pressed_hit: self.pressed_hit,
+            hit_springs: &self.hit_spring_snapshot,
+            hover_x: self.hover_x,
+            playlist_names: &self.playlist_names,
+            playlist_scroll_pos: self.playlist_scroll_spring.val,
+        }
+    }
+
+    fn set_top_osc_visible(&mut self, vis: bool) {
+        self.top_osc_visible = vis;
+        self.top_osc_spring.target = if vis { 1.0 } else { 0.0 };
+    }
+
+    fn set_bot_osc_visible(&mut self, vis: bool) {
+        self.bot_osc_visible = vis;
+        self.bot_osc_spring.target = if vis { 1.0 } else { 0.0 };
+    }
+
+    fn update_osc_hover_zones(&mut self, cy: f32) -> bool {
+        let prev_top = self.top_osc_visible;
+        let prev_bot = self.bot_osc_visible;
+        if self.current_image.is_none() {
+            self.set_top_osc_visible(true);
+            self.set_bot_osc_visible(false);
+        } else if self.scrubbing {
+            self.set_top_osc_visible(false);
+            self.set_bot_osc_visible(true);
+        } else {
+            let [_, vt, _, vb] = self.visible_client_rect();
+            let vh = (vb - vt).max(1.0);
+            let s = self.dpi_scale();
+            let top_zone = (52.0 * s).min(vh * 0.34);
+            let bot_zone = (74.0 * s).min(vh * 0.36);
+            let (want_top, want_bot) = match self.config.general.auto_hide_osc {
+                AutoHideMode::EdgeOnly => {
+                    // Strictly mutually exclusive: moving to top shows ONLY top; bottom shows ONLY bottom; center hides both!
+                    let in_top = cy >= vt && cy <= vt + top_zone && (top_zone + bot_zone <= vh || cy < vt + vh * 0.5);
+                    let in_bot = !in_top && cy <= vb && cy >= vb - bot_zone;
+                    (in_top, in_bot)
+                }
+                AutoHideMode::MoveShow => (true, true),
+                AutoHideMode::AlwaysHidden => (false, false),
+            };
+            self.set_top_osc_visible(want_top);
+            self.set_bot_osc_visible(want_bot);
+        }
+        prev_top != self.top_osc_visible || prev_bot != self.bot_osc_visible
+    }
+
+    fn redraw(&mut self) {
+        self.redraw_with_sync_waitable(0, false);
+    }
+
+    fn redraw_with_sync(&mut self, sync_interval: u32) {
+        self.redraw_with_sync_waitable(sync_interval, false);
+    }
+
+    fn redraw_with_sync_waitable(&mut self, sync_interval: u32, wait_consumed: bool) {
+        self.hit_spring_snapshot.clear();
+        for &(h, ref sp) in &self.hit_springs {
+            self.hit_spring_snapshot.push((h, sp.hover.val, sp.press.val));
+        }
+        let (backdrop_is_light, card_is_dark, accent_rgb, accent_fg_dark) =
+            self.resolved_theme_visuals();
+        let bg = self.config.canvas_bg_rgba_mode();
+        let hud = self.build_hud_data();
+        let phase = self.ambient_phase;
+        let render_zoom = self.zoom;
+        let pan_x = self.pan_x;
+        let pan_y = self.pan_y;
+        let vis_rect = self.visible_client_rect();
+        let quad_center_override = if self.zoom_envelope_active {
+            Some(self.live_envelope_quad_center())
+        } else {
+            None
+        };
+        let zoom_toast = self.zoom_toast_state();
+        let (img_w, img_h) = if self.current_image.is_some() {
+            self.effective_image_dims()
+        } else {
+            (0, 0)
+        };
+        let (is_animated, frame_count, format_badge) = match &self.current_image {
+            Some(img) => (img.is_animated(), img.frames.len(), img.format_name.as_str()),
+            None => (false, 0, ""),
+        };
+        let (item_index, item_count, filename) = match &self.library {
+            Some(lib) => (
+                lib.current_index(),
+                lib.len(),
+                self.playlist_names
+                    .get(lib.current_index())
+                    .map(|s| s.as_str())
+                    .unwrap_or("Zero"),
+            ),
+            None => (0, 0, "Zero（零）"),
+        };
+        let osc = OscViewData {
+            vis_rect,
+            dpi_scale: self.dpi_scale(),
+            ui_theme: self.config.general.ui_theme,
+            glass_optics: self.config.general.glass_optics(),
+            backdrop_is_light,
+            card_is_dark,
+            accent_rgb,
+            accent_fg_dark,
+            has_image: self.current_image.is_some(),
+            top_alpha: self.top_osc_spring.val.clamp(0.0, 1.0),
+            top_slide: self.top_osc_spring.val,
+            bot_alpha: self.bot_osc_spring.val.clamp(0.0, 1.0),
+            bot_slide: self.bot_osc_spring.val,
+            welcome_enter: self.welcome_enter.val,
+            playlist_visible: self.playlist_visible,
+            playlist_anim: self.playlist_spring.val,
+            osd_anim: self.osd_spring.val,
+            is_fullscreen: self.is_fullscreen,
+            is_maximized: self.is_maximized,
+            always_on_top: self.always_on_top,
+            show_osd: self.show_osd,
+            is_animated,
+            anim_playing: self.anim_playing,
+            filename,
+            format_badge,
+            img_w,
+            img_h,
+            zoom: self.zoom,
+            item_index,
+            item_count,
+            frame_index: self.current_frame_idx,
+            frame_count,
+            hover_hit: self.hover_hit,
+            pressed_hit: self.pressed_hit,
+            hit_springs: &self.hit_spring_snapshot,
+            hover_x: self.hover_x,
+            playlist_names: &self.playlist_names,
+            playlist_scroll_pos: self.playlist_scroll_spring.val,
+        };
+        let corner_radius = if self.current_image.is_some() || self.is_fullscreen || self.is_maximized {
+            0.0
+        } else {
+            (10.0 * self.dpi_scale()).round()
+        };
+        let win_opacity = (self.config.general.window_opacity.clamp(30, 100) as f32) / 100.0;
+        let style = FrameStyle {
+            wallpaper_path: &self.config.general.wallpaper_path,
+            dyn_wallpaper_id: &self.config.general.dynamic_wallpaper,
+            card_bg_preset: self.config.general.card_bg_preset,
+            backdrop_is_light,
+            card_is_dark,
+            accent_rgb,
+            accent_fg_dark,
+            quad_center_override,
+            zoom_toast,
+            corner_radius_px: corner_radius,
+            window_opacity: win_opacity,
+            sync_interval,
+            wait_consumed,
+        };
+        let _ = self.renderer.render_with_sync(
+            render_zoom,
+            pan_x,
+            pan_y,
+            bg,
+            hud.as_ref(),
+            Some(&osc),
+            phase,
+            &style,
+            self.prefs.as_mut(),
+        );
+    }
+
+    fn reset_osc_hide_timer(&self) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_OSC_HIDE_ID);
+            if self.current_image.is_some()
+                && (self.top_osc_visible || self.bot_osc_visible)
+                && self.config.general.auto_hide_osc == AutoHideMode::MoveShow
+            {
+                let _ = SetTimer(self.hwnd, TIMER_OSC_HIDE_ID, OSC_HIDE_DELAY_MS, None);
+            }
+        }
+    }
+
+    fn stop_anim_timer(&self) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_ANIM_ID);
+        }
+    }
+
+    fn schedule_anim_timer(&self) {
+        let Some(ref img) = self.current_image else {
+            return;
+        };
+        if !img.is_animated() || !self.anim_playing {
+            return;
+        }
+        let delay = img
+            .frames
+            .get(self.current_frame_idx)
+            .map(|f| f.delay_ms.max(16))
+            .unwrap_or(100);
+        unsafe {
+            let _ = SetTimer(self.hwnd, TIMER_ANIM_ID, delay, None);
+        }
+    }
+
+    fn step_anim_frame(&mut self, delta: isize) {
+        let Some(ref img) = self.current_image else {
+            return;
+        };
+        if !img.is_animated() {
+            return;
+        }
+        let n = img.frames.len() as isize;
+        self.current_frame_idx = ((self.current_frame_idx as isize + delta).rem_euclid(n)) as usize;
+        self.upload_current_frame();
+        self.redraw();
+    }
+
+    fn scrub_to(&mut self, t: f32) {
+        let t = t.clamp(0.0, 1.0);
+        if let Some(ref img) = self.current_image {
+            if img.is_animated() && img.frames.len() > 1 {
+                let target = (t * (img.frames.len() - 1) as f32).round() as usize;
+                if target != self.current_frame_idx {
+                    self.current_frame_idx = target;
+                    self.upload_current_frame();
+                    self.redraw();
+                }
+                return;
+            }
+        }
+        if let Some(ref mut lib) = self.library {
+            if lib.len() > 1 {
+                let target = (t * (lib.len() - 1) as f32).round() as usize;
+                if target != lib.current_index() {
+                    if let Ok(img) = lib.jump_to(target) {
+                        self.apply_loaded_image(img);
+                    }
+                }
+            }
+        }
+    }
+
+    fn open_new_file(&mut self, path: &Path) {
+        let d_opts = DecodeOptions {
+            enable_icc: self.config.general.enable_icc,
+            enable_exif_orient: self.config.general.enable_exif_orient,
+        };
+        if let Ok(mut lib) = ImageLibrary::open_with_options(
+            path,
+            self.config.general.sort_order,
+            self.config.general.prefetch_neighbors,
+            d_opts,
+        ) {
+            if let Ok(img) = lib.load_current() {
+                self.playlist_names = lib.all_display_names();
+                self.playlist_scroll = 0;
+                self.playlist_scroll_spring.snap(0.0);
+                self.library = Some(lib);
+                self.apply_loaded_image(img);
+            }
+        }
+    }
+
+    fn close_current_media(&mut self) {
+        self.stop_anim_timer();
+        self.cancel_zoom_settle_timer();
+        self.win_zoom_anim = false;
+        self.zoom_envelope_active = false;
+        self.renderer.reset_dcomp_offset_and_commit();
+        self.zoom_toast_until = None;
+        self.prefs = None;
+        self.pre_prefs_rect = None;
+        self.saved_cfg_before_prefs = None;
+        self.library = None;
+        self.playlist_names.clear();
+        self.current_image = None;
+        self.renderer.current_grid = None;
+        self.set_top_osc_visible(true);
+        self.top_osc_spring.snap(1.0);
+        self.set_bot_osc_visible(false);
+        self.bot_osc_spring.snap(0.0);
+        self.playlist_visible = false;
+        self.playlist_spring.target = 0.0;
+        self.show_osd = false;
+        self.osd_spring.target = 0.0;
+        self.welcome_enter.val = 0.0;
+        self.welcome_enter.vel = 0.0;
+        self.welcome_enter.target = 1.0;
+        self.refit_window_to_image();
+        self.update_window_title();
+        self.redraw();
+    }
+
+    fn apply_config_live(&mut self, cfg: ZeroConfig, reload_media_if_needed: bool) {
+        let old_sort = self.config.general.sort_order;
+        self.config = cfg;
+        self.always_on_top = self.config.general.always_on_top;
+        unsafe {
+            let z = if self.always_on_top { HWND_TOPMOST } else { HWND_NOTOPMOST };
+            let _ = SetWindowPos(self.hwnd, z, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        self.sync_window_opacity();
+        if !self.config.general.wallpaper_path.trim().is_empty() {
+            self.renderer
+                .ensure_wallpaper_loaded(&self.config.general.wallpaper_path);
+        }
+        if self.config.general.auto_hide_osc == AutoHideMode::AlwaysHidden && self.current_image.is_some() {
+            self.set_top_osc_visible(false);
+            self.set_bot_osc_visible(false);
+        }
+        if reload_media_if_needed {
+            let d_opts = DecodeOptions {
+                enable_icc: self.config.general.enable_icc,
+                enable_exif_orient: self.config.general.enable_exif_orient,
+            };
+            let mut need_reload_img = false;
+            if let Some(ref mut lib) = self.library {
+                lib.set_prefetch(self.config.general.prefetch_neighbors);
+                if lib.set_decode_options(d_opts) {
+                    need_reload_img = true;
+                }
+                if lib.len() > 0 && old_sort != self.config.general.sort_order {
+                    lib.set_sort_order(self.config.general.sort_order);
+                    self.playlist_names = lib.all_display_names();
+                }
+            }
+            if need_reload_img {
+                if let Some(ref mut lib) = self.library {
+                    if let Ok(img) = lib.reload_current_uncached() {
+                        self.apply_loaded_image(img);
+                        return;
+                    }
+                }
+            }
+        }
+        self.needs_redraw = true;
+    }
+
+    fn open_preferences_window(&mut self, tab: PrefsTab) {
+        self.settle_zoom_envelope_now();
+        let props = self.build_structured_props();
+        if let Some(ref mut p) = self.prefs {
+            p.set_tab_and_props(tab, props);
+            self.needs_redraw = true;
+            return;
+        }
+        self.saved_cfg_before_prefs = Some(self.config.clone());
+        let s = self.dpi_scale();
+        let min_w = (PREFS_PANEL_W * s).round() as i32;
+        let min_h = (PREFS_PANEL_H * s).round() as i32;
+        if !self.is_fullscreen && !self.is_maximized && (self.client_w < min_w || self.client_h < min_h) {
+            let mut cur = RECT::default();
+            unsafe {
+                let _ = GetWindowRect(self.hwnd, &mut cur);
+            }
+            self.pre_prefs_rect = Some(cur);
+            let work = get_window_monitor_work_rect(self.hwnd);
+            let work_w = (work.right - work.left).max(320);
+            let work_h = (work.bottom - work.top).max(240);
+            let ew = self.client_w.max(min_w).min(work_w);
+            let eh = self.client_h.max(min_h).min(work_h);
+            let cx = (cur.left + cur.right) / 2;
+            let cy = (cur.top + cur.bottom) / 2;
+            let ex = (cx - ew / 2).clamp(work.left, (work.right - ew).max(work.left));
+            let ey = (cy - eh / 2).clamp(work.top, (work.bottom - eh).max(work.top));
+            self.client_w = ew;
+            self.client_h = eh;
+            self.set_window_pos_guarded(None, ex, ey, ew, eh, SWP_NOZORDER | SWP_NOACTIVATE);
+            let _ = self.renderer.resize(ew as u32, eh as u32);
+        }
+        let prefs = EmbeddedPrefs::new(
+            self.hwnd,
+            &self.exe_dir,
+            &self.config,
+            tab,
+            props,
+            s,
+            self.client_w as f32,
+            self.client_h as f32,
+        );
+        self.prefs = Some(prefs);
+        self.needs_redraw = true;
+        self.redraw();
+    }
+
+    fn close_embedded_prefs(&mut self, accepted_cfg: Option<ZeroConfig>) {
+        self.prefs = None;
+        let saved_backup = self.saved_cfg_before_prefs.take();
+        if let Some(cfg) = accepted_cfg {
+            self.apply_config_live(cfg, true);
+        } else if let Some(prev) = saved_backup {
+            self.apply_config_live(prev, false);
+        }
+        if let Some(rc) = self.pre_prefs_rect.take() {
+            if !self.is_fullscreen && !self.is_maximized {
+                let rw = (rc.right - rc.left).max(64);
+                let rh = (rc.bottom - rc.top).max(64);
+                self.client_w = rw;
+                self.client_h = rh;
+                self.set_window_pos_guarded(None, rc.left, rc.top, rw, rh, SWP_NOZORDER | SWP_NOACTIVATE);
+                let _ = self.renderer.resize(rw as u32, rh as u32);
+            }
+        }
+        self.needs_redraw = true;
+        self.redraw();
+    }
+
+    fn handle_prefs_outcome(&mut self, outcome: PrefsOutcome) {
+        match outcome {
+            PrefsOutcome::Stay => {
+                self.needs_redraw = true;
+            }
+            PrefsOutcome::StartWindowDrag => {
+                unsafe {
+                    begin_instant_dwm_drag(self.hwnd);
+                }
+            }
+            PrefsOutcome::LivePreview(cfg) => {
+                self.apply_config_live(cfg, false);
+            }
+            PrefsOutcome::ApplySaved(cfg) => {
+                self.saved_cfg_before_prefs = Some(cfg.clone());
+                self.apply_config_live(cfg, true);
+            }
+            PrefsOutcome::CloseAccepted(cfg) => {
+                self.close_embedded_prefs(Some(cfg));
+            }
+            PrefsOutcome::CloseCancelled => {
+                self.close_embedded_prefs(None);
+            }
+        }
+    }
+
+    fn perform_action(&mut self, action: Action) {
+        match action {
+            Action::None => {}
+            Action::Exit => {
+                self.closing = true;
+                self.save_window_memory_if_needed();
+                unsafe {
+                    let _ = DestroyWindow(self.hwnd);
+                }
+            }
+            Action::CloseMedia => self.close_current_media(),
+            Action::ToggleFullscreen => self.toggle_fullscreen(),
+            Action::ToggleMaximize => self.toggle_maximize(),
+            Action::ZoomIn => {
+                let mut sp = POINT::default();
+                unsafe { let _ = GetCursorPos(&mut sp); }
+                self.zoom_step_at_screen_pt(true, sp.x, sp.y);
+            }
+            Action::ZoomOut => {
+                let mut sp = POINT::default();
+                unsafe { let _ = GetCursorPos(&mut sp); }
+                self.zoom_step_at_screen_pt(false, sp.x, sp.y);
+            }
+            Action::ZoomResetFit => {
+                self.is_maximized = false;
+                self.refit_window_to_image();
+                self.redraw();
+            }
+            Action::ZoomActual100 => self.set_zoom_scale_centered(1.0),
+            Action::ZoomScale50 => self.set_zoom_scale_centered(0.5),
+            Action::ZoomScale150 => self.set_zoom_scale_centered(1.5),
+            Action::ZoomScale200 => self.set_zoom_scale_centered(2.0),
+            Action::CenterWindow => self.center_window_on_monitor(),
+            Action::NextImage => {
+                let loop_f = self.config.general.loop_folder;
+                if let Some(ref mut lib) = self.library {
+                    if let Ok(img) = lib.step(1, loop_f) {
+                        self.apply_loaded_image(img);
+                    }
+                }
+            }
+            Action::PrevImage => {
+                let loop_f = self.config.general.loop_folder;
+                if let Some(ref mut lib) = self.library {
+                    if let Ok(img) = lib.step(-1, loop_f) {
+                        self.apply_loaded_image(img);
+                    }
+                }
+            }
+            Action::FirstImage => {
+                if let Some(ref mut lib) = self.library {
+                    if let Ok(img) = lib.jump_to(0) {
+                        self.apply_loaded_image(img);
+                    }
+                }
+            }
+            Action::LastImage => {
+                if let Some(ref mut lib) = self.library {
+                    let last = lib.len().saturating_sub(1);
+                    if let Ok(img) = lib.jump_to(last) {
+                        self.apply_loaded_image(img);
+                    }
+                }
+            }
+            Action::RotateCw => {
+                self.rotation_quarters = (self.rotation_quarters + 1) % 4;
+                self.upload_current_frame();
+                self.refit_window_to_image();
+                self.redraw();
+            }
+            Action::RotateCcw => {
+                self.rotation_quarters = (self.rotation_quarters + 3) % 4;
+                self.upload_current_frame();
+                self.refit_window_to_image();
+                self.redraw();
+            }
+            Action::FlipHorizontal => {
+                self.flip_h = !self.flip_h;
+                self.upload_current_frame();
+                self.redraw();
+            }
+            Action::FlipVertical => {
+                self.flip_v = !self.flip_v;
+                self.upload_current_frame();
+                self.redraw();
+            }
+            Action::ToggleAlwaysOnTop => {
+                self.always_on_top = !self.always_on_top;
+                unsafe {
+                    let z = if self.always_on_top { HWND_TOPMOST } else { HWND_NOTOPMOST };
+                    let _ = SetWindowPos(self.hwnd, z, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
+                self.redraw();
+            }
+            Action::ToggleOsd => {
+                self.show_osd = !self.show_osd;
+                self.osd_spring.target = if self.show_osd { 1.0 } else { 0.0 };
+                self.redraw();
+            }
+            Action::TogglePlaylist => {
+                self.playlist_visible = !self.playlist_visible;
+                self.playlist_spring.target = if self.playlist_visible { 1.0 } else { 0.0 };
+                self.redraw();
+            }
+            Action::OpenPreferences => self.open_preferences_window(PrefsTab::General),
+            Action::OpenProperties => self.open_preferences_window(PrefsTab::PropertiesAbout),
+            Action::PlayPause => {
+                if let Some(ref img) = self.current_image {
+                    if img.is_animated() {
+                        self.anim_playing = !self.anim_playing;
+                        if self.anim_playing {
+                            self.schedule_anim_timer();
+                        } else {
+                            self.stop_anim_timer();
+                        }
+                        self.redraw();
+                    }
+                }
+            }
+            Action::NextFrame => {
+                self.anim_playing = false;
+                self.stop_anim_timer();
+                self.step_anim_frame(1);
+            }
+            Action::PrevFrame => {
+                self.anim_playing = false;
+                self.stop_anim_timer();
+                self.step_anim_frame(-1);
+            }
+            Action::CopyImage => self.copy_current_image_to_clipboard(),
+            Action::CopyPath => {
+                if let Some(ref lib) = self.library {
+                    let p = clean_display_path(lib.current_fs_path());
+                    copy_text_to_clipboard_pub(self.hwnd, &p.to_string_lossy());
+                }
+            }
+            Action::RevealInExplorer => {
+                if let Some(ref lib) = self.library {
+                    let p = clean_display_path(lib.current_fs_path());
+                    let _ = std::process::Command::new("explorer.exe")
+                        .arg(format!("/select,{}", p.display()))
+                        .spawn();
+                }
+            }
+            Action::OpenFile => {
+                if let Some(picked) = open_file_dialog(self.hwnd) {
+                    self.open_new_file(&picked);
+                }
+            }
+            Action::OpenFolder => {
+                if let Some(folder) = pick_folder_dialog(self.hwnd, "选择要浏览的图片文件夹") {
+                    self.open_new_file(&folder);
+                }
+            }
+            Action::ReopenCurrent => {
+                if let Some(ref mut lib) = self.library {
+                    if let Ok(img) = lib.reload_current_uncached() {
+                        self.apply_loaded_image(img);
+                    }
+                }
+            }
+            Action::ContextMenu => self.open_context_menu(MenuKind::Context, None),
+        }
+    }
+
+    fn open_context_menu(&mut self, kind: MenuKind, anchor: Option<(i32, i32)>) {
+        let (_, card_is_dark, accent_rgb, _) = self.resolved_theme_visuals();
+        let st = MenuState {
+            has_image: self.current_image.is_some(),
+            ui_theme: self.config.general.ui_theme,
+            card_is_dark,
+            accent_rgb,
+            dynamic_wallpaper: self.config.general.dynamic_wallpaper.clone(),
+            card_bg_preset: self.config.general.card_bg_preset,
+            has_custom_wallpaper: !self.config.general.wallpaper_path.trim().is_empty(),
+            is_animated: self
+                .current_image
+                .as_ref()
+                .map(|i| i.is_animated())
+                .unwrap_or(false),
+            is_fullscreen: self.is_fullscreen,
+            always_on_top: self.always_on_top,
+            show_osd: self.show_osd,
+            playlist_visible: self.playlist_visible,
+            rotation_quarters: self.rotation_quarters,
+            flip_h: self.flip_h,
+            flip_v: self.flip_v,
+            backdrop: self.config.general.backdrop_style,
+            sort_order: self.config.general.sort_order,
+            loop_folder: self.config.general.loop_folder,
+        };
+
+        // Keep dynamic wallpaper flowing smoothly even while popup menu is open!
+        if self.is_dynamic_wallpaper_live() {
+            self.modal_last_tick = Instant::now();
+            unsafe {
+                let _ = SetTimer(self.hwnd, TIMER_MODAL_ANIM_ID, 15, None);
+            }
+        }
+        let cmd_opt = show_context_menu(self.hwnd, &st, kind, anchor);
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_MODAL_ANIM_ID);
+        }
+
+        let Some(cmd) = cmd_opt else {
+            return;
+        };
+        match cmd {
+            CMD_OPEN_FILE => self.perform_action(Action::OpenFile),
+            CMD_OPEN_FOLDER => self.perform_action(Action::OpenFolder),
+            CMD_REOPEN_CURRENT => self.perform_action(Action::ReopenCurrent),
+            CMD_CLOSE_MEDIA => self.perform_action(Action::CloseMedia),
+            CMD_COPY_IMAGE => self.perform_action(Action::CopyImage),
+            CMD_REVEAL_EXPLORER => self.perform_action(Action::RevealInExplorer),
+            CMD_PREV_IMAGE => self.perform_action(Action::PrevImage),
+            CMD_NEXT_IMAGE => self.perform_action(Action::NextImage),
+            CMD_FIRST_IMAGE => self.perform_action(Action::FirstImage),
+            CMD_LAST_IMAGE => self.perform_action(Action::LastImage),
+            CMD_PLAY_PAUSE => self.perform_action(Action::PlayPause),
+            CMD_PREV_FRAME => self.perform_action(Action::PrevFrame),
+            CMD_NEXT_FRAME => self.perform_action(Action::NextFrame),
+            CMD_SORT_NAME | CMD_SORT_TIME | CMD_SORT_SIZE => {
+                let so = match cmd {
+                    CMD_SORT_TIME => SortOrder::ModifiedTime,
+                    CMD_SORT_SIZE => SortOrder::FileSize,
+                    _ => SortOrder::NaturalName,
+                };
+                self.config.general.sort_order = so;
+                self.config_dirty = true;
+                if let Some(ref mut lib) = self.library {
+                    lib.set_sort_order(so);
+                    self.playlist_names = lib.all_display_names();
+                    self.update_window_title();
+                }
+                self.redraw();
+            }
+            CMD_TOGGLE_LOOP => {
+                self.config.general.loop_folder = !self.config.general.loop_folder;
+                self.config_dirty = true;
+            }
+            CMD_ROTATE_0 => {
+                self.rotation_quarters = 0;
+                self.flip_h = false;
+                self.flip_v = false;
+                self.upload_current_frame();
+                self.refit_window_to_image();
+                self.redraw();
+            }
+            CMD_ROTATE_CW => self.perform_action(Action::RotateCw),
+            CMD_ROTATE_CCW => self.perform_action(Action::RotateCcw),
+            CMD_FLIP_H => self.perform_action(Action::FlipHorizontal),
+            CMD_FLIP_V => self.perform_action(Action::FlipVertical),
+            CMD_BG_TRANSPARENT => {
+                self.config.general.backdrop_style = BackdropStyle::Transparent;
+                self.config_dirty = true;
+                self.redraw();
+            }
+            CMD_BG_BLACK => {
+                self.config.general.backdrop_style = BackdropStyle::PureBlack;
+                self.config_dirty = true;
+                self.redraw();
+            }
+            CMD_BG_CHECKER => {
+                self.config.general.backdrop_style = BackdropStyle::Checkerboard;
+                self.config_dirty = true;
+                self.redraw();
+            }
+            CMD_BG_WHITE => {
+                self.config.general.backdrop_style = BackdropStyle::PureWhite;
+                self.config_dirty = true;
+                self.redraw();
+            }
+            CMD_MINIMIZE => unsafe {
+                let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
+            },
+            CMD_SCALE_50 => self.perform_action(Action::ZoomScale50),
+            CMD_SCALE_100 => self.perform_action(Action::ZoomActual100),
+            CMD_SCALE_200 => self.perform_action(Action::ZoomScale200),
+            CMD_ZOOM_FIT => self.perform_action(Action::ZoomResetFit),
+            CMD_TOGGLE_MAX => self.perform_action(Action::ToggleMaximize),
+            CMD_CENTER_WIN => self.perform_action(Action::CenterWindow),
+            CMD_FULLSCREEN => self.perform_action(Action::ToggleFullscreen),
+            CMD_THEME_LIGHT_CARD => {
+                self.config.general.ui_theme = UiTheme::LightCard;
+                self.config_dirty = true;
+                self.redraw();
+            }
+            CMD_THEME_LIQUID_GLASS => {
+                self.config.general.ui_theme = UiTheme::LiquidGlass;
+                self.config_dirty = true;
+                self.redraw();
+            }
+            CMD_NEXT_WALLPAPER => {
+                self.config.general.wallpaper_path.clear();
+                match self.config.general.ui_theme {
+                    UiTheme::LiquidGlass => {
+                        let cur = dynamic_wallpaper_index(&self.config.general.dynamic_wallpaper);
+                        let next = (cur + 1) % DYNAMIC_WALLPAPERS.len();
+                        self.config.general.dynamic_wallpaper =
+                            DYNAMIC_WALLPAPERS[next].0.to_string();
+                    }
+                    UiTheme::LightCard => {
+                        let next =
+                            ((self.config.general.card_bg_preset as usize) + 1) % CARD_BG_PRESETS.len();
+                        self.config.general.card_bg_preset = next as u8;
+                    }
+                }
+                self.config_dirty = true;
+                self.redraw();
+            }
+            c if (CMD_DYN_WALLPAPER_BASE..CMD_DYN_WALLPAPER_BASE + DYNAMIC_WALLPAPERS.len() as u32)
+                .contains(&c) =>
+            {
+                let idx = (c - CMD_DYN_WALLPAPER_BASE) as usize;
+                self.config.general.ui_theme = UiTheme::LiquidGlass;
+                self.config.general.dynamic_wallpaper = DYNAMIC_WALLPAPERS[idx].0.to_string();
+                self.config.general.wallpaper_path.clear();
+                self.config_dirty = true;
+                self.redraw();
+            }
+            c if (CMD_CARD_BG_BASE..CMD_CARD_BG_BASE + CARD_BG_PRESETS.len() as u32).contains(&c) => {
+                let idx = (c - CMD_CARD_BG_BASE) as u8;
+                self.config.general.ui_theme = UiTheme::LightCard;
+                self.config.general.card_bg_preset = idx;
+                self.config.general.wallpaper_path.clear();
+                self.config_dirty = true;
+                self.redraw();
+            }
+            CMD_PICK_WALLPAPER => {
+                if let Some(picked) = open_image_file_dialog(self.hwnd) {
+                    self.config.general.wallpaper_path = picked.to_string_lossy().to_string();
+                    self.config_dirty = true;
+                    let _ = self.config.save(&self.exe_dir);
+                    self.redraw();
+                }
+            }
+            CMD_CLEAR_WALLPAPER => {
+                self.config.general.wallpaper_path.clear();
+                self.config.general.card_bg_preset = 0;
+                self.config.general.dynamic_wallpaper = DYNAMIC_WALLPAPERS[0].0.to_string();
+                self.config_dirty = true;
+                let _ = self.config.save(&self.exe_dir);
+                self.redraw();
+            }
+            CMD_TOGGLE_OSD => self.perform_action(Action::ToggleOsd),
+            CMD_ALWAYS_ON_TOP => self.perform_action(Action::ToggleAlwaysOnTop),
+            CMD_OPEN_PREFS => self.perform_action(Action::OpenPreferences),
+            CMD_TOGGLE_PLAYLIST => self.perform_action(Action::TogglePlaylist),
+            CMD_OPEN_PROPERTIES | CMD_OPEN_ABOUT => self.perform_action(Action::OpenProperties),
+            CMD_EXIT => self.perform_action(Action::Exit),
+            _ => {}
+        }
+    }
+
+    fn handle_osc_click(&mut self, hit: OscHit) -> bool {
+        match hit {
+            OscHit::None
+            | OscHit::TopTitleDrag
+            | OscHit::BottomBarBg
+            | OscHit::PlaylistHeader
+            | OscHit::PlaylistScrollbar(_) => false,
+            OscHit::BtnClosePlaylist => {
+                self.playlist_visible = false;
+                self.playlist_spring.target = 0.0;
+                self.redraw();
+                true
+            }
+            OscHit::BtnMainMenu => {
+                let mut wr = RECT::default();
+                unsafe { let _ = GetWindowRect(self.hwnd, &mut wr); }
+                let s = self.dpi_scale();
+                let [vl, vt, _, _] = self.visible_client_rect();
+                let ax = wr.left + vl as i32 + (14.0 * s).round() as i32;
+                let ay = wr.top + vt as i32 + (54.0 * s).round() as i32;
+                self.open_context_menu(MenuKind::AppDropdown, Some((ax, ay)));
+                true
+            }
+            OscHit::BtnPin => {
+                self.perform_action(Action::ToggleAlwaysOnTop);
+                true
+            }
+            OscHit::BtnMinimize => {
+                unsafe { let _ = ShowWindow(self.hwnd, SW_MINIMIZE); }
+                true
+            }
+            OscHit::BtnMaximize => {
+                self.perform_action(Action::ToggleMaximize);
+                true
+            }
+            OscHit::BtnFullscreen => {
+                self.perform_action(Action::ToggleFullscreen);
+                true
+            }
+            OscHit::BtnClose => {
+                self.perform_action(Action::Exit);
+                true
+            }
+            OscHit::ScrubBar(t) => {
+                self.scrub_to(t);
+                true
+            }
+            OscHit::BtnPlayPause => {
+                self.perform_action(Action::PlayPause);
+                true
+            }
+            OscHit::BtnPrev => {
+                self.perform_action(Action::PrevImage);
+                true
+            }
+            OscHit::BtnNext => {
+                self.perform_action(Action::NextImage);
+                true
+            }
+            OscHit::BtnOpen => {
+                self.perform_action(Action::OpenFile);
+                true
+            }
+            OscHit::BtnActual100 => {
+                if (self.target_zoom - 1.0).abs() < 0.01 {
+                    self.perform_action(Action::ZoomResetFit);
+                } else {
+                    self.perform_action(Action::ZoomActual100);
+                }
+                true
+            }
+            OscHit::BtnRotateCw => {
+                self.perform_action(Action::RotateCw);
+                true
+            }
+            OscHit::BtnOsd => {
+                self.perform_action(Action::ToggleOsd);
+                true
+            }
+            OscHit::BtnPreferences => {
+                self.perform_action(Action::OpenPreferences);
+                true
+            }
+            OscHit::BtnPlaylist => {
+                self.perform_action(Action::TogglePlaylist);
+                true
+            }
+            OscHit::PlaylistItem(idx) => {
+                if let Some(ref mut lib) = self.library {
+                    if let Ok(img) = lib.jump_to(idx) {
+                        self.apply_loaded_image(img);
+                    }
+                }
+                true
+            }
+            OscHit::WelcomeOpenFile => {
+                self.perform_action(Action::OpenFile);
+                true
+            }
+            OscHit::WelcomeOpenFolder => {
+                self.perform_action(Action::OpenFolder);
+                true
+            }
+            OscHit::WelcomeOpenPrefs => {
+                self.perform_action(Action::OpenPreferences);
+                true
+            }
+        }
+    }
+
+    fn copy_current_image_to_clipboard(&self) {
+        let Some(ref img) = self.current_image else {
+            return;
+        };
+        let Some(frame) = img.frames.get(self.current_frame_idx) else {
+            return;
+        };
+        let w = frame.width as usize;
+        let h = frame.height as usize;
+        let header_size = std::mem::size_of::<BITMAPINFOHEADER>();
+        let pixel_bytes = w * h * 4;
+        let total = header_size + pixel_bytes;
+
+        unsafe {
+            if OpenClipboard(self.hwnd).is_err() {
+                return;
+            }
+            let _ = EmptyClipboard();
+            if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, total) {
+                let ptr = GlobalLock(hmem) as *mut u8;
+                if !ptr.is_null() {
+                    let bih = BITMAPINFOHEADER {
+                        biSize: header_size as u32,
+                        biWidth: frame.width as i32,
+                        biHeight: -(frame.height as i32),
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB.0,
+                        biSizeImage: pixel_bytes as u32,
+                        ..Default::default()
+                    };
+                    std::ptr::copy_nonoverlapping(&bih as *const _ as *const u8, ptr, header_size);
+                    let dst = std::slice::from_raw_parts_mut(ptr.add(header_size), pixel_bytes);
+                    for i in 0..(w * h) {
+                        dst[i * 4] = frame.rgba[i * 4 + 2];
+                        dst[i * 4 + 1] = frame.rgba[i * 4 + 1];
+                        dst[i * 4 + 2] = frame.rgba[i * 4];
+                        dst[i * 4 + 3] = frame.rgba[i * 4 + 3];
+                    }
+                    let _ = GlobalUnlock(hmem);
+                    let _ = SetClipboardData(CF_DIB.0 as u32, windows::Win32::Foundation::HANDLE(hmem.0));
+                }
+            }
+            let _ = CloseClipboard();
+        }
+    }
+}
+
+pub fn run_viewer(initial_path: Option<PathBuf>, no_activate: bool) -> Result<(), String> {
+    run_viewer_with_opts(initial_path, no_activate, None)
+}
+
+pub fn run_viewer_with_opts(
+    initial_path: Option<PathBuf>,
+    no_activate: bool,
+    initial_prefs: Option<(PrefsTab, Option<u32>)>,
+) -> Result<(), String> {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let hinstance = GetModuleHandleW(None).map_err(|e| format!("{e}"))?;
+        let class_name: Vec<u16> = "ZeroBorderlessViewerClass\0".encode_utf16().collect();
+
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(wnd_proc),
+            hInstance: hinstance.into(),
+            hIcon: LoadIconW(hinstance, PCWSTR(1 as *const u16)).unwrap_or_default(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: PCWSTR(class_name.as_ptr()),
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+
+        let title: Vec<u16> = "Zero (零)\0".encode_utf16().collect();
+        let style = WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU;
+
+        let hwnd_dcomp = CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP | WS_EX_ACCEPTFILES,
+            PCWSTR(class_name.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            style,
+            0,
+            0,
+            860,
+            620,
+            None,
+            None,
+            hinstance,
+            None,
+        )
+        .map_err(|e| format!("CreateWindowExW 失败: {e}"))?;
+
+        let (hwnd, app) = match ViewerApp::open_path_initial(
+            hwnd_dcomp,
+            initial_path.as_deref(),
+            no_activate,
+            true,
+            initial_prefs,
+        ) {
+            Ok(app) => (hwnd_dcomp, app),
+            Err(_) => {
+                let _ = DestroyWindow(hwnd_dcomp);
+                let hwnd_fb = CreateWindowExW(
+                    WS_EX_ACCEPTFILES,
+                    PCWSTR(class_name.as_ptr()),
+                    PCWSTR(title.as_ptr()),
+                    style,
+                    0,
+                    0,
+                    860,
+                    620,
+                    None,
+                    None,
+                    hinstance,
+                    None,
+                )
+                .map_err(|e| format!("CreateWindowExW(Fallback) 失败: {e}"))?;
+                let app = ViewerApp::open_path_initial(
+                    hwnd_fb,
+                    initial_path.as_deref(),
+                    no_activate,
+                    false,
+                    initial_prefs,
+                )?;
+                (hwnd_fb, app)
+            }
+        };
+        let app_ptr = Box::into_raw(app);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, app_ptr as isize);
+
+        // Low-latency Waitable VSync loop:
+        // - Uses DXGI frame-latency waitable handle with MsgWaitForMultipleObjectsEx so mouse clicks/drags
+        //   preempt VBlank waits in < 0.05 ms instead of blocking inside Present(1)!
+        // - Locks smoothly to 60/120/144/165Hz monitor VBlank when animating or dynamic wallpaper live
+        // - Blocks in GetMessageW (0.00% CPU & 0.00% GPU) whenever idle or minimized!
+        let mut msg = MSG::default();
+        let mut last_tick = Instant::now();
+        let mut last_present = Instant::now();
+        let mut fast_present_streak: u8 = 0;
+        let mut running = true;
+        while running {
+            {
+                let cur_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ViewerApp;
+                if !cur_ptr.is_null() {
+                    if let Some(deadline) = (*cur_ptr).self_test_prefs_close_at {
+                        if Instant::now() >= deadline {
+                            (*cur_ptr).closing = true;
+                            let _ = DestroyWindow(hwnd);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let animate = {
+                let cur_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ViewerApp;
+                !cur_ptr.is_null() && (*cur_ptr).is_animating() && !IsIconic(hwnd).as_bool()
+            };
+
+            if animate {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    if msg.message == windows::Win32::UI::WindowsAndMessaging::WM_QUIT {
+                        running = false;
+                        break;
+                    }
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                if !running {
+                    break;
+                }
+
+                let wait_h = {
+                    let cur_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ViewerApp;
+                    if !cur_ptr.is_null() && (*cur_ptr).is_animating() && !IsIconic(hwnd).as_bool() {
+                        (*cur_ptr).renderer.frame_wait_handle()
+                    } else {
+                        None
+                    }
+                };
+                let mut wait_consumed = false;
+                if let Some(wh) = wait_h {
+                    let handles = [wh];
+                    let res = MsgWaitForMultipleObjectsEx(
+                        Some(&handles),
+                        20,
+                        QS_ALLINPUT,
+                        MWMO_INPUTAVAILABLE,
+                    );
+                    if res == WAIT_OBJECT_0 {
+                        wait_consumed = true;
+                    }
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        if msg.message == windows::Win32::UI::WindowsAndMessaging::WM_QUIT {
+                            running = false;
+                            break;
+                        }
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                    if !running {
+                        break;
+                    }
+                    if !wait_consumed && res.0 == WAIT_OBJECT_0.0 + 1 {
+                        if WaitForSingleObject(wh, 0) == WAIT_OBJECT_0 {
+                            wait_consumed = true;
+                        } else {
+                            // Input arrived mid-VBlank while next frame isn't ready yet — keep draining without over-presenting!
+                            continue;
+                        }
+                    }
+                }
+
+                let cur_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ViewerApp;
+                if !cur_ptr.is_null() && (*cur_ptr).is_animating() && !IsIconic(hwnd).as_bool() {
+                    let now = Instant::now();
+                    let dt = now.duration_since(last_tick).as_secs_f32().clamp(0.001, 0.05);
+                    last_tick = now;
+                    (*cur_ptr).needs_redraw = false;
+                    (*cur_ptr).step_animations(dt);
+                    (*cur_ptr).redraw_with_sync_waitable(1, wait_consumed);
+                    if wait_consumed {
+                        if last_present.elapsed().as_micros() < 1500 {
+                            fast_present_streak = fast_present_streak.saturating_add(1);
+                            if fast_present_streak >= 4 {
+                                std::thread::sleep(Duration::from_millis(12));
+                            }
+                        } else {
+                            fast_present_streak = 0;
+                        }
+                        last_present = Instant::now();
+                    }
+                }
+            } else {
+                if !GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    break;
+                }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+                last_tick = Instant::now();
+                last_present = Instant::now();
+                fast_present_streak = 0;
+            }
+        }
+
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ViewerApp;
+        if !ptr.is_null() {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            drop(Box::from_raw(ptr));
+        }
+        Ok(())
+    }
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ViewerApp;
+
+    match msg {
+        WM_ERASEBKGND => {
+            return LRESULT(1);
+        }
+        WM_NCCALCSIZE => {
+            if wparam.0 != 0 {
+                return LRESULT(0);
+            }
+        }
+        WM_NCHITTEST => {
+            if !ptr.is_null() {
+                let app = &*ptr;
+                if !app.is_fullscreen && !app.is_maximized {
+                    let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+                    let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                    let mut rc = RECT::default();
+                    let _ = GetWindowRect(hwnd, &mut rc);
+                    let dpi = GetDpiForWindow(hwnd).max(96);
+                    let border = ((5 * dpi) / 96).max(5) as i32;
+
+                    let left = sx < rc.left + border;
+                    let right = sx >= rc.right - border;
+                    let top = sy < rc.top + border;
+                    let bottom = sy >= rc.bottom - border;
+
+                    if top && left { return LRESULT(HTTOPLEFT as isize); }
+                    if top && right { return LRESULT(HTTOPRIGHT as isize); }
+                    if bottom && left { return LRESULT(HTBOTTOMLEFT as isize); }
+                    if bottom && right { return LRESULT(HTBOTTOMRIGHT as isize); }
+                    if left { return LRESULT(HTLEFT as isize); }
+                    if right { return LRESULT(HTRIGHT as isize); }
+                    if top { return LRESULT(HTTOP as isize); }
+                    if bottom { return LRESULT(HTBOTTOM as isize); }
+                }
+            }
+            return LRESULT(HTCLIENT as isize);
+        }
+        WM_GETMINMAXINFO => {
+            if !ptr.is_null() {
+                let app = &*ptr;
+                let s = app.dpi_scale();
+                let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
+                // Unlock max window dimensions so manual zoom can smoothly exceed monitor dimensions up to 4096+!
+                mmi.ptMaxTrackSize.x = 8192;
+                mmi.ptMaxTrackSize.y = 8192;
+                mmi.ptMaxSize.x = 8192;
+                mmi.ptMaxSize.y = 8192;
+                if app.current_image.is_none() {
+                    mmi.ptMinTrackSize.x = (420.0 * s).round() as i32;
+                    mmi.ptMinTrackSize.y = (300.0 * s).round() as i32;
+                } else {
+                    mmi.ptMinTrackSize.x = (120.0 * s).round() as i32;
+                    mmi.ptMinTrackSize.y = (80.0 * s).round() as i32;
+                }
+                return LRESULT(0);
+            }
+        }
+        WM_MOVING => {
+            // Magnetic screen-edge snapping (hold Shift to bypass temporarily)
+            if !ptr.is_null() {
+                let app = &*ptr;
+                if !app.is_fullscreen
+                    && !app.is_maximized
+                    && (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) == 0
+                {
+                    let rc = &mut *(lparam.0 as *mut RECT);
+                    let work = get_window_monitor_work_rect(hwnd);
+                    let mon = get_window_monitor_full_rect(hwnd);
+                    let snap = (8.0 * app.dpi_scale()).round() as i32;
+                    let snapped = snap_window_rect(
+                        WinRect { left: rc.left, top: rc.top, right: rc.right, bottom: rc.bottom },
+                        WinRect { left: work.left, top: work.top, right: work.right, bottom: work.bottom },
+                        WinRect { left: mon.left, top: mon.top, right: mon.right, bottom: mon.bottom },
+                        snap,
+                    );
+                    rc.left = snapped.left;
+                    rc.top = snapped.top;
+                    rc.right = snapped.right;
+                    rc.bottom = snapped.bottom;
+                    return LRESULT(1);
+                }
+            }
+        }
+        WM_SIZING => {
+            // Keep manual edge resizing strictly locked to image aspect ratio (zero picture-frame!)
+            if !ptr.is_null() {
+                let app = &mut *ptr;
+                app.settle_zoom_envelope_now();
+                app.win_zoom_anim = false;
+                let s = app.dpi_scale();
+                let rc = &mut *(lparam.0 as *mut RECT);
+                if app.current_image.is_none() {
+                    let min_w = (420.0 * s).round() as i32;
+                    let min_h = (300.0 * s).round() as i32;
+                    if rc.right - rc.left < min_w {
+                        rc.right = rc.left + min_w;
+                    }
+                    if rc.bottom - rc.top < min_h {
+                        rc.bottom = rc.top + min_h;
+                    }
+                    return LRESULT(1);
+                }
+                if app.config.general.lock_aspect_on_resize {
+                    let (iw, ih) = app.effective_image_dims();
+                    let ratio = iw as f64 / ih.max(1) as f64;
+                    let edge = wparam.0 as u32;
+                    let min_w = (120.0 * s).round() as f64;
+                    let min_h = (80.0 * s).round() as f64;
+                    let cur_w = ((rc.right - rc.left) as f64).max(min_w);
+                    let cur_h = ((rc.bottom - rc.top) as f64).max(min_h);
+                    match edge {
+                        WMSZ_LEFT | WMSZ_RIGHT => {
+                            let new_h = (cur_w / ratio).round().max(min_h) as i32;
+                            let cy = (rc.top + rc.bottom) / 2;
+                            rc.top = cy - new_h / 2;
+                            rc.bottom = rc.top + new_h;
+                        }
+                        WMSZ_TOP | WMSZ_BOTTOM => {
+                            let new_w = (cur_h * ratio).round().max(min_w) as i32;
+                            let cx = (rc.left + rc.right) / 2;
+                            rc.left = cx - new_w / 2;
+                            rc.right = rc.left + new_w;
+                        }
+                        WMSZ_TOPLEFT => {
+                            let new_h = (cur_w / ratio).round().max(min_h) as i32;
+                            rc.top = rc.bottom - new_h;
+                        }
+                        WMSZ_TOPRIGHT => {
+                            let new_h = (cur_w / ratio).round().max(min_h) as i32;
+                            rc.top = rc.bottom - new_h;
+                        }
+                        WMSZ_BOTTOMLEFT | WMSZ_BOTTOMRIGHT => {
+                            let new_h = (cur_w / ratio).round().max(min_h) as i32;
+                            rc.bottom = rc.top + new_h;
+                        }
+                        _ => {}
+                    }
+                    return LRESULT(1);
+                }
+            }
+        }
+        WM_SIZE => {
+            // Programmatic resizes (`set_window_pos_guarded`) already update `client_w/h`,
+            // call `renderer.resize*`, and redraw right after `SetWindowPos` returns.
+            // Returning early avoids re-entrant `&mut ViewerApp` aliasing and redundant double-presents!
+            if IN_PROGRAMMATIC_RESIZE.load(Ordering::SeqCst) {
+                return LRESULT(0);
+            }
+            if !ptr.is_null() {
+                let app = &mut *ptr;
+                let w = (lparam.0 & 0xFFFF) as i32;
+                let h = ((lparam.0 >> 16) & 0xFFFF) as i32;
+                if w > 0 && h > 0 {
+                    app.client_w = w;
+                    app.client_h = h;
+                    // ONLY recalculate zoom during genuine manual user edge drag
+                    if !app.is_fullscreen
+                        && !app.is_maximized
+                        && app.current_image.is_some()
+                        && app.config.general.lock_aspect_on_resize
+                    {
+                        let (iw, ih) = app.effective_image_dims();
+                        let fit_w = w as f64 / iw.max(1) as f64;
+                        let fit_h = h as f64 / ih.max(1) as f64;
+                        let new_z = fit_w.min(fit_h);
+                        app.zoom = new_z;
+                        app.target_zoom = new_z;
+                        app.pan_x = 0.0;
+                        app.pan_y = 0.0;
+                        app.target_pan_x = 0.0;
+                        app.target_pan_y = 0.0;
+                    }
+                    let _ = app.renderer.resize(w as u32, h as u32);
+                    app.clamp_pan();
+                    app.clamp_target_pan();
+                    app.redraw();
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_ACTIVATE => {
+            if !ptr.is_null() && (wparam.0 & 0xFFFF) != 0 {
+                (*ptr).needs_redraw = true;
+            }
+            return LRESULT(0);
+        }
+        WM_ENTERSIZEMOVE => {
+            if !ptr.is_null() {
+                let app = &mut *ptr;
+                app.settle_zoom_envelope_now();
+                app.in_sizemove = true;
+                if app.is_dynamic_wallpaper_live() {
+                    app.modal_last_tick = Instant::now();
+                    let _ = SetTimer(hwnd, TIMER_MODAL_ANIM_ID, 15, None);
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_EXITSIZEMOVE => {
+            if !ptr.is_null() {
+                let app = &mut *ptr;
+                app.in_sizemove = false;
+                let _ = KillTimer(hwnd, TIMER_MODAL_ANIM_ID);
+                app.needs_redraw = true;
+            }
+            return LRESULT(0);
+        }
+        WM_LBUTTONDOWN => {
+            if !ptr.is_null() {
+                let app = &mut *ptr;
+                let mut cx = (lparam.0 & 0xFFFF) as i16 as f32;
+                let mut cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+                if app.prefs.is_some() {
+                    let has_img = app.current_image.is_some();
+                    let (outcome, capturing) = {
+                        let p = app.prefs.as_mut().unwrap();
+                        let out = p.on_lbutton_down(cx, cy, has_img);
+                        (out, p.is_capturing_pointer())
+                    };
+                    if capturing {
+                        SetCapture(hwnd);
+                    }
+                    app.handle_prefs_outcome(outcome);
+                    return LRESULT(0);
+                }
+                if app.zoom_envelope_active {
+                    let [vl, vt, vr, vb] = app.visible_client_rect();
+                    let inside = cx >= vl && cx <= vr && cy >= vt && cy <= vb;
+                    let mut old_wr = RECT::default();
+                    let _ = GetWindowRect(hwnd, &mut old_wr);
+                    let sx = old_wr.left as f32 + cx;
+                    let sy = old_wr.top as f32 + cy;
+                    app.settle_zoom_envelope_now();
+                    if !inside {
+                        return LRESULT(0);
+                    }
+                    let mut new_wr = RECT::default();
+                    let _ = GetWindowRect(hwnd, &mut new_wr);
+                    cx = sx - new_wr.left as f32;
+                    cy = sy - new_wr.top as f32;
+                }
+                let hit = {
+                    let osc = app.make_osc_view();
+                    osc_hit_test(&osc, cx, cy)
+                };
+
+                if let OscHit::ScrubBar(t) = hit {
+                    app.scrubbing = true;
+                    SetCapture(hwnd);
+                    app.scrub_to(t);
+                    return LRESULT(0);
+                }
+
+                if let OscHit::PlaylistScrollbar(t) = hit {
+                    app.playlist_dragging_scroll = true;
+                    SetCapture(hwnd);
+                    let osc = app.make_osc_view();
+                    if let Some((_, _, max_sc)) = playlist_scrollbar_metrics(&osc) {
+                        let target = (t * max_sc as f32).clamp(0.0, max_sc as f32);
+                        app.playlist_scroll_spring.snap(target);
+                        app.playlist_scroll = target.round() as i32;
+                        app.redraw();
+                    }
+                    return LRESULT(0);
+                }
+
+                // Interactive OSC button: trigger immediate tactile liquid press-down squash; execute on WM_LBUTTONUP!
+                if is_interactive_osc_button(hit) {
+                    app.drag.mode = DragMode::None;
+                    app.pressed_hit = hit;
+                    app.hover_hit = hit;
+                    app.sync_hit_spring_targets();
+                    SetCapture(hwnd);
+                    app.redraw();
+                    return LRESULT(0);
+                }
+
+                if hit == OscHit::TopTitleDrag && !app.is_fullscreen && !app.is_maximized {
+                    app.settle_zoom_envelope_now();
+                    app.drag.mode = DragMode::None;
+                    begin_instant_dwm_drag(hwnd);
+                    return LRESULT(0);
+                }
+
+                let mut sp = POINT::default();
+                let _ = GetCursorPos(&mut sp);
+                let mut wr = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut wr);
+                app.drag = MouseDragState {
+                    mode: DragMode::Pending,
+                    start_screen_x: sp.x,
+                    start_screen_y: sp.y,
+                    start_win_x: wr.left,
+                    start_win_y: wr.top,
+                    start_pan_x: app.pan_x,
+                    start_pan_y: app.pan_y,
+                };
+                SetCapture(hwnd);
+            }
+            return LRESULT(0);
+        }
+        WM_MOUSEMOVE => {
+            if !ptr.is_null() {
+                let app = &mut *ptr;
+                let cx = (lparam.0 & 0xFFFF) as i16 as f32;
+                let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+                app.hover_x = cx;
+
+                if !app.mouse_tracked {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    if TrackMouseEvent(&mut tme).is_ok() {
+                        app.mouse_tracked = true;
+                    }
+                }
+
+                if app.prefs.is_some() {
+                    let (changed, live_cfg) = {
+                        let prefs = app.prefs.as_mut().unwrap();
+                        let ch = prefs.on_mouse_move(cx, cy);
+                        let cfg = if ch { prefs.take_live_preview() } else { None };
+                        (ch, cfg)
+                    };
+                    if let Some(cfg) = live_cfg {
+                        app.apply_config_live(cfg, false);
+                    }
+                    if changed {
+                        app.needs_redraw = true;
+                    }
+                    return LRESULT(0);
+                }
+
+                if app.scrubbing {
+                    let (sl, sr) = {
+                        let osc = app.make_osc_view();
+                        scrub_track_bounds(&osc)
+                    };
+                    let track_w = (sr - sl).max(1.0);
+                    let t = ((cx - sl) / track_w).clamp(0.0, 1.0);
+                    app.scrub_to(t);
+                    return LRESULT(0);
+                }
+
+                if app.playlist_dragging_scroll {
+                    let osc = app.make_osc_view();
+                    if let Some((t_top, t_bot, max_sc)) = playlist_scrollbar_metrics(&osc) {
+                        let t = ((cy - t_top) / (t_bot - t_top).max(1.0)).clamp(0.0, 1.0);
+                        let target = (t * max_sc as f32).clamp(0.0, max_sc as f32);
+                        app.playlist_scroll_spring.snap(target);
+                        app.playlist_scroll = target.round() as i32;
+                        app.needs_redraw = true;
+                    }
+                    return LRESULT(0);
+                }
+
+                if app.drag.mode != DragMode::None {
+                    let mut sp = POINT::default();
+                    let _ = GetCursorPos(&mut sp);
+                    let dx = sp.x - app.drag.start_screen_x;
+                    let dy = sp.y - app.drag.start_screen_y;
+
+                    if dx.abs() >= 2 || dy.abs() >= 2 {
+                        let want_window_drag = app.drag.mode == DragMode::WindowDrag
+                            || (app.drag.mode == DragMode::Pending
+                                && !app.is_image_larger_than_viewport()
+                                && !app.is_fullscreen
+                                && !app.is_maximized);
+                        if want_window_drag {
+                            app.settle_zoom_envelope_now();
+                            // Pre-shift by initial 2px double-click guard delta, then invoke SC_DRAGMOVE (0px extra DragDetect freeze!)
+                            let pre_x = app.drag.start_win_x + dx;
+                            let pre_y = app.drag.start_win_y + dy;
+                            app.drag.mode = DragMode::None;
+                            let _ = SetWindowPos(
+                                hwnd,
+                                None,
+                                pre_x,
+                                pre_y,
+                                0,
+                                0,
+                                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                            );
+                            begin_instant_dwm_drag(hwnd);
+                            return LRESULT(0);
+                        }
+                        if app.drag.mode == DragMode::Pending {
+                            app.drag.mode = DragMode::CanvasPan;
+                        }
+                    }
+
+                    if app.drag.mode == DragMode::CanvasPan {
+                        app.pan_x = app.drag.start_pan_x + dx as f64;
+                        app.pan_y = app.drag.start_pan_y + dy as f64;
+                        app.clamp_pan();
+                        app.target_pan_x = app.pan_x;
+                        app.target_pan_y = app.pan_y;
+                        app.needs_redraw = true;
+                    }
+                    return LRESULT(0);
+                }
+
+                // Independent Top / Bottom hover-zone update (strictly mutually exclusive in EdgeOnly!)
+                let osc_vis_changed = app.update_osc_hover_zones(cy);
+                let new_hit = {
+                    let osc = app.make_osc_view();
+                    osc_hit_test(&osc, cx, cy)
+                };
+                let hit_changed = new_hit != app.hover_hit || matches!(new_hit, OscHit::ScrubBar(_));
+                app.hover_hit = new_hit;
+                if hit_changed {
+                    app.sync_hit_spring_targets();
+                }
+                if app.top_osc_visible || app.bot_osc_visible {
+                    app.reset_osc_hide_timer();
+                }
+                if osc_vis_changed || hit_changed {
+                    app.needs_redraw = true;
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_MOUSELEAVE => {
+            if !ptr.is_null() {
+                let app = &mut *ptr;
+                app.mouse_tracked = false;
+                if let Some(ref mut prefs) = app.prefs {
+                    prefs.on_mouse_leave();
+                    app.needs_redraw = true;
+                    return LRESULT(0);
+                }
+                app.hover_hit = OscHit::None;
+                app.sync_hit_spring_targets();
+                if app.current_image.is_some() && !app.scrubbing {
+                    app.set_top_osc_visible(false);
+                    app.set_bot_osc_visible(false);
+                    let _ = KillTimer(hwnd, TIMER_OSC_HIDE_ID);
+                }
+                app.needs_redraw = true;
+            }
+            return LRESULT(0);
+        }
+        WM_LBUTTONUP => {
+            if !ptr.is_null() {
+                let app = &mut *ptr;
+                if app.prefs.is_some() {
+                    let cx = (lparam.0 & 0xFFFF) as i16 as f32;
+                    let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+                    let (outcome, capturing) = {
+                        let p = app.prefs.as_mut().unwrap();
+                        let out = p.on_lbutton_up(cx, cy);
+                        (out, p.is_capturing_pointer())
+                    };
+                    if !capturing {
+                        let _ = ReleaseCapture();
+                    }
+                    app.handle_prefs_outcome(outcome);
+                    return LRESULT(0);
+                }
+                if app.scrubbing {
+                    app.scrubbing = false;
+                    let _ = ReleaseCapture();
+                    return LRESULT(0);
+                }
+                if app.playlist_dragging_scroll {
+                    app.playlist_dragging_scroll = false;
+                    let _ = ReleaseCapture();
+                    return LRESULT(0);
+                }
+                if app.pressed_hit != OscHit::None {
+                    let pressed = app.pressed_hit;
+                    app.pressed_hit = OscHit::None;
+                    app.sync_hit_spring_targets();
+                    let _ = ReleaseCapture();
+                    let cx = (lparam.0 & 0xFFFF) as i16 as f32;
+                    let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+                    let cur_hit = {
+                        let osc = app.make_osc_view();
+                        osc_hit_test(&osc, cx, cy)
+                    };
+                    if cur_hit == pressed {
+                        app.handle_osc_click(pressed);
+                    } else {
+                        app.redraw();
+                    }
+                    return LRESULT(0);
+                }
+                let was_pending = app.drag.mode == DragMode::Pending;
+                app.drag.mode = DragMode::None;
+                let _ = ReleaseCapture();
+                if was_pending {
+                    // Clicking blank image area auto-dismisses open OSD info card and/or File List drawer!
+                    if app.playlist_visible || app.show_osd {
+                        app.playlist_visible = false;
+                        app.playlist_spring.target = 0.0;
+                        app.show_osd = false;
+                        app.osd_spring.target = 0.0;
+                        app.needs_redraw = true;
+                        return LRESULT(0);
+                    }
+                    let act = app.config.mouse.left_click;
+                    app.perform_action(act);
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_LBUTTONDBLCLK => {
+            if !ptr.is_null() {
+                let app = &mut *ptr;
+                if app.prefs.is_some() {
+                    return LRESULT(0);
+                }
+                let cx = (lparam.0 & 0xFFFF) as i16 as f32;
+                let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+                let hit = {
+                    let osc = app.make_osc_view();
+                    osc_hit_test(&osc, cx, cy)
+                };
+                // Rapid double-click on repeatable OSC buttons (Prev/Next/Rotate/etc.) must NEVER drop the 2nd click!
+                if matches!(
+                    hit,
+                    OscHit::BtnPrev
+                        | OscHit::BtnNext
+                        | OscHit::BtnRotateCw
+                        | OscHit::BtnPlayPause
+                        | OscHit::BtnActual100
+                        | OscHit::BtnOsd
+                        | OscHit::BtnPlaylist
+                        | OscHit::BtnPin
+                ) {
+                    app.pressed_hit = hit;
+                    app.hover_hit = hit;
+                    app.sync_hit_spring_targets();
+                    SetCapture(hwnd);
+                    app.redraw();
+                    return LRESULT(0);
+                }
+                if !matches!(hit, OscHit::None | OscHit::TopTitleDrag) {
+                    return LRESULT(0);
+                }
+                app.drag.mode = DragMode::None;
+                let _ = ReleaseCapture();
+                let act = app.config.mouse.left_double_click;
+                app.perform_action(act);
+            }
+            return LRESULT(0);
+        }
+        WM_MBUTTONUP => {
+            if !ptr.is_null() {
+                let app = &mut *ptr;
+                let act = app.config.mouse.middle_click;
+                app.perform_action(act);
+            }
+            return LRESULT(0);
+        }
+        WM_RBUTTONUP => {
+            if !ptr.is_null() {
+                let app = &mut *ptr;
+                if let Some(ref mut prefs) = app.prefs {
+                    let cx = (lparam.0 & 0xFFFF) as i16 as f32;
+                    let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+                    if prefs.on_rbutton_up(cx, cy) {
+                        app.needs_redraw = true;
+                    }
+                    return LRESULT(0);
+                }
+                if app.zoom_envelope_active {
+                    let cx = (lparam.0 & 0xFFFF) as i16 as f32;
+                    let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+                    let [vl, vt, vr, vb] = app.visible_client_rect();
+                    let inside = cx >= vl && cx <= vr && cy >= vt && cy <= vb;
+                    app.settle_zoom_envelope_now();
+                    if !inside {
+                        return LRESULT(0);
+                    }
+                }
+                let act = app.config.mouse.right_click;
+                app.perform_action(act);
+            }
+            return LRESULT(0);
+        }
+        WM_XBUTTONUP => {
+            if !ptr.is_null() {
+                let app = &mut *ptr;
+                let btn = ((wparam.0 >> 16) & 0xFFFF) as u16;
+                let act = if btn == XBUTTON2_ID {
+                    app.config.resolve_side_up()
+                } else if btn == XBUTTON1_ID {
+                    app.config.resolve_side_down()
+                } else {
+                    Action::None
+                };
+                app.perform_action(act);
+            }
+            return LRESULT(1);
+        }
+        WM_MOUSEWHEEL => {
+            if !ptr.is_null() {
+                let app = &mut *ptr;
+                let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+                let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+                let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let mut wr = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut wr);
+                let cx = (sx - wr.left) as f32;
+                let cy = (sy - wr.top) as f32;
+
+                if let Some(ref mut prefs) = app.prefs {
+                    if prefs.on_mouse_wheel(cx, cy, delta) {
+                        app.needs_redraw = true;
+                    }
+                    return LRESULT(0);
+                }
+
+                // Scroll inside F6 playlist drawer if hovering it (with smooth spring scroll!)
+                if app.playlist_visible {
+                    let osc = app.make_osc_view();
+                    if matches!(
+                        osc_hit_test(&osc, cx, cy),
+                        OscHit::PlaylistHeader
+                            | OscHit::BtnClosePlaylist
+                            | OscHit::PlaylistItem(_)
+                            | OscHit::PlaylistScrollbar(_)
+                    ) {
+                        let max_scroll = playlist_scrollbar_metrics(&osc)
+                            .map(|(_, _, m)| m as f32)
+                            .unwrap_or_else(|| app.playlist_names.len().saturating_sub(4) as f32);
+                        let step_rows = -(delta as f32 / 120.0) * 3.0;
+                        app.playlist_scroll_spring.target =
+                            (app.playlist_scroll_spring.target + step_rows).clamp(0.0, max_scroll);
+                        app.playlist_scroll = app.playlist_scroll_spring.target.round() as i32;
+                        app.redraw();
+                        return LRESULT(0);
+                    }
+                }
+
+                let act = if delta > 0 {
+                    app.config.mouse.wheel_up
+                } else {
+                    app.config.mouse.wheel_down
+                };
+                let step = app.config.general.zoom_step.clamp(1.05, 1.5);
+                let notches = (delta as f64 / 120.0).abs().clamp(0.15, 4.0);
+                match act {
+                    Action::ZoomIn => app.zoom_by_factor_at_screen_pt(step.powf(notches), sx, sy),
+                    Action::ZoomOut => app.zoom_by_factor_at_screen_pt(step.powf(-notches), sx, sy),
+                    other => app.perform_action(other),
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_KEYDOWN => {
+            if !ptr.is_null() {
+                let app = &mut *ptr;
+                let vk = (wparam.0 & 0xFFFF) as u16;
+                if app.prefs.is_some() {
+                    let outcome = app.prefs.as_mut().unwrap().on_key_down(vk);
+                    app.handle_prefs_outcome(outcome);
+                    return LRESULT(0);
+                }
+                // Smart Esc: dismiss open overlays (OSD / File List) before exiting Zero!
+                if vk == VK_ESCAPE.0 && (app.show_osd || app.playlist_visible) {
+                    app.show_osd = false;
+                    app.osd_spring.target = 0.0;
+                    app.playlist_visible = false;
+                    app.playlist_spring.target = 0.0;
+                    app.needs_redraw = true;
+                    return LRESULT(0);
+                }
+                let act = resolve_keyboard_action(&app.config, vk);
+                app.perform_action(act);
+            }
+            return LRESULT(0);
+        }
+        WM_TIMER => {
+            if !ptr.is_null() {
+                let app = &mut *ptr;
+                if wparam.0 == TIMER_ANIM_ID {
+                    app.stop_anim_timer();
+                    app.step_anim_frame(1);
+                    app.schedule_anim_timer();
+                } else if wparam.0 == TIMER_OSC_HIDE_ID {
+                    let _ = KillTimer(hwnd, TIMER_OSC_HIDE_ID);
+                    if app.current_image.is_some() && app.hover_hit == OscHit::None && app.pressed_hit == OscHit::None {
+                        app.set_top_osc_visible(false);
+                        app.set_bot_osc_visible(false);
+                        app.needs_redraw = true;
+                    }
+                } else if wparam.0 == TIMER_MODAL_ANIM_ID {
+                    // Keeps dynamic wallpaper flowing continuously during DWM window move & right-click menu!
+                    if app.is_dynamic_wallpaper_live() && !IsIconic(hwnd).as_bool() {
+                        let now = Instant::now();
+                        let dt = now.duration_since(app.modal_last_tick).as_secs_f32().clamp(0.001, 0.05);
+                        app.modal_last_tick = now;
+                        app.ambient_phase += dt;
+                        app.redraw_with_sync(0);
+                    }
+                } else if wparam.0 == TIMER_ZOOM_SETTLE_ID {
+                    if app.win_zoom_anim {
+                        let _ = SetTimer(hwnd, TIMER_ZOOM_SETTLE_ID, 120, None);
+                    } else if !app.closing && !app.in_sizemove {
+                        app.settle_zoom_envelope_now();
+                    } else {
+                        app.cancel_zoom_settle_timer();
+                    }
+                } else if wparam.0 == TIMER_SELFTEST_CLOSE_ID {
+                    let _ = KillTimer(hwnd, TIMER_SELFTEST_CLOSE_ID);
+                    app.closing = true;
+                    let _ = DestroyWindow(hwnd);
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_DROPFILES => {
+            if !ptr.is_null() {
+                let app = &mut *ptr;
+                let hdrop = HDROP(wparam.0 as *mut _);
+                let len = DragQueryFileW(hdrop, 0, None);
+                if len > 0 {
+                    let mut buf = vec![0u16; len as usize + 1];
+                    DragQueryFileW(hdrop, 0, Some(&mut buf));
+                    let path = PathBuf::from(OsString::from_wide(&buf[..len as usize]));
+                    app.open_new_file(&path);
+                }
+                DragFinish(hdrop);
+            }
+            return LRESULT(0);
+        }
+        WM_CLOSE => {
+            if !ptr.is_null() {
+                let app = &mut *ptr;
+                app.closing = true;
+                app.save_window_memory_if_needed();
+            }
+            let _ = DestroyWindow(hwnd);
+            return LRESULT(0);
+        }
+        WM_DESTROY => {
+            if !ptr.is_null() {
+                PostQuitMessage(0);
+            }
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+/// Disable Windows 11 DWM drop shadows and system rounded-corner clipping for pure pixel-exact rendering.
+unsafe fn apply_shadowless_win11_style(hwnd: HWND) {
+    let policy = DWMNCRP_DISABLED.0;
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_NCRENDERING_POLICY,
+        &policy as *const _ as *const _,
+        std::mem::size_of::<i32>() as u32,
+    );
+    let corner = DWMWCP_DONOTROUND;
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_WINDOW_CORNER_PREFERENCE,
+        &corner as *const _ as *const _,
+        std::mem::size_of_val(&corner) as u32,
+    );
+    let dark: i32 = 1;
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_USE_IMMERSIVE_DARK_MODE,
+        &dark as *const _ as *const _,
+        std::mem::size_of::<i32>() as u32,
+    );
+}
+
+unsafe fn apply_window_opacity(hwnd: HWND, opacity_pct: u8) {
+    let pct = opacity_pct.clamp(30, 100);
+    let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if pct >= 100 {
+        if (ex & WS_EX_LAYERED.0 as isize) != 0 {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED.0 as isize));
+        }
+    } else {
+        if (ex & WS_EX_LAYERED.0 as isize) == 0 {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
+        }
+        let alpha = ((pct as u32 * 255) / 100).clamp(60, 255) as u8;
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+    }
+}
+
+fn get_monitor_work_rect_for_pt(x: i32, y: i32) -> RECT {
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            mi.rcWork
+        } else {
+            get_cursor_monitor_work_rect()
+        }
+    }
+}
+
+fn get_cursor_monitor_work_rect() -> RECT {
+    unsafe {
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            mi.rcWork
+        } else {
+            RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1040,
+            }
+        }
+    }
+}
+
+fn get_window_monitor_work_rect(hwnd: HWND) -> RECT {
+    unsafe {
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            mi.rcWork
+        } else {
+            get_cursor_monitor_work_rect()
+        }
+    }
+}
+
+fn get_window_monitor_full_rect(hwnd: HWND) -> RECT {
+    unsafe {
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            mi.rcMonitor
+        } else {
+            get_cursor_monitor_work_rect()
+        }
+    }
+}
+
+pub fn copy_text_to_clipboard_pub(hwnd: HWND, text: &str) {
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = wide.len() * 2;
+    unsafe {
+        if OpenClipboard(hwnd).is_err() {
+            return;
+        }
+        let _ = EmptyClipboard();
+        if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, bytes) {
+            let ptr = GlobalLock(hmem) as *mut u16;
+            if !ptr.is_null() {
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+                let _ = GlobalUnlock(hmem);
+                let _ = SetClipboardData(CF_UNICODETEXT.0 as u32, windows::Win32::Foundation::HANDLE(hmem.0));
+            }
+        }
+        let _ = CloseClipboard();
+    }
+}
+
+pub fn open_image_file_dialog(hwnd: HWND) -> Option<PathBuf> {
+    open_file_dialog(hwnd)
+}
+
+pub fn open_config_file_dialog(hwnd: HWND) -> Option<PathBuf> {
+    let filter: Vec<u16> = "Zero 配置文件 (*.toml)\0*.toml\0所有文件 (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title: Vec<u16> = "导入 Zero 全局配置\0".encode_utf16().collect();
+    let mut file_buf = vec![0u16; 32768];
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(file_buf.as_mut_ptr()),
+        nMaxFile: file_buf.len() as u32,
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST,
+        ..Default::default()
+    };
+    unsafe {
+        if GetOpenFileNameW(&mut ofn).as_bool() {
+            let end = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+            Some(PathBuf::from(OsString::from_wide(&file_buf[..end])))
+        } else {
+            None
+        }
+    }
+}
+
+pub fn save_config_file_dialog(hwnd: HWND) -> Option<PathBuf> {
+    let filter: Vec<u16> = "Zero 配置文件 (*.toml)\0*.toml\0所有文件 (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title: Vec<u16> = "导出 Zero 全局配置\0".encode_utf16().collect();
+    let def_ext: Vec<u16> = "toml\0".encode_utf16().collect();
+    let mut file_buf = vec![0u16; 32768];
+    let default_name: Vec<u16> = "zero-config.toml".encode_utf16().collect();
+    file_buf[..default_name.len()].copy_from_slice(&default_name);
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(file_buf.as_mut_ptr()),
+        nMaxFile: file_buf.len() as u32,
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        lpstrDefExt: PCWSTR(def_ext.as_ptr()),
+        Flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST,
+        ..Default::default()
+    };
+    unsafe {
+        if GetSaveFileNameW(&mut ofn).as_bool() {
+            let end = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+            Some(PathBuf::from(OsString::from_wide(&file_buf[..end])))
+        } else {
+            None
+        }
+    }
+}
+
+fn open_file_dialog(hwnd: HWND) -> Option<PathBuf> {
+    let filter: Vec<u16> = "所有支持的图片与图包\0*.jpg;*.jpeg;*.png;*.apng;*.webp;*.gif;*.jxl;*.svg;*.svgz;*.psd;*.psb;*.bmp;*.ico;*.tif;*.tiff;*.tga;*.dds;*.exr;*.hdr;*.qoi;*.heic;*.avif;*.cr2;*.cr3;*.nef;*.arw;*.dng;*.cbz;*.zip\0所有文件 (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let mut file_buf = vec![0u16; 32768];
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(file_buf.as_mut_ptr()),
+        nMaxFile: file_buf.len() as u32,
+        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST,
+        ..Default::default()
+    };
+    unsafe {
+        if GetOpenFileNameW(&mut ofn).as_bool() {
+            let end = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+            Some(PathBuf::from(OsString::from_wide(&file_buf[..end])))
+        } else {
+            None
+        }
+    }
+}

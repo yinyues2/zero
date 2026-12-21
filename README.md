@@ -1,0 +1,75 @@
+# Zero（零）
+
+<p align="center">
+  <strong>Windows 11 原生极速无边框图片查看器（v1.0.0）</strong><br/>
+  Rust + DirectComposition + Direct3D 11 · 原片直出 · 零后台 · 零文件占用 · 双主题液态玻璃光学引擎
+</p>
+
+<p align="center">
+  <a href="https://zero.kuromi.si">🌐 交互式官网 (zero.kuromi.si)</a> ·
+  <a href="https://github.com/yinyues2/zero/releases/latest">⬇️ 下载 v1.0.0 便携版</a> ·
+  <a href="./LICENSE">📄 MIT License</a>
+</p>
+
+---
+
+## 快速上手
+
+1. 前往 [Releases](https://github.com/yinyues2/zero/releases/latest) 下载 `Zero-v1.0.0-win11-x64.zip`（便携绿色版，无需安装，不写后台服务）。
+2. 解压至任意目录，直接运行 `Zero.exe` 或将图片拖入窗口即可查看。
+3. 如需接入右键菜单「在 Zero 中打开」或设为默认看图程序，按 `F5` 打开内置「设置 → 关联」一键开关（仅当前用户 `HKCU`，无需管理员权限，关闭即零残留清理）。
+
+## 核心特性
+
+- **极致干净 · 零后台 · 零文件占用**
+  - 单一原生可执行文件（`Zero.exe`，`~7.2 MB`），无托盘常驻、无后台进程、无遥测联网。
+  - 启动瞬间脱离所在目录句柄；图片、壁纸与内置鸿蒙字体均按 `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE` 毫秒级读入内存后**立即关闭文件句柄**（禁用 `mmap`）。**即使图片正在查看中，也可直接删除、重命名或移动图片及其所在文件夹，绝不提示“文件被占用”**。
+  - 中键单击或 `Esc` 关闭后立刻释放全部内存与显存退出（实测退出 `~17 ms`，常规运行内存 `~45 MB`，静置 CPU/GPU `0.00%`）。
+- **无边框精简交互 · 双阶段原子无闪屏缩放**
+  - **DirectComposition 双阶段原子换链缩放**：首次放大超界一次性展开透明信封覆盖当前显示器工作区，整段连续滚轮放大/缩小零窗口重绘与零换链；展开与 480ms 停滚收口均采用后台新建三缓冲 `Flip-Discard` 交换链 + `IDCompositionVisual` 坐标对齐 + `DwmFlush()` 锁存，彻底消除缩放闪屏、抖动与重影，并在画面正中柔和浮现当前倍率（`%`）。
+  - **零起手顿挫原生拖拽 & 可等待低延迟 VSync**：采用 `WM_SYSCOMMAND(SC_DRAGMOVE)` 直连 DWM 原生拖动，消除 `DragDetect` 二次顿挫；搭配 `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT` + `MsgWaitForMultipleObjectsEx` 可抢占消息循环，输入响应 `< 0.05 ms`；屏幕边缘 `8px` 磁吸贴边（按住 `Shift` 临时跳过）。
+  - **顶/底边缘独立感应控制栏**：打开图片默认 100% 纯净无遮挡；移至顶部仅显顶栏，移至底部仅显底栏；拖出屏幕绝不挤压菜单；极小窗口 4 档分级裁剪按钮。
+  - **按场景圆角 & 真透明画布**：空白欢迎页采用 `10px` 抗锯齿圆角，打开图片自动切换 `0px` 纯直角；PNG / WebP / SVG / ICO 等透明图默认真透明画布直透桌面且不穿透点击。
+  - **直出 100% 原片**：D3D11 Flip-Model + 预编译 Mitchell-Netravali 4×4 HLSL，不做模糊首屏，不叠加滤镜，不做编辑功能，支持 ICC 广色域、EXIF 自动旋转与 `>8192px` 巨图 GPU 自动分块。
+- **双主题视觉体系 · 16 款 HLSL 动态壁纸 · 可调通透液态玻璃**
+  - **鸿蒙开源字体便携排版**：随包携带 `HarmonyOS Sans SC`（`fonts\`），经 DirectWrite 内存无锁加载。
+  - **清爽卡片（默认）**：内置 6 款背景 + 自定义无留白 `cover` 壁纸 + 8 款专业配色与自定义取色器（WCAG 自动对比度适配）。
+  - **液态玻璃（一键切换）**：中央玻璃默认零雾化通透（`磨砂 = 0%`），在 `F5 → 常规` 提供「折射 / 色散 / 磨砂 / 浓度」4 条实时滑块；内置 16 款 8 大引擎原生 HLSL 动态壁纸（移窗与打开菜单期间均不暂停），BT.709 亮度探测自动适配明暗文字对比度。
+  - **统一单窗内嵌设置 & 一键配置迁移**：`F5` 设置与空白页统一为 `860×620` 单窗内嵌 5 页结构（常规 / 浏览 / 键鼠 / 关联 / 关于），支持记忆窗口位置与 `zero.toml` 一键导出/导入（亦支持 CLI `--export-config` / `--import-config`）。
+- **40+ 格式全支持**
+  - 原生解码 JPEG、PNG、APNG、WebP（静/动）、GIF、JPEG XL (`.jxl`)、SVG/SVGZ、Photoshop (`.psd`/`.psb`)、OpenEXR (`.exr`)、HDR、DDS、TGA、QOI、TIFF、BMP、ICO、CUR、PNM、Farbfeld、相机 RAW + Windows 11 WIC 兜底（HEIC/HEIF/AVIF/JXR）+ `.zip`/`.cbz` 内存无锁直看。
+
+## 默认键鼠操作（均可在 `F5` 可视化自定义，右键单项停用）
+
+| 操作 | 默认功能 |
+| :--- | :--- |
+| **滚轮上 / 下** | 中心锚定无闪屏整窗放大 / 缩小（居中显示 `%`） |
+| **滚轮中键单击** | 立即关闭并释放 |
+| **鼠标上侧键 / 下侧键** | 下一张 / 上一张（支持互换或改绑） |
+| **左键按住拖动** | 窗口模式零顿挫拖动（`8px` 磁吸，`Shift` 跳过）；全屏/超屏内平移 |
+| **左键单击** | 自动收起已打开的浮层/文件列表，否则默认留空（可自定义） |
+| **左键双击** | 全屏 / 退出全屏 |
+| **右键单击** | 右键菜单（支持在 `F5 → 键鼠` 自由改绑或停用） |
+| **`F5` / `F6` / `Ctrl+F1`** | 设置 / 文件列表 / 图片属性 |
+| **`F2` / `F3` / `F4`** | 打开文件夹 / 打开图片 / 关闭图片 |
+| **`1` / `2` / `3` / `4` / `0` / `6`** | 50% / 原分辨率 / 150% / 200% / 适应屏幕 / 最大化 |
+| **`R` / `L` / `H` / `V`** | 顺时针 / 逆时针旋转 90° / 水平翻转 / 垂直翻转（纯视图只读） |
+| **`Tab`** | 显隐左上角分组图片信息浮层 |
+| **`Space` / `,` / `.`** | 动图播放暂停 / 上一帧 / 下一帧（仅动图生效） |
+| **`Esc`** | 优先关闭设置/浮层/文件列表，无浮层时立即退出 |
+| **`Ctrl+T` / `Ctrl+C` / `Ctrl+Shift+C` / `Ctrl+E`** | 窗口置顶 / 复制图片 / 复制路径 / 定位文件 |
+
+## 从源码构建
+
+需要 Windows 11 SDK（含 `fxc.exe` 与 `rc.exe`）、Visual Studio Build Tools（MSVC）及 Rust `stable-x86_64-pc-windows-msvc`：
+
+```powershell
+.\scripts\build_dist.ps1
+.\scripts\verify_all.ps1
+```
+
+产物输出至 `dist\Zero.exe`、`dist\fonts\HarmonyOS_Sans_SC_*.ttf` 与 `dist\zero.example.toml`。
+
+## 开源许可 (License)
+
+本项目基于 [MIT License](./LICENSE) 开源，零 GPL/LGPL/AGPL 依赖。内置字体 **HarmonyOS Sans SC** 遵循 HarmonyOS Sans 开源字体许可协议（详见 [LICENSE-HarmonyOS-Sans.txt](./assets/fonts/LICENSE-HarmonyOS-Sans.txt)）。
