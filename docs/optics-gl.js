@@ -315,7 +315,7 @@
   class AmbientPrismField {
     constructor(canvas) {
       this.canvas = canvas;
-      this.gl = canvas ? canvas.getContext('webgl2', { antialias: false, alpha: false, powerPreference: 'low-power' }) : null;
+      this.gl = canvas ? canvas.getContext('webgl2', { antialias: false, alpha: true, powerPreference: 'low-power' }) : null;
       this.ptr = { x: 0.5, y: 0.4, tx: 0.5, ty: 0.4 };
       this.lightMode = 0;
       this.targetLight = 0;
@@ -411,7 +411,7 @@
   class LiquidGlassBench {
     constructor(canvas) {
       this.canvas = canvas;
-      this.gl = canvas ? canvas.getContext('webgl2', { antialias: true, alpha: false, powerPreference: 'high-performance' }) : null;
+      this.gl = canvas ? canvas.getContext('webgl2', { antialias: true, alpha: true, powerPreference: 'high-performance' }) : null;
       this.visible = true;
       this.startTime = performance.now();
       this.state = {

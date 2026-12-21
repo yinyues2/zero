@@ -66,6 +66,7 @@ html {
   scroll-behavior: smooth;
   overflow-x: clip;
   -webkit-text-size-adjust: 100%;
+  background: var(--bg);
 }
 
 body {
@@ -88,6 +89,13 @@ body {
   height: 100%;
   z-index: 0;
   pointer-events: none;
+}
+
+/* Prevent Chromium Windows D3D11 DirectComposition overlay Y-flipped occlusion hole-punch */
+#ambientCanvas,
+#zeroCanvas,
+#glassBenchCanvas {
+  filter: brightness(1.0001);
 }
 
 .page-shell {
@@ -272,13 +280,13 @@ button { font: inherit; color: inherit; cursor: pointer; border: none; backgroun
 
 /* ---------------- Hero Editorial + Playable Stage ---------------- */
 .hero {
-  padding: clamp(54px, 7vw, 88px) 0 44px;
+  padding: clamp(28px, 3.8vw, 48px) 0 40px;
 }
 
 .hero-head {
   text-align: center;
   max-width: 860px;
-  margin: 0 auto 38px;
+  margin: 0 auto 26px;
 }
 
 .eyebrow {
