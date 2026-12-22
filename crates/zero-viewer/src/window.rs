@@ -37,11 +37,11 @@ use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
     GetWindowLongPtrW, GetWindowRect, IsIconic, KillTimer, LoadCursorW, LoadIconW,
-    MsgWaitForMultipleObjectsEx, PeekMessageW, PostQuitMessage, RegisterClassExW, SendMessageW,
+    MsgWaitForMultipleObjectsEx, PeekMessageW, PostQuitMessage, RegisterClassExW,
     SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
     ShowWindow, TranslateMessage, CS_DBLCLKS, GWL_EXSTYLE, GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT,
     HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST,
-    HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MINMAXINFO, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE,
+    HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MINMAXINFO, MSG, MWMO_INPUTAVAILABLE, PM_NOREMOVE, PM_REMOVE,
     QS_ALLINPUT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOREDRAW,
     SWP_NOSIZE, SWP_NOZORDER, SW_MINIMIZE, SW_SHOW, SW_SHOWNOACTIVATE, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT,
     WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WM_ACTIVATE,
@@ -49,7 +49,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_GETMINMAXINFO,
     WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_MOVING, WM_NCCALCSIZE, WM_NCHITTEST, WM_RBUTTONUP, WM_SIZE, WM_SIZING,
-    WM_SYSCOMMAND, WM_TIMER, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_ACCEPTFILES, WS_EX_LAYERED,
+    WM_TIMER, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_ACCEPTFILES, WS_EX_LAYERED,
     WS_EX_NOREDIRECTIONBITMAP, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
 };
 
@@ -87,7 +87,8 @@ use crate::prefs_window::{
 use crate::renderer::{FrameStyle, Renderer};
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
-const SC_DRAGMOVE: usize = 0xF012;
+const WM_CAPTURECHANGED: u32 = 0x0215;
+const MK_LBUTTON_MASK: usize = 0x0001;
 const TIMER_ANIM_ID: usize = 1;
 const TIMER_OSC_HIDE_ID: usize = 2;
 const TIMER_MODAL_ANIM_ID: usize = 3;
@@ -105,13 +106,6 @@ const XBUTTON2_ID: u16 = 0x0002;
 /// cannot dead-store-eliminate `true` across `SetWindowPos`, and so `WM_SIZE` never
 /// constructs a second `&mut ViewerApp` alias during programmatic resize.
 static IN_PROGRAMMATIC_RESIZE: AtomicBool = AtomicBool::new(false);
-
-/// Immediately engage Win32 native DWM window dragging via `SC_DRAGMOVE` (`SC_MOVE | 0x02`),
-/// bypassing `WM_NCLBUTTONDOWN(HTCAPTION)`'s internal 4px `DragDetect` freeze & jump!
-unsafe fn begin_instant_dwm_drag(hwnd: HWND) {
-    let _ = ReleaseCapture();
-    let _ = SendMessageW(hwnd, WM_SYSCOMMAND, WPARAM(SC_DRAGMOVE), LPARAM(0));
-}
 
 fn clean_display_path(p: impl AsRef<Path>) -> PathBuf {
     let p = p.as_ref();
@@ -228,6 +222,7 @@ struct ViewerApp {
     mouse_tracked: bool,
     scrubbing: bool,
     drag: MouseDragState,
+    last_lbtn_was_drag: bool,
     prefs: Option<EmbeddedPrefs>,
     saved_cfg_before_prefs: Option<ZeroConfig>,
     pre_prefs_rect: Option<RECT>,
@@ -333,9 +328,11 @@ impl ViewerApp {
             };
             let (px, py) = if mem_enabled {
                 if let (Some(lx), Some(ly)) = (config.general.last_win_x, config.general.last_win_y) {
+                    let min_vx = 80.min(ww).min(work_w);
+                    let min_vy = 60.min(wh).min(work_h);
                     (
-                        lx.clamp(work.left, (work.right - ww).max(work.left)),
-                        ly.clamp(work.top, (work.bottom - wh).max(work.top)),
+                        lx.clamp(work.left - ww + min_vx, work.right - min_vx),
+                        ly.clamp(work.top - wh + min_vy, work.bottom - min_vy),
                     )
                 } else {
                     (work.left + (work_w - ww) / 2, work.top + (work_h - wh) / 2)
@@ -443,6 +440,7 @@ impl ViewerApp {
             mouse_tracked: false,
             scrubbing: false,
             drag: MouseDragState::default(),
+            last_lbtn_was_drag: false,
             prefs: None,
             saved_cfg_before_prefs: None,
             pre_prefs_rect: None,
@@ -546,15 +544,8 @@ impl ViewerApp {
         let sw_f = (iw.max(1) as f64 * zoom).max(1.0);
         let sh_f = (ih.max(1) as f64 * zoom).max(1.0);
         let max_dim = MAX_WINDOW_ZOOM_DIM as f64;
-        let (nw, nh) = if sw_f <= max_dim && sh_f <= max_dim {
-            (sw_f.round().max(1.0) as i32, sh_f.round().max(1.0) as i32)
-        } else {
-            let cap_scale = (max_dim / sw_f).min(max_dim / sh_f);
-            (
-                (sw_f * cap_scale).round().max(1.0) as i32,
-                (sh_f * cap_scale).round().max(1.0) as i32,
-            )
-        };
+        let nw = sw_f.round().clamp(1.0, max_dim) as i32;
+        let nh = sh_f.round().clamp(1.0, max_dim) as i32;
         let work = get_window_monitor_work_rect(self.hwnd);
         let work_w = (work.right - work.left).max(128);
         let work_h = (work.bottom - work.top).max(128);
@@ -592,12 +583,8 @@ impl ViewerApp {
         let sw_f = (iw.max(1) as f64 * self.zoom).max(1.0);
         let sh_f = (ih.max(1) as f64 * self.zoom).max(1.0);
         let max_dim = MAX_WINDOW_ZOOM_DIM as f64;
-        let (eff_w, eff_h) = if sw_f <= max_dim && sh_f <= max_dim {
-            (sw_f, sh_f)
-        } else {
-            let cap = (max_dim / sw_f).min(max_dim / sh_f);
-            (sw_f * cap, sh_f * cap)
-        };
+        let eff_w = sw_f.min(max_dim);
+        let eff_h = sh_f.min(max_dim);
         let work = get_window_monitor_work_rect(self.hwnd);
         let work_w = (work.right - work.left).max(128) as f64;
         let work_h = (work.bottom - work.top).max(128) as f64;
@@ -1391,9 +1378,17 @@ impl ViewerApp {
         let rw = r.right - r.left;
         let rh = r.bottom - r.top;
         let same_img = self.current_img_ptr() == self.pre_fs_img_ptr && self.pre_fs_img_ptr != 0;
-        if same_img && rw >= 120 && rh >= 80 && rw <= work_w && rh <= work_h && self.pre_fs_zoom > 0.01 {
-            let rx = r.left.clamp(work.left, (work.right - rw).max(work.left));
-            let ry = r.top.clamp(work.top, (work.bottom - rh).max(work.top));
+        if same_img
+            && rw >= 120
+            && rh >= 80
+            && rw <= MAX_WINDOW_ZOOM_DIM
+            && rh <= MAX_WINDOW_ZOOM_DIM
+            && self.pre_fs_zoom > 0.01
+        {
+            let min_vx = 80.min(rw).min(work_w);
+            let min_vy = 60.min(rh).min(work_h);
+            let rx = r.left.clamp(work.left - rw + min_vx, work.right - min_vx);
+            let ry = r.top.clamp(work.top - rh + min_vy, work.bottom - min_vy);
             self.zoom = self.pre_fs_zoom;
             self.target_zoom = self.pre_fs_zoom;
             self.pan_x = self.pre_fs_pan_x;
@@ -1548,10 +1543,35 @@ impl ViewerApp {
         }
     }
 
-    fn is_image_larger_than_viewport(&self) -> bool {
-        let (iw, ih) = self.effective_image_dims();
-        (iw as f64 * self.zoom) > self.client_w as f64 + 1.0
-            || (ih as f64 * self.zoom) > self.client_h as f64 + 1.0
+    /// Start direct coalesced user-space window drag (zero startup hitch, unrestricted above monitor top,
+    /// preserves 8px magnetic edge snapping and continuous dynamic wallpaper VSync!).
+    fn begin_custom_window_drag(&mut self, client_pt: Option<(f32, f32)>) {
+        if self.is_fullscreen || self.is_maximized {
+            return;
+        }
+        self.settle_zoom_envelope_now();
+        let mut wr = RECT::default();
+        let (sx, sy) = unsafe {
+            let _ = GetWindowRect(self.hwnd, &mut wr);
+            SetCapture(self.hwnd);
+            if let Some((cx, cy)) = client_pt {
+                (wr.left + cx.round() as i32, wr.top + cy.round() as i32)
+            } else {
+                let mut sp = POINT::default();
+                let _ = GetCursorPos(&mut sp);
+                (sp.x, sp.y)
+            }
+        };
+        self.drag = MouseDragState {
+            mode: DragMode::WindowDrag,
+            start_screen_x: sx,
+            start_screen_y: sy,
+            start_win_x: wr.left,
+            start_win_y: wr.top,
+            start_pan_x: self.pan_x,
+            start_pan_y: self.pan_y,
+        };
+        self.last_lbtn_was_drag = true;
     }
 
     fn build_hud_data(&self) -> Option<ImageHudData> {
@@ -1726,22 +1746,34 @@ impl ViewerApp {
         let mon_w = (mon.right - mon.left).max(1);
         let mon_h = (mon.bottom - mon.top).max(1);
 
-        // NEVER squeeze, shift, or collapse menus when a normal-sized window is dragged off left/right/bottom/taskbar edges!
-        // Only clamp a full monitor-sized viewport along an axis when the window itself is zoomed LARGER than the monitor.
+        // NEVER squeeze, shift, or collapse menus when a normal-sized window is dragged off left/right/bottom/top edges!
+        // When a zoomed window is larger than the monitor along an axis, intersect with the visible monitor slice
+        // (keeping a safe minimum span so hover bars stay reachable on-screen without squeezing).
+        let s = self.dpi_scale();
         let (l, r) = if self.client_w <= mon_w {
             (0.0, cw)
         } else {
-            let mut vl = (mon.left - wr.left).clamp(0, (self.client_w - mon_w).max(0));
-            let vr = (vl + mon_w).min(self.client_w);
-            vl = (vr - mon_w).max(0);
+            let mut vl = (mon.left - wr.left).clamp(0, self.client_w);
+            let mut vr = (mon.right - wr.left).clamp(0, self.client_w);
+            let min_span = ((260.0 * s).round() as i32).min(self.client_w);
+            if vr - vl < min_span {
+                let mid = (vl + vr) / 2;
+                vl = (mid - min_span / 2).clamp(0, (self.client_w - min_span).max(0));
+                vr = (vl + min_span).min(self.client_w);
+            }
             (vl as f32, vr as f32)
         };
         let (t, b) = if self.client_h <= mon_h {
             (0.0, ch)
         } else {
-            let mut vt = (mon.top - wr.top).clamp(0, (self.client_h - mon_h).max(0));
-            let vb = (vt + mon_h).min(self.client_h);
-            vt = (vb - mon_h).max(0);
+            let mut vt = (mon.top - wr.top).clamp(0, self.client_h);
+            let mut vb = (mon.bottom - wr.top).clamp(0, self.client_h);
+            let min_span = ((180.0 * s).round() as i32).min(self.client_h);
+            if vb - vt < min_span {
+                let mid = (vt + vb) / 2;
+                vt = (mid - min_span / 2).clamp(0, (self.client_h - min_span).max(0));
+                vb = (vt + min_span).min(self.client_h);
+            }
             (vt as f32, vb as f32)
         };
         [l, t, r, b]
@@ -2239,9 +2271,7 @@ impl ViewerApp {
                 self.needs_redraw = true;
             }
             PrefsOutcome::StartWindowDrag => {
-                unsafe {
-                    begin_instant_dwm_drag(self.hwnd);
-                }
+                self.begin_custom_window_drag(None);
             }
             PrefsOutcome::LivePreview(cfg) => {
                 self.apply_config_live(cfg, false);
@@ -3264,20 +3294,18 @@ unsafe extern "system" fn wnd_proc(
                 }
 
                 if hit == OscHit::TopTitleDrag && !app.is_fullscreen && !app.is_maximized {
-                    app.settle_zoom_envelope_now();
-                    app.drag.mode = DragMode::None;
-                    begin_instant_dwm_drag(hwnd);
+                    app.begin_custom_window_drag(Some((cx, cy)));
                     return LRESULT(0);
                 }
 
-                let mut sp = POINT::default();
-                let _ = GetCursorPos(&mut sp);
                 let mut wr = RECT::default();
                 let _ = GetWindowRect(hwnd, &mut wr);
+                let sx = wr.left + cx.round() as i32;
+                let sy = wr.top + cy.round() as i32;
                 app.drag = MouseDragState {
                     mode: DragMode::Pending,
-                    start_screen_x: sp.x,
-                    start_screen_y: sp.y,
+                    start_screen_x: sx,
+                    start_screen_y: sy,
                     start_win_x: wr.left,
                     start_win_y: wr.top,
                     start_pan_x: app.pan_x,
@@ -3304,6 +3332,135 @@ unsafe extern "system" fn wnd_proc(
                     if TrackMouseEvent(&mut tme).is_ok() {
                         app.mouse_tracked = true;
                     }
+                }
+
+                if app.drag.mode != DragMode::None {
+                    // Coalesce consecutive queued WM_MOUSEMOVE packets WITHOUT ever jumping over WM_LBUTTONUP / button events!
+                    let mut latest_wp = wparam;
+                    let mut latest_lp = lparam;
+                    let mut next_m = MSG::default();
+                    while PeekMessageW(&mut next_m, hwnd, WM_MOUSEMOVE, WM_LBUTTONDBLCLK, PM_NOREMOVE).as_bool() {
+                        if next_m.message != WM_MOUSEMOVE {
+                            break;
+                        }
+                        let _ = PeekMessageW(&mut next_m, hwnd, WM_MOUSEMOVE, WM_MOUSEMOVE, PM_REMOVE);
+                        latest_wp = next_m.wParam;
+                        latest_lp = next_m.lParam;
+                    }
+
+                    if (latest_wp.0 & MK_LBUTTON_MASK) == 0 {
+                        app.drag.mode = DragMode::None;
+                        let _ = ReleaseCapture();
+                        return LRESULT(0);
+                    }
+
+                    let lcx = (latest_lp.0 & 0xFFFF) as i16 as i32;
+                    let lcy = ((latest_lp.0 >> 16) & 0xFFFF) as i16 as i32;
+                    let mut cur_wr0 = RECT::default();
+                    let _ = GetWindowRect(hwnd, &mut cur_wr0);
+                    let sp = POINT {
+                        x: cur_wr0.left + lcx,
+                        y: cur_wr0.top + lcy,
+                    };
+                    let dx = sp.x - app.drag.start_screen_x;
+                    let dy = sp.y - app.drag.start_screen_y;
+
+                    if app.drag.mode == DragMode::Pending && (dx.abs() >= 2 || dy.abs() >= 2) {
+                        app.last_lbtn_was_drag = true;
+                        if app.is_fullscreen || app.is_maximized {
+                            app.drag.mode = DragMode::CanvasPan;
+                        } else {
+                            app.settle_zoom_envelope_now();
+                            app.drag.mode = DragMode::WindowDrag;
+                        }
+                    }
+
+                    if app.drag.mode == DragMode::CanvasPan {
+                        app.pan_x = app.drag.start_pan_x + dx as f64;
+                        app.pan_y = app.drag.start_pan_y + dy as f64;
+                        app.clamp_pan();
+                        app.target_pan_x = app.pan_x;
+                        app.target_pan_y = app.pan_y;
+                        app.needs_redraw = true;
+                    } else if app.drag.mode == DragMode::WindowDrag {
+                        // Unified overflow-pan + unrestricted window translation:
+                        // - Images <= 4096px: max_px = max_py = 0 -> 100% direct window move (top edge freely crosses above monitor top!)
+                        // - Ultra-long/giant images > 4096px: pans internal buffer first, then seamlessly moves the 4096px window
+                        //   so the bottom-most pixels of any long image can always be pulled into view!
+                        let (max_px, max_py) = if app.current_image.is_some() && app.prefs.is_none() {
+                            let (iw, ih) = app.effective_image_dims();
+                            (
+                                ((iw as f64 * app.zoom - app.client_w as f64) * 0.5).max(0.0),
+                                ((ih as f64 * app.zoom - app.client_h as f64) * 0.5).max(0.0),
+                            )
+                        } else {
+                            (0.0, 0.0)
+                        };
+                        let unclamped_px = app.drag.start_pan_x + dx as f64;
+                        let unclamped_py = app.drag.start_pan_y + dy as f64;
+                        let new_px = unclamped_px.clamp(-max_px, max_px);
+                        let new_py = unclamped_py.clamp(-max_py, max_py);
+                        let rem_dx = (unclamped_px - new_px).round() as i32;
+                        let rem_dy = (unclamped_py - new_py).round() as i32;
+
+                        let pan_changed = (new_px - app.pan_x).abs() > 0.05 || (new_py - app.pan_y).abs() > 0.05;
+                        if pan_changed {
+                            app.pan_x = new_px;
+                            app.pan_y = new_py;
+                            app.target_pan_x = new_px;
+                            app.target_pan_y = new_py;
+                        }
+
+                        let raw_left = app.drag.start_win_x + rem_dx;
+                        let raw_top = app.drag.start_win_y + rem_dy;
+                        let work = get_monitor_work_rect_for_pt(sp.x, sp.y);
+                        let mon = get_monitor_full_rect_for_pt(sp.x, sp.y);
+                        let mut target_rc = WinRect {
+                            left: raw_left,
+                            top: raw_top,
+                            right: raw_left + app.client_w,
+                            bottom: raw_top + app.client_h,
+                        };
+                        if (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) == 0 {
+                            let snap = (8.0 * app.dpi_scale()).round() as i32;
+                            target_rc = snap_window_rect(
+                                target_rc,
+                                WinRect { left: work.left, top: work.top, right: work.right, bottom: work.bottom },
+                                WinRect { left: mon.left, top: mon.top, right: mon.right, bottom: mon.bottom },
+                                snap,
+                            );
+                        }
+                        let mon_w = (mon.right - mon.left).max(128);
+                        let span_h = (work.bottom - mon.top).max(128);
+                        let min_vx = 80.min(app.client_w).min(mon_w);
+                        let min_vy = 60.min(app.client_h).min(span_h);
+                        let final_x = target_rc.left.clamp(mon.left - app.client_w + min_vx, mon.right - min_vx);
+                        let final_y = target_rc.top.clamp(mon.top - app.client_h + min_vy, work.bottom - min_vy);
+
+                        let mut cur_wr = RECT::default();
+                        let _ = GetWindowRect(hwnd, &mut cur_wr);
+                        let moved = final_x != cur_wr.left || final_y != cur_wr.top;
+                        if moved {
+                            app.set_window_pos_guarded(
+                                None,
+                                final_x,
+                                final_y,
+                                0,
+                                0,
+                                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW,
+                            );
+                        }
+                        let oversized_overlay = (app.client_w > (work.right - work.left)
+                            || app.client_h > (work.bottom - work.top))
+                            && (app.show_osd
+                                || app.playlist_visible
+                                || app.top_osc_spring.val > 0.005
+                                || app.bot_osc_spring.val > 0.005);
+                        if pan_changed || (moved && oversized_overlay) {
+                            app.needs_redraw = true;
+                        }
+                    }
+                    return LRESULT(0);
                 }
 
                 if app.prefs.is_some() {
@@ -3340,52 +3497,6 @@ unsafe extern "system" fn wnd_proc(
                         let target = (t * max_sc as f32).clamp(0.0, max_sc as f32);
                         app.playlist_scroll_spring.snap(target);
                         app.playlist_scroll = target.round() as i32;
-                        app.needs_redraw = true;
-                    }
-                    return LRESULT(0);
-                }
-
-                if app.drag.mode != DragMode::None {
-                    let mut sp = POINT::default();
-                    let _ = GetCursorPos(&mut sp);
-                    let dx = sp.x - app.drag.start_screen_x;
-                    let dy = sp.y - app.drag.start_screen_y;
-
-                    if dx.abs() >= 2 || dy.abs() >= 2 {
-                        let want_window_drag = app.drag.mode == DragMode::WindowDrag
-                            || (app.drag.mode == DragMode::Pending
-                                && !app.is_image_larger_than_viewport()
-                                && !app.is_fullscreen
-                                && !app.is_maximized);
-                        if want_window_drag {
-                            app.settle_zoom_envelope_now();
-                            // Pre-shift by initial 2px double-click guard delta, then invoke SC_DRAGMOVE (0px extra DragDetect freeze!)
-                            let pre_x = app.drag.start_win_x + dx;
-                            let pre_y = app.drag.start_win_y + dy;
-                            app.drag.mode = DragMode::None;
-                            let _ = SetWindowPos(
-                                hwnd,
-                                None,
-                                pre_x,
-                                pre_y,
-                                0,
-                                0,
-                                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                            );
-                            begin_instant_dwm_drag(hwnd);
-                            return LRESULT(0);
-                        }
-                        if app.drag.mode == DragMode::Pending {
-                            app.drag.mode = DragMode::CanvasPan;
-                        }
-                    }
-
-                    if app.drag.mode == DragMode::CanvasPan {
-                        app.pan_x = app.drag.start_pan_x + dx as f64;
-                        app.pan_y = app.drag.start_pan_y + dy as f64;
-                        app.clamp_pan();
-                        app.target_pan_x = app.pan_x;
-                        app.target_pan_y = app.pan_y;
                         app.needs_redraw = true;
                     }
                     return LRESULT(0);
@@ -3434,6 +3545,12 @@ unsafe extern "system" fn wnd_proc(
         WM_LBUTTONUP => {
             if !ptr.is_null() {
                 let app = &mut *ptr;
+                if app.drag.mode == DragMode::WindowDrag {
+                    app.last_lbtn_was_drag = true;
+                    app.drag.mode = DragMode::None;
+                    let _ = ReleaseCapture();
+                    return LRESULT(0);
+                }
                 if app.prefs.is_some() {
                     let cx = (lparam.0 & 0xFFFF) as i16 as f32;
                     let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
@@ -3477,7 +3594,13 @@ unsafe extern "system" fn wnd_proc(
                     return LRESULT(0);
                 }
                 let was_pending = app.drag.mode == DragMode::Pending;
+                let was_active_drag = matches!(app.drag.mode, DragMode::WindowDrag | DragMode::CanvasPan);
                 app.drag.mode = DragMode::None;
+                if was_active_drag {
+                    app.last_lbtn_was_drag = true;
+                } else if was_pending {
+                    app.last_lbtn_was_drag = false;
+                }
                 let _ = ReleaseCapture();
                 if was_pending {
                     // Clicking blank image area auto-dismisses open OSD info card and/or File List drawer!
@@ -3527,6 +3650,30 @@ unsafe extern "system" fn wnd_proc(
                     return LRESULT(0);
                 }
                 if !matches!(hit, OscHit::None | OscHit::TopTitleDrag) {
+                    return LRESULT(0);
+                }
+                // Rapid multi-stroke flick-dragging from the same screen spot within Win32's double-click window
+                // fires WM_LBUTTONDBLCLK after the first drag stroke; treat it as a fresh drag press, not double-click!
+                if app.last_lbtn_was_drag {
+                    app.last_lbtn_was_drag = false;
+                    if hit == OscHit::TopTitleDrag && !app.is_fullscreen && !app.is_maximized {
+                        app.begin_custom_window_drag(Some((cx, cy)));
+                        return LRESULT(0);
+                    }
+                    let mut wr = RECT::default();
+                    let _ = GetWindowRect(hwnd, &mut wr);
+                    let sx = wr.left + cx.round() as i32;
+                    let sy = wr.top + cy.round() as i32;
+                    app.drag = MouseDragState {
+                        mode: DragMode::Pending,
+                        start_screen_x: sx,
+                        start_screen_y: sy,
+                        start_win_x: wr.left,
+                        start_win_y: wr.top,
+                        start_pan_x: app.pan_x,
+                        start_pan_y: app.pan_y,
+                    };
+                    SetCapture(hwnd);
                     return LRESULT(0);
                 }
                 app.drag.mode = DragMode::None;
@@ -3717,6 +3864,12 @@ unsafe extern "system" fn wnd_proc(
             }
             return LRESULT(0);
         }
+        WM_CAPTURECHANGED => {
+            if !ptr.is_null() {
+                (*ptr).drag.mode = DragMode::None;
+            }
+            return LRESULT(0);
+        }
         WM_CLOSE => {
             if !ptr.is_null() {
                 let app = &mut *ptr;
@@ -3787,6 +3940,21 @@ fn get_monitor_work_rect_for_pt(x: i32, y: i32) -> RECT {
         };
         if GetMonitorInfoW(hmon, &mut mi).as_bool() {
             mi.rcWork
+        } else {
+            get_cursor_monitor_work_rect()
+        }
+    }
+}
+
+fn get_monitor_full_rect_for_pt(x: i32, y: i32) -> RECT {
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            mi.rcMonitor
         } else {
             get_cursor_monitor_work_rect()
         }

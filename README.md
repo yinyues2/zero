@@ -1,13 +1,12 @@
 # Zero（零）
 
 <p align="center">
-  <strong>Windows 11 原生极速无边框图片查看器（v1.0.0）</strong><br/>
+  <strong>Windows 11 原生极速无边框图片查看器（v1.0.1）</strong><br/>
   Rust + DirectComposition + Direct3D 11 · 原片直出 · 零后台 · 零文件占用 · 双主题液态玻璃光学引擎
 </p>
 
 <p align="center">
-  <a href="https://zero.kuromi.si">🌐 交互式官网 (zero.kuromi.si)</a> ·
-  <a href="https://github.com/yinyues2/zero/releases/latest">⬇️ 下载 v1.0.0 便携版</a> ·
+  <a href="https://github.com/yinyues2/zero/releases/latest">⬇️ 下载 v1.0.1 便携版</a> ·
   <a href="./LICENSE">📄 MIT License</a>
 </p>
 
@@ -15,7 +14,7 @@
 
 ## 快速上手
 
-1. 前往 [Releases](https://github.com/yinyues2/zero/releases/latest) 下载 `Zero-v1.0.0-win11-x64.zip`（便携绿色版，无需安装，不写后台服务）。
+1. 前往 [Releases](https://github.com/yinyues2/zero/releases/latest) 下载 `Zero-v1.0.1-win11-x64.zip`（便携绿色版，无需安装，不写后台服务）。
 2. 解压至任意目录，直接运行 `Zero.exe` 或将图片拖入窗口即可查看。
 3. 如需接入右键菜单「在 Zero 中打开」或设为默认看图程序，按 `F5` 打开内置「设置 → 关联」一键开关（仅当前用户 `HKCU`，无需管理员权限，关闭即零残留清理）。
 
@@ -27,7 +26,7 @@
   - 中键单击或 `Esc` 关闭后立刻释放全部内存与显存退出（实测退出 `~17 ms`，常规运行内存 `~45 MB`，静置 CPU/GPU `0.00%`）。
 - **无边框精简交互 · 双阶段原子无闪屏缩放**
   - **DirectComposition 双阶段原子换链缩放**：首次放大超界一次性展开透明信封覆盖当前显示器工作区，整段连续滚轮放大/缩小零窗口重绘与零换链；展开与 480ms 停滚收口均采用后台新建三缓冲 `Flip-Discard` 交换链 + `IDCompositionVisual` 坐标对齐 + `DwmFlush()` 锁存，彻底消除缩放闪屏、抖动与重影，并在画面正中柔和浮现当前倍率（`%`）。
-  - **零起手顿挫原生拖拽 & 可等待低延迟 VSync**：采用 `WM_SYSCOMMAND(SC_DRAGMOVE)` 直连 DWM 原生拖动，消除 `DragDetect` 二次顿挫；搭配 `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT` + `MsgWaitForMultipleObjectsEx` 可抢占消息循环，输入响应 `< 0.05 ms`；屏幕边缘 `8px` 磁吸贴边（按住 `Shift` 临时跳过）。
+  - **零顿挫无顶边限制自由拖拽 & 可等待低延迟 VSync**：采用高频合并直驱拖拽与统一超屏溢出平移解算，**顶部不再受系统标题栏限制**，长图放大后可顺滑向上拖出屏幕顶部完整查看底部细节，彻底消除 `DragDetect` 起手顿挫；搭配 `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT` + `MsgWaitForMultipleObjectsEx` 可抢占消息循环，输入响应 `< 0.05 ms`；屏幕边缘 `8px` 磁吸贴边（按住 `Shift` 临时跳过）。
   - **顶/底边缘独立感应控制栏**：打开图片默认 100% 纯净无遮挡；移至顶部仅显顶栏，移至底部仅显底栏；拖出屏幕绝不挤压菜单；极小窗口 4 档分级裁剪按钮。
   - **按场景圆角 & 真透明画布**：空白欢迎页采用 `10px` 抗锯齿圆角，打开图片自动切换 `0px` 纯直角；PNG / WebP / SVG / ICO 等透明图默认真透明画布直透桌面且不穿透点击。
   - **直出 100% 原片**：D3D11 Flip-Model + 预编译 Mitchell-Netravali 4×4 HLSL，不做模糊首屏，不叠加滤镜，不做编辑功能，支持 ICC 广色域、EXIF 自动旋转与 `>8192px` 巨图 GPU 自动分块。

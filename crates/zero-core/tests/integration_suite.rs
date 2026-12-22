@@ -457,13 +457,57 @@ fn test_zoom_out_floor_never_becomes_tiny_square() {
         r_giant_min.height()
     );
 
-    // Ultra-deep zoom past 4096px caps aspect-locked at 2731x4096 (for 2400x3600 at 2.0) and zooms out monotonically
+    // Ultra-deep zoom past 4096px caps each axis independently at 4096px (4096x4096 for 2400x3600 at 2.0) and zooms out monotonically
     let (r_over, z_over, px_o, py_o) =
         compute_window_zoom_rect(2400, 3600, 0.5, 2.0, work, 0.0, 0.0, 1280, 700, work);
-    assert_eq!((r_over.width(), r_over.height()), (2731, 4096));
+    assert_eq!((r_over.width(), r_over.height()), (4096, 4096));
     let (_, z_step1, _, _) =
         compute_window_zoom_rect(2400, 3600, z_over, z_over / 1.15, r_over, px_o, py_o, 1280, 700, work);
     assert!(z_step1 < z_over && z_step1 > 1.5);
+}
+
+#[test]
+fn test_long_image_zoom_width_and_unrestricted_top() {
+    use zero_core::{compute_window_zoom_rect, snap_window_rect, WinRect};
+
+    let work = WinRect {
+        left: 0,
+        top: 0,
+        right: 2560,
+        bottom: 1400,
+    };
+    let mon = WinRect {
+        left: 0,
+        top: 0,
+        right: 2560,
+        bottom: 1440,
+    };
+
+    // Ultra-long 1080x12000 screenshot zoomed to 100% keeps FULL 1080px width (1080x4096) and allows negative top
+    let init_long = WinRect {
+        left: 1217,
+        top: 0,
+        right: 1343,
+        bottom: 1400,
+    };
+    let (r_long, z_long, _, _) =
+        compute_window_zoom_rect(1080, 12000, 1400.0 / 12000.0, 1.0, init_long, 0.0, 0.0, 1280, 700, work);
+    assert_eq!((r_long.width(), r_long.height()), (1080, 4096));
+    assert!((z_long - 1.0).abs() < 1e-6);
+    assert!(r_long.top < 0, "tall zoomed window must extend above top: {:?}", r_long);
+
+    // Medium-long 800x3200 zoomed to 100% yields 800x3200 and dragging far above top (-1800) is NOT clamped back to 0
+    let (r_med, _, _, _) =
+        compute_window_zoom_rect(800, 3200, 1400.0 / 3200.0, 1.0, init_long, 0.0, 0.0, 1280, 700, work);
+    assert_eq!((r_med.width(), r_med.height()), (800, 3200));
+    let dragged = WinRect {
+        left: 880,
+        top: -1800,
+        right: 1680,
+        bottom: 1400,
+    };
+    let snapped = snap_window_rect(dragged, work, mon, 8);
+    assert_eq!((snapped.top, snapped.bottom), (-1800, 1400));
 }
 
 #[allow(dead_code)]

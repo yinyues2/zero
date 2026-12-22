@@ -774,17 +774,11 @@ pub fn compute_window_zoom_rect(
     let sh_f = (ih * new_zoom).max(1.0);
     let max_dim = MAX_WINDOW_ZOOM_DIM as f64;
 
-    let (new_w, new_h, capped) = if sw_f <= max_dim && sh_f <= max_dim {
-        (sw_f.round().max(1.0) as i32, sh_f.round().max(1.0) as i32, false)
-    } else {
-        // Aspect-ratio-locked 4096px GPU swapchain cap (zero black bars!)
-        let cap_scale = (max_dim / sw_f).min(max_dim / sh_f);
-        (
-            (sw_f * cap_scale).round().max(1.0) as i32,
-            (sh_f * cap_scale).round().max(1.0) as i32,
-            true,
-        )
-    };
+    // Independent per-axis MAX_WINDOW_ZOOM_DIM cap: keeps full readable width on ultra-long images
+    // (e.g. 1080x12000 at 100% -> 1080x4096 instead of shrinking width) with zero black bars!
+    let new_w = sw_f.round().clamp(1.0, max_dim) as i32;
+    let new_h = sh_f.round().clamp(1.0, max_dim) as i32;
+    let capped = sw_f > max_dim || sh_f > max_dim;
 
     // Anchor window desktop center so zooming with cursor on left/right NEVER drifts the window sideways!
     let win_cx = (old_win.left + old_win.right) as f64 * 0.5;
