@@ -149,6 +149,42 @@ fn default_welcome_window_size(dpi_scale: f32, work_w: i32, work_h: i32) -> (i32
     (w, h)
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ScrubAnchor {
+    locked_x: i32,
+    locked_w: i32,
+    locked_bottom: i32,
+    track_screen_l: f32,
+    track_screen_r: f32,
+}
+
+/// Width-locked & bottom-anchored window geometry during scrub-bar dragging.
+/// Keeps `left`, `width`, and `bottom` 100% stationary so the bottom scrub track
+/// never shifts horizontally or vertically under the cursor across mixed-size images.
+fn compute_width_locked_scrub_rect(
+    iw: u32,
+    ih: u32,
+    locked_x: i32,
+    locked_w: i32,
+    locked_bottom: i32,
+    work: WinRect,
+    dpi_scale: f32,
+) -> (i32, i32, i32, i32, f64) {
+    let work_h = (work.bottom - work.top).max(240);
+    let min_h = ((232.0 * dpi_scale.clamp(1.0, 2.5)).ceil() as i32)
+        .min(work_h)
+        .max(1);
+    let eff_bottom = locked_bottom.max(work.top + min_h);
+    let max_h = (eff_bottom - work.top).max(min_h).min(MAX_WINDOW_ZOOM_DIM);
+    let win_w = locked_w.clamp(1, MAX_WINDOW_ZOOM_DIM);
+    let ideal_h = ((win_w as f64 * ih.max(1) as f64) / iw.max(1) as f64).round() as i32;
+    let win_h = ideal_h.clamp(min_h, max_h);
+    let new_x = locked_x;
+    let new_y = eff_bottom - win_h;
+    let fit_zoom = (win_w as f64 / iw.max(1) as f64).min(win_h as f64 / ih.max(1) as f64);
+    (new_x, new_y, win_w, win_h, fit_zoom)
+}
+
 fn is_interactive_osc_button(hit: OscHit) -> bool {
     !matches!(
         hit,
@@ -221,6 +257,7 @@ struct ViewerApp {
     hover_x: f32,
     mouse_tracked: bool,
     scrubbing: bool,
+    scrub_anchor: Option<ScrubAnchor>,
     drag: MouseDragState,
     last_lbtn_was_drag: bool,
     prefs: Option<EmbeddedPrefs>,
@@ -439,6 +476,7 @@ impl ViewerApp {
             hover_x: 0.0,
             mouse_tracked: false,
             scrubbing: false,
+            scrub_anchor: None,
             drag: MouseDragState::default(),
             last_lbtn_was_drag: false,
             prefs: None,
@@ -998,6 +1036,7 @@ impl ViewerApp {
         self.target_pan_y = 0.0;
 
         self.upload_current_frame();
+        self.update_window_title();
         self.refit_window_to_image();
         if was_blank {
             // Immediately clear welcome top bar unless cursor is genuinely inside the top hover zone!
@@ -1006,8 +1045,9 @@ impl ViewerApp {
             self.top_osc_spring.snap(0.0);
             self.bot_osc_spring.snap(0.0);
         }
-        self.update_window_title();
-        self.redraw();
+        if !(self.scrubbing && self.scrub_anchor.is_some() && !self.is_fullscreen) {
+            self.redraw();
+        }
         self.schedule_anim_timer();
     }
 
@@ -1070,6 +1110,46 @@ impl ViewerApp {
             self.target_pan_x = 0.0;
             self.target_pan_y = 0.0;
             return;
+        }
+
+        if self.scrubbing {
+            if let Some(anc) = self.scrub_anchor {
+                let work = get_window_monitor_work_rect(self.hwnd);
+                let work_r = WinRect {
+                    left: work.left,
+                    top: work.top,
+                    right: work.right,
+                    bottom: work.bottom,
+                };
+                let (new_x, new_y, win_w, win_h, fit_zoom) = compute_width_locked_scrub_rect(
+                    iw,
+                    ih,
+                    anc.locked_x,
+                    anc.locked_w,
+                    anc.locked_bottom,
+                    work_r,
+                    self.dpi_scale(),
+                );
+                self.zoom = fit_zoom;
+                self.target_zoom = fit_zoom;
+                self.pan_x = 0.0;
+                self.pan_y = 0.0;
+                self.target_pan_x = 0.0;
+                self.target_pan_y = 0.0;
+                self.client_w = win_w;
+                self.client_h = win_h;
+                let _ = self.renderer.resize_streaming(win_w as u32, win_h as u32, true);
+                self.redraw_with_sync(0);
+                self.set_window_pos_guarded(
+                    None,
+                    new_x,
+                    new_y,
+                    win_w,
+                    win_h,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOREDRAW,
+                );
+                return;
+            }
         }
 
         if self.is_maximized {
@@ -2073,6 +2153,65 @@ impl ViewerApp {
         self.current_frame_idx = ((self.current_frame_idx as isize + delta).rem_euclid(n)) as usize;
         self.upload_current_frame();
         self.redraw();
+    }
+
+    fn begin_scrub(&mut self, t: f32) {
+        self.scrubbing = true;
+        let mut wr = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(self.hwnd, &mut wr);
+        }
+        let (sl, sr, vis) = {
+            let osc = self.make_osc_view();
+            let (sl, sr) = scrub_track_bounds(&osc);
+            (sl, sr, osc.vis_rect)
+        };
+        let track_screen_l = wr.left as f32 + sl;
+        let track_screen_r = (wr.left as f32 + sr).max(track_screen_l + 1.0);
+        let work = get_window_monitor_work_rect(self.hwnd);
+        let work_w = (work.right - work.left).max(320);
+        let min_w = ((342.0 * self.dpi_scale()).ceil() as i32).min(work_w).max(1);
+        let locked_w = ((vis[2] - vis[0]).round() as i32)
+            .max(min_w)
+            .min(MAX_WINDOW_ZOOM_DIM);
+        let locked_x = wr.left + vis[0].round() as i32;
+        let locked_bottom = wr.top + vis[3].round() as i32;
+        self.scrub_anchor = Some(ScrubAnchor {
+            locked_x,
+            locked_w,
+            locked_bottom,
+            track_screen_l,
+            track_screen_r,
+        });
+        let t_clamped = t.clamp(0.0, 1.0);
+        self.hover_hit = OscHit::ScrubBar(t_clamped);
+        self.sync_hit_spring_targets();
+        self.scrub_to(t_clamped);
+    }
+
+    fn finish_scrub(&mut self) {
+        self.scrubbing = false;
+        let Some(anc) = self.scrub_anchor.take() else {
+            return;
+        };
+        self.renderer.release_unused_glass_targets();
+        if self.current_image.is_none() || self.is_fullscreen {
+            return;
+        }
+        if self.is_maximized {
+            self.refit_window_to_image();
+            self.redraw();
+            return;
+        }
+        let (iw, ih) = self.effective_image_dims();
+        let tight_w = ((iw.max(1) as f64 * self.zoom).round() as i32).clamp(1, MAX_WINDOW_ZOOM_DIM);
+        let tight_h = ((ih.max(1) as f64 * self.zoom).round() as i32).clamp(1, MAX_WINDOW_ZOOM_DIM);
+        if (tight_w - self.client_w).abs() > 2 || (tight_h - self.client_h).abs() > 2 {
+            let work = get_window_monitor_work_rect(self.hwnd);
+            let fx = anc.locked_x + (anc.locked_w - tight_w) / 2;
+            let fy = anc.locked_bottom.max(work.top + tight_h) - tight_h;
+            self.transition_dcomp_envelope(fx, fy, tight_w, tight_h, false);
+        }
     }
 
     fn scrub_to(&mut self, t: f32) {
@@ -3263,9 +3402,8 @@ unsafe extern "system" fn wnd_proc(
                 };
 
                 if let OscHit::ScrubBar(t) = hit {
-                    app.scrubbing = true;
                     SetCapture(hwnd);
-                    app.scrub_to(t);
+                    app.begin_scrub(t);
                     return LRESULT(0);
                 }
 
@@ -3480,13 +3618,47 @@ unsafe extern "system" fn wnd_proc(
                 }
 
                 if app.scrubbing {
-                    let (sl, sr) = {
-                        let osc = app.make_osc_view();
-                        scrub_track_bounds(&osc)
+                    // Coalesce consecutive WM_MOUSEMOVE events without jumping over WM_LBUTTONUP!
+                    let mut latest_wp = wparam;
+                    let mut latest_lp = lparam;
+                    let mut next_m = MSG::default();
+                    while PeekMessageW(&mut next_m, hwnd, WM_MOUSEMOVE, WM_LBUTTONDBLCLK, PM_NOREMOVE).as_bool() {
+                        if next_m.message != WM_MOUSEMOVE {
+                            break;
+                        }
+                        let _ = PeekMessageW(&mut next_m, hwnd, WM_MOUSEMOVE, WM_MOUSEMOVE, PM_REMOVE);
+                        latest_wp = next_m.wParam;
+                        latest_lp = next_m.lParam;
+                    }
+                    if (latest_wp.0 & MK_LBUTTON_MASK) == 0 {
+                        app.finish_scrub();
+                        let _ = ReleaseCapture();
+                        return LRESULT(0);
+                    }
+                    let lcx = (latest_lp.0 & 0xFFFF) as i16 as f32;
+                    let mut cur_wr = RECT::default();
+                    let _ = GetWindowRect(hwnd, &mut cur_wr);
+                    let sx = cur_wr.left as f32 + lcx;
+                    let t = if let Some(anc) = app.scrub_anchor {
+                        let track_w = (anc.track_screen_r - anc.track_screen_l).max(1.0);
+                        ((sx - anc.track_screen_l) / track_w).clamp(0.0, 1.0)
+                    } else {
+                        let (sl, sr) = {
+                            let osc = app.make_osc_view();
+                            scrub_track_bounds(&osc)
+                        };
+                        let track_w = (sr - sl).max(1.0);
+                        ((lcx - sl) / track_w).clamp(0.0, 1.0)
                     };
-                    let track_w = (sr - sl).max(1.0);
-                    let t = ((cx - sl) / track_w).clamp(0.0, 1.0);
+                    app.hover_x = lcx;
+                    app.hover_hit = OscHit::ScrubBar(t);
+                    let prev_idx = app.library.as_ref().map(|l| l.current_index());
+                    let prev_frame = app.current_frame_idx;
                     app.scrub_to(t);
+                    let cur_idx = app.library.as_ref().map(|l| l.current_index());
+                    if cur_idx == prev_idx && app.current_frame_idx == prev_frame {
+                        app.needs_redraw = true;
+                    }
                     return LRESULT(0);
                 }
 
@@ -3566,7 +3738,7 @@ unsafe extern "system" fn wnd_proc(
                     return LRESULT(0);
                 }
                 if app.scrubbing {
-                    app.scrubbing = false;
+                    app.finish_scrub();
                     let _ = ReleaseCapture();
                     return LRESULT(0);
                 }
@@ -3866,7 +4038,12 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_CAPTURECHANGED => {
             if !ptr.is_null() {
-                (*ptr).drag.mode = DragMode::None;
+                let app = &mut *ptr;
+                app.drag.mode = DragMode::None;
+                if app.scrubbing {
+                    app.finish_scrub();
+                }
+                app.playlist_dragging_scroll = false;
             }
             return LRESULT(0);
         }
@@ -4113,6 +4290,50 @@ fn open_file_dialog(hwnd: HWND) -> Option<PathBuf> {
             Some(PathBuf::from(OsString::from_wide(&file_buf[..end])))
         } else {
             None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn width_locked_scrub_keeps_x_width_and_bottom_constant_across_mixed_images() {
+        let work = WinRect {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1392,
+        };
+        let locked_x = 480;
+        let locked_w = 1280;
+        let locked_bottom = 1140;
+
+        let cases = [
+            (1920u32, 1080u32), // 16:9 landscape
+            (800, 600),         // 4:3 smaller image
+            (1800, 200),        // ultra-wide banner (clamps to min_h >= 232)
+            (480, 3200),        // tall portrait (clamps to eff_bottom - work.top)
+            (1000, 1000),       // 1:1 square
+        ];
+
+        for (iw, ih) in cases {
+            let (nx, ny, nw, nh, zoom) = compute_width_locked_scrub_rect(
+                iw,
+                ih,
+                locked_x,
+                locked_w,
+                locked_bottom,
+                work,
+                1.0,
+            );
+            assert_eq!(nx, locked_x, "left shifted for {iw}x{ih}");
+            assert_eq!(nw, locked_w, "width shifted for {iw}x{ih}");
+            assert_eq!(ny + nh, locked_bottom, "bottom shifted for {iw}x{ih}");
+            assert!(nh >= 232, "height {nh} fell below scrub-bar minimum for {iw}x{ih}");
+            assert!(ny >= work.top, "top {ny} went above work.top for {iw}x{ih}");
+            assert!(zoom > 0.0 && (iw as f64 * zoom) <= nw as f64 + 1.0 && (ih as f64 * zoom) <= nh as f64 + 1.0);
         }
     }
 }

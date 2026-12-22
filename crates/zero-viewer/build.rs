@@ -67,7 +67,7 @@ fn main() {
         &app_manifest_path,
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
-  <assemblyIdentity version="1.0.1.0" processorArchitecture="amd64" name="Zero.Viewer" type="win32"/>
+  <assemblyIdentity version="1.0.2.0" processorArchitecture="amd64" name="Zero.Viewer" type="win32"/>
   <description>Zero (零) Image Viewer</description>
   <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
     <application>
@@ -94,8 +94,8 @@ fn main() {
         r#"1 ICON "zero.ico"
 1 24 "Zero.manifest"
 1 VERSIONINFO
-FILEVERSION 1,0,1,0
-PRODUCTVERSION 1,0,1,0
+FILEVERSION 1,0,2,0
+PRODUCTVERSION 1,0,2,0
 FILEOS 0x40004
 FILETYPE 0x1
 BEGIN
@@ -105,11 +105,11 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "Zero Open Source"
       VALUE "FileDescription", "Zero (零) — Ultra-Fast Borderless Image Viewer"
-      VALUE "FileVersion", "1.0.1.0"
+      VALUE "FileVersion", "1.0.2.0"
       VALUE "InternalName", "Zero"
       VALUE "OriginalFilename", "Zero.exe"
       VALUE "ProductName", "Zero (零)"
-      VALUE "ProductVersion", "1.0.1.0"
+      VALUE "ProductVersion", "1.0.2.0"
     END
   END
   BLOCK "VarFileInfo"

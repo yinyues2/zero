@@ -82,18 +82,23 @@ const TAB_LABELS: &[&str] = &[
 
 const MOUSE_ACTION_CHOICES: &[Action] = &[
     Action::None,
-    Action::Exit,
+    Action::ContextMenu,
     Action::ToggleFullscreen,
+    Action::ToggleMaximize,
+    Action::Exit,
+    Action::CloseMedia,
     Action::ZoomIn,
     Action::ZoomOut,
-    Action::NextImage,
-    Action::PrevImage,
-    Action::ToggleOsd,
-    Action::PlayPause,
-    Action::ContextMenu,
     Action::ZoomActual100,
     Action::ZoomResetFit,
+    Action::NextImage,
+    Action::PrevImage,
+    Action::RotateCw,
+    Action::ToggleOsd,
+    Action::TogglePlaylist,
     Action::ToggleAlwaysOnTop,
+    Action::PlayPause,
+    Action::OpenPreferences,
 ];
 
 const KEYBOARD_EDIT_ACTIONS: &[Action] = &[
@@ -157,7 +162,10 @@ enum HitId {
     ToggleIcc,
     ToggleExifOrient,
     ZoomStep(u32),
-    CycleMouse(usize),
+    ToggleMouseDropdown(usize),
+    SelectMouseAction(usize, Action),
+    MouseDropdownBg,
+    DismissMouseDropdown,
     ToggleSwapSide,
     CaptureKey(Action),
     HotkeyScrollbar,
@@ -187,6 +195,7 @@ enum BtnStyle {
     Chip,
     Action,
     Primary,
+    Dropdown { open: bool },
 }
 
 #[derive(Clone)]
@@ -275,6 +284,7 @@ struct PrefsFonts {
     fmt_header: IDWriteTextFormat,
     fmt_title: IDWriteTextFormat,
     fmt_body: IDWriteTextFormat,
+    fmt_body_bold: IDWriteTextFormat,
     fmt_small: IDWriteTextFormat,
     fmt_para: IDWriteTextFormat,
     fmt_ellipsis: IDWriteTextFormat,
@@ -313,6 +323,7 @@ impl PrefsFonts {
             fmt_header: mk(14.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, false, true)?,
             fmt_title: mk(13.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, false, true)?,
             fmt_body: mk(12.2, DWRITE_FONT_WEIGHT_NORMAL, false, false, false)?,
+            fmt_body_bold: mk(11.8, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, false, true)?,
             fmt_small: mk(11.2, DWRITE_FONT_WEIGHT_NORMAL, false, false, false)?,
             fmt_para: mk(11.4, DWRITE_FONT_WEIGHT_NORMAL, false, true, false)?,
             fmt_ellipsis: mk(11.6, DWRITE_FONT_WEIGHT_NORMAL, false, false, true)?,
@@ -322,6 +333,20 @@ impl PrefsFonts {
             fmt_tab_bold: mk(12.8, DWRITE_FONT_WEIGHT_SEMI_BOLD, true, false, true)?,
         })
     }
+}
+
+#[derive(Clone)]
+struct DropdownItemDraw {
+    rect: D2D_RECT_F,
+    label: String,
+    selected: bool,
+    hovered: bool,
+}
+
+#[derive(Clone)]
+struct DropdownDraw {
+    menu_rect: D2D_RECT_F,
+    items: Vec<DropdownItemDraw>,
 }
 
 struct PreparedLayout {
@@ -347,6 +372,7 @@ struct PreparedLayout {
     hotkey_rows: Vec<(D2D_RECT_F, String, String, bool, bool, bool)>,
     hotkey_sb_draw: Option<(D2D_RECT_F, D2D_RECT_F, bool)>,
     prop_dividers: Vec<(f32, f32, f32)>,
+    dropdown: Option<DropdownDraw>,
 }
 
 /// Unified in-window Preferences & Properties controller (no separate popup HWND).
@@ -389,6 +415,7 @@ pub struct EmbeddedPrefs {
     ctx_menu_on: bool,
     default_app_on: bool,
     capturing_action: Option<Action>,
+    open_mouse_dropdown: Option<usize>,
     hotkey_scroll: i32,
     hotkey_scroll_spring: Spring1D,
     status_note: String,
@@ -545,6 +572,7 @@ impl EmbeddedPrefs {
             ctx_menu_on: false,
             default_app_on: false,
             capturing_action: None,
+            open_mouse_dropdown: None,
             hotkey_scroll: 0,
             hotkey_scroll_spring: Spring1D::new(0.0),
             status_note: String::new(),
@@ -708,7 +736,21 @@ impl EmbeddedPrefs {
         self.status_note = "已保存配置并生效".to_string();
     }
 
+    fn mouse_slot_mut(&mut self, slot: usize) -> (&'static str, &mut Action) {
+        match slot {
+            0 => ("左键单击", &mut self.draft.mouse.left_click),
+            1 => ("左键双击", &mut self.draft.mouse.left_double_click),
+            2 => ("右键单击", &mut self.draft.mouse.right_click),
+            3 => ("中键单击", &mut self.draft.mouse.middle_click),
+            4 => ("滚轮向上", &mut self.draft.mouse.wheel_up),
+            5 => ("滚轮向下", &mut self.draft.mouse.wheel_down),
+            6 => ("上侧键", &mut self.draft.mouse.side_up),
+            _ => ("下侧键", &mut self.draft.mouse.side_down),
+        }
+    }
+
     fn switch_tab(&mut self, i: usize) {
+        self.open_mouse_dropdown = None;
         let old_idx = self.tab as usize;
         let new_tab = match i {
             0 => PrefsTab::General,
@@ -835,6 +877,10 @@ impl EmbeddedPrefs {
 
     pub fn on_lbutton_down(&mut self, x: f32, y: f32, has_image: bool) -> PrefsOutcome {
         let panel_r = self.panel_rect();
+        if self.open_mouse_dropdown.is_some() && !pt_in(&panel_r, x, y) {
+            self.open_mouse_dropdown = None;
+            return PrefsOutcome::Stay;
+        }
         // Clicking outside the centered 860x620 settings panel over an opened image dismisses Settings cleanly!
         if has_image && !pt_in(&panel_r, x, y) {
             return PrefsOutcome::CloseCancelled;
@@ -844,6 +890,22 @@ impl EmbeddedPrefs {
             .iter()
             .find(|h| pt_in(&h.rect, x, y))
             .map(|h| (h.id.clone(), h.rect));
+        if let Some((HitId::ToggleMouseDropdown(slot), _)) = hit_opt {
+            self.capturing_action = None;
+            self.open_mouse_dropdown = if self.open_mouse_dropdown == Some(slot) {
+                None
+            } else {
+                Some(slot)
+            };
+            return PrefsOutcome::Stay;
+        }
+        if let Some((HitId::DismissMouseDropdown, _)) = hit_opt {
+            self.open_mouse_dropdown = None;
+            return PrefsOutcome::Stay;
+        }
+        if let Some((HitId::MouseDropdownBg, _)) = hit_opt {
+            return PrefsOutcome::Stay;
+        }
         if let Some((HitId::GlassSlider(kind), tr)) = hit_opt {
             self.dragging_glass_slider = Some((kind, tr));
             let _ = self.update_glass_slider_from_x(kind, tr, x);
@@ -913,19 +975,11 @@ impl EmbeddedPrefs {
                     self.status_note = format!("已停用「{}」快捷键（左键可重新绑定）", act.display_zh());
                     return true;
                 }
-                HitId::CycleMouse(slot) => {
-                    let target = match slot {
-                        0 => &mut self.draft.mouse.left_click,
-                        1 => &mut self.draft.mouse.left_double_click,
-                        2 => &mut self.draft.mouse.right_click,
-                        3 => &mut self.draft.mouse.middle_click,
-                        4 => &mut self.draft.mouse.wheel_up,
-                        5 => &mut self.draft.mouse.wheel_down,
-                        6 => &mut self.draft.mouse.side_up,
-                        _ => &mut self.draft.mouse.side_down,
-                    };
+                HitId::ToggleMouseDropdown(slot) => {
+                    self.open_mouse_dropdown = None;
+                    let (lbl, target) = self.mouse_slot_mut(slot);
                     *target = Action::None;
-                    self.status_note = "已停用该鼠标按键动作（设为无动作）".into();
+                    self.status_note = format!("已将「{lbl}」设为无动作");
                     return true;
                 }
                 _ => {}
@@ -935,6 +989,9 @@ impl EmbeddedPrefs {
     }
 
     pub fn on_mouse_wheel(&mut self, _x: f32, _y: f32, delta: i16) -> bool {
+        if self.open_mouse_dropdown.is_some() {
+            return true;
+        }
         if self.tab == PrefsTab::InputHotkeys {
             let step = -(delta as f32 / 120.0) * 2.5;
             self.hotkey_scroll_spring.target =
@@ -958,6 +1015,9 @@ impl EmbeddedPrefs {
             return PrefsOutcome::Stay;
         }
         if vk == VK_ESCAPE.0 {
+            if self.open_mouse_dropdown.take().is_some() {
+                return PrefsOutcome::Stay;
+            }
             return PrefsOutcome::CloseCancelled;
         }
         PrefsOutcome::Stay
@@ -1108,32 +1168,25 @@ impl EmbeddedPrefs {
                 self.draft.general.enable_exif_orient = !self.draft.general.enable_exif_orient;
             }
             HitId::ZoomStep(pct) => self.draft.general.zoom_step = pct as f64 / 100.0,
-            HitId::CycleMouse(slot) => {
-                let target = match slot {
-                    0 => &mut self.draft.mouse.left_click,
-                    1 => &mut self.draft.mouse.left_double_click,
-                    2 => &mut self.draft.mouse.right_click,
-                    3 => &mut self.draft.mouse.middle_click,
-                    4 => &mut self.draft.mouse.wheel_up,
-                    5 => &mut self.draft.mouse.wheel_down,
-                    6 => &mut self.draft.mouse.side_up,
-                    _ => &mut self.draft.mouse.side_down,
-                };
-                let cur_pos = MOUSE_ACTION_CHOICES
-                    .iter()
-                    .position(|a| a == target)
-                    .unwrap_or(0);
-                *target = MOUSE_ACTION_CHOICES[(cur_pos + 1) % MOUSE_ACTION_CHOICES.len()];
+            HitId::ToggleMouseDropdown(_) | HitId::MouseDropdownBg | HitId::DismissMouseDropdown => {}
+            HitId::SelectMouseAction(slot, act) => {
+                let (lbl, target) = self.mouse_slot_mut(slot);
+                *target = act;
+                self.open_mouse_dropdown = None;
+                self.status_note = format!("已将「{lbl}」设为「{}」", act.display_zh());
             }
             HitId::ToggleSwapSide => {
+                self.open_mouse_dropdown = None;
                 self.draft.general.swap_side_buttons = !self.draft.general.swap_side_buttons;
             }
             HitId::CaptureKey(act) => {
+                self.open_mouse_dropdown = None;
                 self.capturing_action = Some(act);
                 self.status_note = format!("请按下「{}」的新快捷键（Esc 取消 · 右键停用）", act.display_zh());
             }
             HitId::HotkeyScrollbar => {}
             HitId::ResetHotkeys => {
+                self.open_mouse_dropdown = None;
                 let def = ZeroConfig::default();
                 self.draft.mouse = def.mouse;
                 self.draft.keyboard = def.keyboard;
@@ -1202,6 +1255,7 @@ impl EmbeddedPrefs {
                 }
             }
             HitId::ImportConfig => {
+                self.open_mouse_dropdown = None;
                 if let Some(src) = crate::window::open_config_file_dialog(self.hwnd) {
                     match ZeroConfig::import_from_file(&src, &self.exe_dir) {
                         Ok((imported, summary)) => {
@@ -1219,6 +1273,7 @@ impl EmbeddedPrefs {
                 }
             }
             HitId::ResetAllDefaults => {
+                self.open_mouse_dropdown = None;
                 self.draft = ZeroConfig::default();
                 self.refresh_system_states();
                 live_preview = true;
@@ -1278,6 +1333,8 @@ impl EmbeddedPrefs {
         let mut hotkey_rows: Vec<(D2D_RECT_F, String, String, bool, bool, bool)> = Vec::new();
         let mut hotkey_sb_draw: Option<(D2D_RECT_F, D2D_RECT_F, bool)> = None;
         let mut prop_dividers: Vec<(f32, f32, f32)> = Vec::new();
+        let mut dropdown: Option<DropdownDraw> = None;
+        let mut priority_hits: Vec<HitZone> = Vec::new();
 
         let glass_light = is_glass && backdrop_is_light && !has_image;
 
@@ -1509,13 +1566,14 @@ impl EmbeddedPrefs {
             }
             let (h_amt, p_amt) = st.tactile_for(&id);
             let dx = if slide { content_dx } else { 0.0 };
+            let allow_hov = st.open_mouse_dropdown.is_none() || matches!(id, HitId::ToggleMouseDropdown(_));
             pills.push(PillDraw {
                 rect: shift_rect(r, dx),
                 label: label.to_string(),
                 selected,
-                hovered: pt_in(&r, hx, hy),
-                hover_amt: h_amt,
-                press_amt: p_amt,
+                hovered: allow_hov && pt_in(&r, hx, hy),
+                hover_amt: if allow_hov { h_amt } else { 0.0 },
+                press_amt: if allow_hov { p_amt } else { 0.0 },
                 style,
                 seg_track,
             });
@@ -1994,7 +2052,19 @@ impl EmbeddedPrefs {
             }
 
             PrefsTab::InputHotkeys => {
+                let heading_y = y;
                 add_heading(&mut labels, "鼠标与快捷键", &mut y);
+                add_label(
+                    &mut labels,
+                    "左键下拉选择 · 右键设为无动作",
+                    cx0 + 112.0 * s,
+                    heading_y,
+                    cw - 112.0 * s,
+                    21.0 * s,
+                    true,
+                    false,
+                    true,
+                );
                 let m_top = y;
                 let m_h = 136.0 * s;
                 add_card(&mut cards, rect(cx0, m_top, cx0 + cw, m_top + m_h), 16.0 * s, false);
@@ -2012,25 +2082,91 @@ impl EmbeddedPrefs {
                 ];
                 let inner_w = cw - 24.0 * s;
                 let col_w = (inner_w - 18.0 * s) * 0.5;
+                let mut mouse_triggers: Vec<(usize, D2D_RECT_F, Action)> = Vec::with_capacity(8);
                 for (grid_i, (slot_id, lbl, act)) in mouse_rows.iter().enumerate() {
                     let col = grid_i % 2;
                     let row = grid_i / 2;
                     let rx = cx0 + 12.0 * s + col as f32 * (col_w + 18.0 * s);
                     let ry = y + row as f32 * 30.0 * s;
+                    let trig_r = rect(rx + 74.0 * s, ry, rx + col_w, ry + 26.0 * s);
+                    let is_open = self.open_mouse_dropdown == Some(*slot_id);
+                    mouse_triggers.push((*slot_id, trig_r, *act));
                     add_label(&mut labels, lbl, rx, ry, 72.0 * s, 26.0 * s, true, false, true);
                     push_btn(
                         self,
                         &mut pills,
                         act.display_zh(),
-                        rect(rx + 74.0 * s, ry, rx + col_w, ry + 26.0 * s),
-                        false,
-                        BtnStyle::Action,
-                        HitId::CycleMouse(*slot_id),
+                        trig_r,
+                        is_open,
+                        BtnStyle::Dropdown { open: is_open },
+                        HitId::ToggleMouseDropdown(*slot_id),
                         None,
                         true,
                     );
                 }
                 y = m_top + m_h + 10.0 * s;
+
+                if let Some(open_slot) = self.open_mouse_dropdown {
+                    if let Some(&(_, trig_raw, cur_act)) = mouse_triggers.iter().find(|(sid, _, _)| *sid == open_slot) {
+                        let trig = shift_rect(trig_raw, content_dx);
+                        let pad = 6.0 * s;
+                        let gap_x = 4.0 * s;
+                        let gap_y = 2.0 * s;
+                        let item_h = 25.0 * s;
+                        let cols = 2usize;
+                        let rows = (MOUSE_ACTION_CHOICES.len() + cols - 1) / cols;
+                        let menu_w = (trig.right - trig.left).max(220.0 * s);
+                        let menu_h = pad * 2.0 + rows as f32 * item_h + (rows.saturating_sub(1)) as f32 * gap_y;
+                        let menu_l = trig.left.clamp(
+                            sheet_r.left + 6.0 * s,
+                            (sheet_r.right - 6.0 * s - menu_w).max(sheet_r.left + 6.0 * s),
+                        );
+                        let avail_down = (oy + ph - 8.0 * s) - (trig.bottom + 4.0 * s);
+                        let menu_t = if menu_h <= avail_down {
+                            trig.bottom + 4.0 * s
+                        } else {
+                            (trig.top - 4.0 * s - menu_h).max(oy + 8.0 * s)
+                        };
+                        let menu_rect = rect(menu_l, menu_t, menu_l + menu_w, menu_t + menu_h);
+                        let cell_w = (menu_w - pad * 2.0 - gap_x) * 0.5;
+                        let mut dd_items = Vec::with_capacity(MOUSE_ACTION_CHOICES.len());
+                        for (i, &choice) in MOUSE_ACTION_CHOICES.iter().enumerate() {
+                            let col = i % cols;
+                            let row = i / cols;
+                            let ix = menu_l + pad + col as f32 * (cell_w + gap_x);
+                            let iy = menu_t + pad + row as f32 * (item_h + gap_y);
+                            let ir = rect(ix, iy, ix + cell_w, iy + item_h);
+                            dd_items.push(DropdownItemDraw {
+                                rect: ir,
+                                label: choice.display_zh().to_string(),
+                                selected: choice == cur_act,
+                                hovered: pt_in(&ir, hx, hy),
+                            });
+                            priority_hits.push(HitZone {
+                                rect: ir,
+                                id: HitId::SelectMouseAction(open_slot, choice),
+                            });
+                        }
+                        priority_hits.push(HitZone {
+                            rect: menu_rect,
+                            id: HitId::MouseDropdownBg,
+                        });
+                        for &(sid, tr, _) in &mouse_triggers {
+                            priority_hits.push(HitZone {
+                                rect: tr,
+                                id: HitId::ToggleMouseDropdown(sid),
+                            });
+                        }
+                        priority_hits.push(HitZone {
+                            rect: rect(0.0, 0.0, self.vp_w, self.vp_h),
+                            id: HitId::DismissMouseDropdown,
+                        });
+                        dropdown = Some(DropdownDraw {
+                            menu_rect,
+                            items: dd_items,
+                        });
+                    }
+                }
 
                 add_label(
                     &mut labels,
@@ -2096,7 +2232,7 @@ impl EmbeddedPrefs {
                     let ry = y + 5.0 * s + i as f32 * row_h;
                     let rr = rect(cx0 + 6.0 * s, ry, row_right, ry + row_h - 2.0);
                     let is_cap = self.capturing_action == Some(act);
-                    let hov = pt_in(&rr, hx, hy);
+                    let hov = self.open_mouse_dropdown.is_none() && pt_in(&rr, hx, hy);
                     let bound = self.draft.key_for_action(act);
                     let disabled = bound.is_none() && !is_cap;
                     let key_str = if is_cap {
@@ -2127,7 +2263,8 @@ impl EmbeddedPrefs {
                     let frac = (self.hotkey_scroll_spring.val / max_scroll.max(1) as f32).clamp(0.0, 1.0);
                     let th_y = sb_track.top + (tr_h - th_h) * frac;
                     let sb_thumb = rect(sb_track.left, th_y, sb_track.right, th_y + th_h);
-                    let sb_hot = pt_in(&sb_hit, hx, hy) || self.dragging_hotkey_sb;
+                    let sb_hot = self.open_mouse_dropdown.is_none()
+                        && (pt_in(&sb_hit, hx, hy) || self.dragging_hotkey_sb);
                     hotkey_sb_draw = Some((shift_rect(sb_track, content_dx), shift_rect(sb_thumb, content_dx), sb_hot));
                     self.hits.push(HitZone {
                         rect: sb_hit,
@@ -2234,7 +2371,7 @@ impl EmbeddedPrefs {
                 let about_y = (act_y + 38.0 * s).min(sheet_r.bottom - 42.0 * s);
                 add_para(
                     &mut labels,
-                    "Zero（零）v1.0.1 · MIT 开源 · Rust + DirectComposition + Direct3D 11\n原片直出 · 即开即用 · 零后台零占用 · 双主题与 16 款动态壁纸",
+                    "Zero（零）v1.0.2 · MIT 开源 · Rust + DirectComposition + Direct3D 11\n原片直出 · 即开即用 · 零后台零占用 · 双主题与 16 款动态壁纸",
                     cx0 + 2.0 * s,
                     about_y,
                     cw - 4.0 * s,
@@ -2271,6 +2408,11 @@ impl EmbeddedPrefs {
         push_btn(self, &mut pills, "取消", rect(ox + pw - 192.0 * s, b_top, ox + pw - 110.0 * s, b_bot), false, BtnStyle::Action, HitId::Cancel, None, false);
         push_btn(self, &mut pills, "应用", rect(ox + pw - 102.0 * s, b_top, ox + pw - 20.0 * s, b_bot), false, BtnStyle::Action, HitId::Apply, None, false);
 
+        if !priority_hits.is_empty() {
+            priority_hits.append(&mut self.hits);
+            self.hits = priority_hits;
+        }
+
         self.prepared = Some(PreparedLayout {
             ox,
             oy,
@@ -2294,6 +2436,7 @@ impl EmbeddedPrefs {
             hotkey_rows,
             hotkey_sb_draw,
             prop_dividers,
+            dropdown,
         });
 
         quads
@@ -2785,6 +2928,101 @@ impl EmbeddedPrefs {
                         );
                         draw_glass_text(rt, &pl.label, &fonts.fmt_center_bold, &pr, &primary_fg, 0.0, s);
                     }
+                    BtnStyle::Dropdown { open } => {
+                        let dr_rad = 8.0 * s;
+                        let dr_rr = D2D1_ROUNDED_RECT {
+                            rect: pl.rect,
+                            radiusX: dr_rad,
+                            radiusY: dr_rad,
+                        };
+                        let col = if is_glass {
+                            if glass_light {
+                                c(255, 255, 255, if open || pl.hovered { 0.90 } else { 0.72 })
+                            } else {
+                                c(255, 255, 255, if open { 0.22 } else if pl.hovered { 0.16 } else { 0.10 })
+                            }
+                        } else if dark_surface {
+                            if open {
+                                c(56, 65, 82, 0.98)
+                            } else if pl.hovered {
+                                c(52, 60, 76, 0.98)
+                            } else {
+                                c(44, 50, 64, 0.96)
+                            }
+                        } else if open {
+                            c(255, 255, 255, 1.0)
+                        } else if pl.hovered {
+                            c(244, 246, 250, 1.0)
+                        } else {
+                            c(255, 255, 255, 0.96)
+                        };
+                        if let Ok(db) = rt.CreateSolidColorBrush(&col, None) {
+                            rt.FillRoundedRectangle(&dr_rr, &db);
+                        }
+                        rt.DrawRoundedRectangle(
+                            &dr_rr,
+                            if open { &primary_bg } else { &chrome_border },
+                            if open { 1.4 * s } else { 1.0 },
+                            None,
+                        );
+                        let is_none = pl.label == "无动作";
+                        draw_glass_text(
+                            rt,
+                            &pl.label,
+                            &fonts.fmt_ellipsis,
+                            &rect(
+                                pl.rect.left + 11.0 * s,
+                                pl.rect.top,
+                                pl.rect.right - 25.0 * s,
+                                pl.rect.bottom,
+                            ),
+                            if is_none { &muted_br } else { &ink_br },
+                            0.0,
+                            s,
+                        );
+                        let ch_x = pl.rect.right - 13.0 * s;
+                        let ch_y = (pl.rect.top + pl.rect.bottom) * 0.5;
+                        let ch_w = 3.6 * s;
+                        let ch_h = 2.0 * s;
+                        let ch_br = if open {
+                            &primary_bg
+                        } else if pl.hovered {
+                            &ink_br
+                        } else {
+                            &muted_br
+                        };
+                        if open {
+                            rt.DrawLine(
+                                D2D_POINT_2F { x: ch_x - ch_w, y: ch_y + ch_h * 0.55 },
+                                D2D_POINT_2F { x: ch_x, y: ch_y - ch_h * 0.95 },
+                                ch_br,
+                                1.45 * s,
+                                None,
+                            );
+                            rt.DrawLine(
+                                D2D_POINT_2F { x: ch_x, y: ch_y - ch_h * 0.95 },
+                                D2D_POINT_2F { x: ch_x + ch_w, y: ch_y + ch_h * 0.55 },
+                                ch_br,
+                                1.45 * s,
+                                None,
+                            );
+                        } else {
+                            rt.DrawLine(
+                                D2D_POINT_2F { x: ch_x - ch_w, y: ch_y - ch_h * 0.55 },
+                                D2D_POINT_2F { x: ch_x, y: ch_y + ch_h * 0.95 },
+                                ch_br,
+                                1.45 * s,
+                                None,
+                            );
+                            rt.DrawLine(
+                                D2D_POINT_2F { x: ch_x, y: ch_y + ch_h * 0.95 },
+                                D2D_POINT_2F { x: ch_x + ch_w, y: ch_y - ch_h * 0.55 },
+                                ch_br,
+                                1.45 * s,
+                                None,
+                            );
+                        }
+                    }
                 }
             }
 
@@ -2836,6 +3074,110 @@ impl EmbeddedPrefs {
                 };
                 if let Ok(th_br) = rt.CreateSolidColorBrush(&th_col, None) {
                     rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: th_r, radiusX: rad, radiusY: rad }, &th_br);
+                }
+            }
+
+            // Elevated Mouse Action Dropdown Popover (drawn LAST on top of all sheet content!)
+            if let Some(ref dd) = p.dropdown {
+                let rad = 12.0 * s;
+                let sh1 = rect(
+                    dd.menu_rect.left - 1.0 * s,
+                    dd.menu_rect.top + 4.0 * s,
+                    dd.menu_rect.right + 1.0 * s,
+                    dd.menu_rect.bottom + 7.0 * s,
+                );
+                let sh2 = rect(
+                    dd.menu_rect.left,
+                    dd.menu_rect.top + 1.5 * s,
+                    dd.menu_rect.right,
+                    dd.menu_rect.bottom + 3.0 * s,
+                );
+                if let Ok(sh_br1) = rt.CreateSolidColorBrush(
+                    &if dark_surface { c(0, 0, 0, 0.36) } else { c(15, 23, 42, 0.14) },
+                    None,
+                ) {
+                    rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: sh1, radiusX: rad + 1.0 * s, radiusY: rad + 1.0 * s }, &sh_br1);
+                }
+                if let Ok(sh_br2) = rt.CreateSolidColorBrush(
+                    &if dark_surface { c(0, 0, 0, 0.24) } else { c(15, 23, 42, 0.08) },
+                    None,
+                ) {
+                    rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: sh2, radiusX: rad, radiusY: rad }, &sh_br2);
+                }
+                if let Ok(dd_bg) = rt.CreateSolidColorBrush(
+                    &if dark_surface { c(26, 30, 40, 0.985) } else { c(255, 255, 255, 0.992) },
+                    None,
+                ) {
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT { rect: dd.menu_rect, radiusX: rad, radiusY: rad },
+                        &dd_bg,
+                    );
+                }
+                rt.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT { rect: dd.menu_rect, radiusX: rad, radiusY: rad },
+                    &chrome_border,
+                    1.0,
+                    None,
+                );
+
+                let dd_sel_bg = rt.CreateSolidColorBrush(
+                    &cf(accent_rgb, if dark_surface { 0.24 } else { 0.14 }),
+                    None,
+                ).ok();
+                let dd_sel_hov_bg = rt.CreateSolidColorBrush(
+                    &cf(accent_rgb, if dark_surface { 0.34 } else { 0.20 }),
+                    None,
+                ).ok();
+                let dd_hov_bg = rt.CreateSolidColorBrush(
+                    &if dark_surface { c(255, 255, 255, 0.10) } else { c(15, 23, 42, 0.06) },
+                    None,
+                ).ok();
+
+                for item in &dd.items {
+                    let ir_rr = D2D1_ROUNDED_RECT {
+                        rect: item.rect,
+                        radiusX: 6.5 * s,
+                        radiusY: 6.5 * s,
+                    };
+                    if item.selected {
+                        if let Some(ref br) = if item.hovered { &dd_sel_hov_bg } else { &dd_sel_bg } {
+                            rt.FillRoundedRectangle(&ir_rr, br);
+                        }
+                        let ck_x = item.rect.left + 9.5 * s;
+                        let ck_y = (item.rect.top + item.rect.bottom) * 0.5 + 0.5 * s;
+                        rt.DrawLine(
+                            D2D_POINT_2F { x: ck_x - 3.0 * s, y: ck_y - 0.3 * s },
+                            D2D_POINT_2F { x: ck_x - 0.6 * s, y: ck_y + 2.4 * s },
+                            &primary_bg,
+                            1.65 * s,
+                            None,
+                        );
+                        rt.DrawLine(
+                            D2D_POINT_2F { x: ck_x - 0.6 * s, y: ck_y + 2.4 * s },
+                            D2D_POINT_2F { x: ck_x + 3.8 * s, y: ck_y - 2.9 * s },
+                            &primary_bg,
+                            1.65 * s,
+                            None,
+                        );
+                    } else if item.hovered {
+                        if let Some(ref br) = dd_hov_bg {
+                            rt.FillRoundedRectangle(&ir_rr, br);
+                        }
+                    }
+                    draw_glass_text(
+                        rt,
+                        &item.label,
+                        if item.selected { &fonts.fmt_body_bold } else { &fonts.fmt_ellipsis },
+                        &rect(
+                            item.rect.left + 20.0 * s,
+                            item.rect.top,
+                            item.rect.right - 5.0 * s,
+                            item.rect.bottom,
+                        ),
+                        if item.selected { &ink_br } else if item.label == "无动作" { &muted_br } else { &ink_br },
+                        0.0,
+                        s,
+                    );
                 }
             }
 
