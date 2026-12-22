@@ -27,7 +27,8 @@ use windows::Win32::UI::Controls::Dialogs::{
     OPENFILENAMEW,
 };
 use windows::Win32::UI::HiDpi::{
-    GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    GetDpiForMonitor, GetDpiForWindow, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
@@ -36,28 +37,28 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetWindowLongPtrW, GetWindowRect, IsIconic, KillTimer, LoadCursorW, LoadIconW,
-    MsgWaitForMultipleObjectsEx, PeekMessageW, PostQuitMessage, RegisterClassExW,
+    GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, IsIconic, KillTimer, LoadCursorW,
+    LoadIconW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostQuitMessage, RegisterClassExW,
     SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
     ShowWindow, TranslateMessage, CS_DBLCLKS, GWL_EXSTYLE, GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT,
     HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST,
     HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MINMAXINFO, MSG, MWMO_INPUTAVAILABLE, PM_NOREMOVE, PM_REMOVE,
     QS_ALLINPUT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOREDRAW,
-    SWP_NOSIZE, SWP_NOZORDER, SW_MINIMIZE, SW_SHOW, SW_SHOWNOACTIVATE, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT,
-    WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WM_ACTIVATE,
-    WM_CLOSE, WM_DESTROY, WM_DROPFILES, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE,
-    WM_GETMINMAXINFO,
-    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_MOVING, WM_NCCALCSIZE, WM_NCHITTEST, WM_RBUTTONUP, WM_SIZE, WM_SIZING,
-    WM_TIMER, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_ACCEPTFILES, WS_EX_LAYERED,
-    WS_EX_NOREDIRECTIONBITMAP, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+    SWP_NOSIZE, SWP_NOZORDER, SW_MINIMIZE, SW_SHOW, SW_SHOWNOACTIVATE, WINDOWPLACEMENT,
+    WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT,
+    WMSZ_TOPRIGHT, WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_DROPFILES, WM_ENTERSIZEMOVE,
+    WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVING, WM_NCCALCSIZE,
+    WM_NCHITTEST, WM_RBUTTONUP, WM_SIZE, WM_SIZING, WM_TIMER, WM_XBUTTONUP, WNDCLASSEXW,
+    WS_EX_ACCEPTFILES, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_MINIMIZEBOX, WS_POPUP,
+    WS_SYSMENU,
 };
 
 use zero_core::{
-    compute_autofit_window_size, compute_window_zoom_rect, dynamic_wallpaper_index,
-    resolve_accent_rgb_f32, snap_window_rect, Action, AutoHideMode, BackdropStyle, DecodeOptions,
-    DecodedImage, SortOrder, UiTheme, WinRect, ZeroConfig, CARD_BG_PRESETS, DYNAMIC_WALLPAPERS,
-    MAX_WINDOW_ZOOM_DIM,
+    compute_autofit_window_size, compute_restored_window_pos, compute_window_zoom_rect,
+    dynamic_wallpaper_index, normalize_window_rect_for_memory, resolve_accent_rgb_f32,
+    snap_window_rect, Action, AutoHideMode, BackdropStyle, DecodeOptions, DecodedImage, SortOrder,
+    UiTheme, WinRect, ZeroConfig, CARD_BG_PRESETS, DYNAMIC_WALLPAPERS, MAX_WINDOW_ZOOM_DIM,
 };
 
 use crate::glass::{Spring1D, TactileSpring};
@@ -304,55 +305,57 @@ impl ViewerApp {
             }
         }
 
-        let init_dpi = (unsafe { GetDpiForWindow(hwnd).max(96) } as f32 / 96.0).clamp(1.0, 2.5);
         let mem_enabled = config.general.remember_window && initial_prefs.is_none();
-
-        let (x, y, win_w, win_h, fit_zoom) = if let Some(ref img) = current_image {
-            let work = if mem_enabled {
-                if let (Some(lx), Some(ly)) = (config.general.last_win_x, config.general.last_win_y) {
-                    let lw = config.general.last_welcome_w.unwrap_or(860);
-                    let lh = config.general.last_welcome_h.unwrap_or(620);
-                    get_monitor_work_rect_for_pt(lx + lw / 2, ly + lh / 2)
-                } else {
-                    get_cursor_monitor_work_rect()
+        let saved_anchor = if mem_enabled {
+            match (config.general.last_win_x, config.general.last_win_y) {
+                (Some(lx), Some(ly)) => {
+                    let sw = config.general.last_win_w.or(config.general.last_welcome_w);
+                    let sh = config.general.last_win_h.or(config.general.last_welcome_h);
+                    Some((lx, ly, sw, sh))
                 }
-            } else {
-                get_cursor_monitor_work_rect()
-            };
-            let work_w = (work.right - work.left).max(320);
-            let work_h = (work.bottom - work.top).max(240);
-            let (ww, wh, fz) = compute_autofit_window_size(img.width, img.height, work_w, work_h);
-            let (px, py) = if mem_enabled {
-                if let (Some(lx), Some(ly)) = (config.general.last_win_x, config.general.last_win_y) {
-                    let lw = config.general.last_welcome_w.unwrap_or(ww);
-                    let lh = config.general.last_welcome_h.unwrap_or(wh);
-                    let cx = lx + lw / 2;
-                    let cy = ly + lh / 2;
-                    (
-                        (cx - ww / 2).clamp(work.left, (work.right - ww).max(work.left)),
-                        (cy - wh / 2).clamp(work.top, (work.bottom - wh).max(work.top)),
-                    )
-                } else {
-                    (work.left + (work_w - ww) / 2, work.top + (work_h - wh) / 2)
-                }
-            } else {
-                (work.left + (work_w - ww) / 2, work.top + (work_h - wh) / 2)
-            };
-            (px, py, ww, wh, fz)
+                _ => None,
+            }
         } else {
-            let work = if mem_enabled {
-                if let (Some(lx), Some(ly)) = (config.general.last_win_x, config.general.last_win_y) {
-                    let lw = config.general.last_welcome_w.unwrap_or(860);
-                    let lh = config.general.last_welcome_h.unwrap_or(620);
-                    get_monitor_work_rect_for_pt(lx + lw / 2, ly + lh / 2)
-                } else {
-                    get_cursor_monitor_work_rect()
-                }
-            } else {
-                get_cursor_monitor_work_rect()
-            };
-            let work_w = (work.right - work.left).max(320);
-            let work_h = (work.bottom - work.top).max(240);
+            None
+        };
+
+        let (work, mon, init_dpi) = if let Some((lx, ly, sw, sh)) = saved_anchor {
+            let rx = lx + sw.unwrap_or(860) / 2;
+            let ry = ly + sh.unwrap_or(620) / 2;
+            (
+                get_monitor_work_rect_for_pt(rx, ry),
+                get_monitor_full_rect_for_pt(rx, ry),
+                get_dpi_scale_for_pt(rx, ry, hwnd),
+            )
+        } else {
+            let mut cpt = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut cpt);
+            }
+            (
+                get_monitor_work_rect_for_pt(cpt.x, cpt.y),
+                get_monitor_full_rect_for_pt(cpt.x, cpt.y),
+                get_dpi_scale_for_pt(cpt.x, cpt.y, hwnd),
+            )
+        };
+        let work_w = (work.right - work.left).max(320);
+        let work_h = (work.bottom - work.top).max(240);
+        let work_r = WinRect {
+            left: work.left,
+            top: work.top,
+            right: work.right,
+            bottom: work.bottom,
+        };
+        let mon_r = WinRect {
+            left: mon.left,
+            top: mon.top,
+            right: mon.right,
+            bottom: mon.bottom,
+        };
+
+        let (win_w, win_h, fit_zoom) = if let Some(ref img) = current_image {
+            compute_autofit_window_size(img.width, img.height, work_w, work_h)
+        } else {
             let (def_w, def_h) = default_welcome_window_size(init_dpi, work_w, work_h);
             let min_w = ((560.0 * init_dpi).round() as i32).min(work_w);
             let min_h = ((420.0 * init_dpi).round() as i32).min(work_h);
@@ -363,21 +366,14 @@ impl ViewerApp {
             } else {
                 (def_w, def_h)
             };
-            let (px, py) = if mem_enabled {
-                if let (Some(lx), Some(ly)) = (config.general.last_win_x, config.general.last_win_y) {
-                    let min_vx = 80.min(ww).min(work_w);
-                    let min_vy = 60.min(wh).min(work_h);
-                    (
-                        lx.clamp(work.left - ww + min_vx, work.right - min_vx),
-                        ly.clamp(work.top - wh + min_vy, work.bottom - min_vy),
-                    )
-                } else {
-                    (work.left + (work_w - ww) / 2, work.top + (work_h - wh) / 2)
-                }
-            } else {
-                (work.left + (work_w - ww) / 2, work.top + (work_h - wh) / 2)
-            };
-            (px, py, ww, wh, 1.0)
+            (ww, wh, 1.0)
+        };
+
+        let (x, y) = if let Some((lx, ly, sw, sh)) = saved_anchor {
+            compute_restored_window_pos(lx, ly, sw, sh, win_w, win_h, work_r, mon_r)
+        } else {
+            // Remember-position OFF (or first launch): dead-center in monitor work area!
+            (work.left + (work_w - win_w) / 2, work.top + (work_h - win_h) / 2)
         };
 
         unsafe {
@@ -780,6 +776,46 @@ impl ViewerApp {
         (backdrop_is_light, card_is_dark, accent_rgb, accent_fg_dark)
     }
 
+    fn current_normal_window_rect(&self) -> RECT {
+        if self.is_fullscreen || self.is_maximized {
+            return self.pre_fs_rect;
+        }
+        let live_rc = unsafe {
+            if IsIconic(self.hwnd).as_bool() {
+                let mut wp = WINDOWPLACEMENT {
+                    length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                    ..Default::default()
+                };
+                if GetWindowPlacement(self.hwnd, &mut wp).is_ok() {
+                    wp.rcNormalPosition
+                } else {
+                    let mut cur = RECT::default();
+                    let _ = GetWindowRect(self.hwnd, &mut cur);
+                    cur
+                }
+            } else {
+                let mut cur = RECT::default();
+                let _ = GetWindowRect(self.hwnd, &mut cur);
+                cur
+            }
+        };
+        if let Some(pre) = self.pre_prefs_rect {
+            let pw = (pre.right - pre.left).max(64);
+            let ph = (pre.bottom - pre.top).max(64);
+            let lcx = (live_rc.left + live_rc.right) / 2;
+            let lcy = (live_rc.top + live_rc.bottom) / 2;
+            let nl = lcx - pw / 2;
+            let nt = lcy - ph / 2;
+            return RECT {
+                left: nl,
+                top: nt,
+                right: nl + pw,
+                bottom: nt + ph,
+            };
+        }
+        live_rc
+    }
+
     fn save_window_memory_if_needed(&mut self) {
         if self.saved_on_close {
             return;
@@ -791,28 +827,57 @@ impl ViewerApp {
         self.settle_zoom_envelope_now();
         let mut need_save = self.config_dirty;
         if self.config.general.remember_window {
-            let rc = if self.is_fullscreen || self.is_maximized {
-                self.pre_fs_rect
-            } else if let Some(pre) = self.pre_prefs_rect {
-                pre
-            } else {
-                let mut cur = RECT::default();
-                unsafe {
-                    let _ = GetWindowRect(self.hwnd, &mut cur);
+            let raw_rc = self.current_normal_window_rect();
+            let raw_w = raw_rc.right - raw_rc.left;
+            let raw_h = raw_rc.bottom - raw_rc.top;
+            if raw_w >= 120 && raw_h >= 80 && raw_rc.left > -20000 && raw_rc.top > -20000 {
+                let cx = (raw_rc.left + raw_rc.right) / 2;
+                let cy = (raw_rc.top + raw_rc.bottom) / 2;
+                let work = get_monitor_work_rect_for_pt(cx, cy);
+                let mon = get_monitor_full_rect_for_pt(cx, cy);
+                let norm = normalize_window_rect_for_memory(
+                    WinRect {
+                        left: raw_rc.left,
+                        top: raw_rc.top,
+                        right: raw_rc.right,
+                        bottom: raw_rc.bottom,
+                    },
+                    WinRect {
+                        left: work.left,
+                        top: work.top,
+                        right: work.right,
+                        bottom: work.bottom,
+                    },
+                    WinRect {
+                        left: mon.left,
+                        top: mon.top,
+                        right: mon.right,
+                        bottom: mon.bottom,
+                    },
+                );
+                let nw = norm.width();
+                let nh = norm.height();
+                if nw >= 120 && nh >= 80 {
+                    self.config.general.last_win_x = Some(norm.left);
+                    self.config.general.last_win_y = Some(norm.top);
+                    self.config.general.last_win_w = Some(nw);
+                    self.config.general.last_win_h = Some(nh);
+                    if self.current_image.is_none() && self.prefs.is_none() {
+                        self.config.general.last_welcome_w = Some(nw);
+                        self.config.general.last_welcome_h = Some(nh);
+                    }
+                    need_save = true;
                 }
-                cur
-            };
-            let rw = rc.right - rc.left;
-            let rh = rc.bottom - rc.top;
-            if rw >= 120 && rh >= 80 {
-                self.config.general.last_win_x = Some(rc.left);
-                self.config.general.last_win_y = Some(rc.top);
-                if self.current_image.is_none() {
-                    self.config.general.last_welcome_w = Some(rw);
-                    self.config.general.last_welcome_h = Some(rh);
-                }
-                need_save = true;
             }
+        } else if self.config.general.last_win_x.is_some()
+            || self.config.general.last_win_y.is_some()
+            || self.config.general.last_win_w.is_some()
+            || self.config.general.last_win_h.is_some()
+            || self.config.general.last_welcome_w.is_some()
+            || self.config.general.last_welcome_h.is_some()
+        {
+            self.config.general.clear_window_memory();
+            need_save = true;
         }
         if need_save {
             let _ = self.config.save(&self.exe_dir);
@@ -1085,8 +1150,20 @@ impl ViewerApp {
             let work_w = (work.right - work.left).max(320);
             let work_h = (work.bottom - work.top).max(240);
             let (win_w, win_h) = default_welcome_window_size(self.dpi_scale(), work_w, work_h);
-            let new_x = work.left + (work_w - win_w) / 2;
-            let new_y = work.top + (work_h - win_h) / 2;
+            let (new_x, new_y) = if self.config.general.remember_window {
+                let mut cur = RECT::default();
+                unsafe {
+                    let _ = GetWindowRect(self.hwnd, &mut cur);
+                }
+                let cx = (cur.left + cur.right) / 2;
+                let cy = (cur.top + cur.bottom) / 2;
+                (
+                    (cx - win_w / 2).clamp(work.left, (work.right - win_w).max(work.left)),
+                    (cy - win_h / 2).clamp(work.top, (work.bottom - win_h).max(work.top)),
+                )
+            } else {
+                (work.left + (work_w - win_w) / 2, work.top + (work_h - win_h) / 2)
+            };
             self.zoom = 1.0;
             self.target_zoom = 1.0;
             self.pan_x = 0.0;
@@ -2394,9 +2471,18 @@ impl ViewerApp {
             if !self.is_fullscreen && !self.is_maximized {
                 let rw = (rc.right - rc.left).max(64);
                 let rh = (rc.bottom - rc.top).max(64);
+                let mut cur = RECT::default();
+                unsafe {
+                    let _ = GetWindowRect(self.hwnd, &mut cur);
+                }
+                let cx = (cur.left + cur.right) / 2;
+                let cy = (cur.top + cur.bottom) / 2;
+                let work = get_monitor_work_rect_for_pt(cx, cy);
+                let nx = (cx - rw / 2).clamp(work.left, (work.right - rw).max(work.left));
+                let ny = (cy - rh / 2).clamp(work.top, (work.bottom - rh).max(work.top));
                 self.client_w = rw;
                 self.client_h = rh;
-                self.set_window_pos_guarded(None, rc.left, rc.top, rw, rh, SWP_NOZORDER | SWP_NOACTIVATE);
+                self.set_window_pos_guarded(None, nx, ny, rw, rh, SWP_NOZORDER | SWP_NOACTIVATE);
                 let _ = self.renderer.resize(rw as u32, rh as u32);
             }
         }
@@ -4105,6 +4191,19 @@ unsafe fn apply_window_opacity(hwnd: HWND, opacity_pct: u8) {
         }
         let alpha = ((pct as u32 * 255) / 100).clamp(60, 255) as u8;
         let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+    }
+}
+
+fn get_dpi_scale_for_pt(x: i32, y: i32, fallback_hwnd: HWND) -> f32 {
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        let mut dx = 0u32;
+        let mut dy = 0u32;
+        if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy).is_ok() && dx >= 96 {
+            (dx as f32 / 96.0).clamp(1.0, 2.5)
+        } else {
+            (GetDpiForWindow(fallback_hwnd).max(96) as f32 / 96.0).clamp(1.0, 2.5)
+        }
     }
 }
 

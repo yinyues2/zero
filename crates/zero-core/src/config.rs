@@ -305,6 +305,8 @@ pub struct GeneralConfig {
     pub remember_window: bool,
     pub last_win_x: Option<i32>,
     pub last_win_y: Option<i32>,
+    pub last_win_w: Option<i32>,
+    pub last_win_h: Option<i32>,
     pub last_welcome_w: Option<i32>,
     pub last_welcome_h: Option<i32>,
     pub swap_side_buttons: bool,
@@ -339,6 +341,8 @@ impl Default for GeneralConfig {
             remember_window: true,
             last_win_x: None,
             last_win_y: None,
+            last_win_w: None,
+            last_win_h: None,
             last_welcome_w: None,
             last_welcome_h: None,
             swap_side_buttons: false,
@@ -367,6 +371,15 @@ impl GeneralConfig {
             frost_pct: self.glass_frost.min(100),
             tint_pct: self.glass_tint.min(100),
         }
+    }
+
+    pub fn clear_window_memory(&mut self) {
+        self.last_win_x = None;
+        self.last_win_y = None;
+        self.last_win_w = None;
+        self.last_win_h = None;
+        self.last_welcome_w = None;
+        self.last_welcome_h = None;
     }
 }
 
@@ -819,5 +832,95 @@ pub fn compute_window_zoom_rect(
         new_zoom,
         new_pan_x,
         new_pan_y,
+    )
+}
+
+/// Normalize a window rect before persisting it for window-position memory:
+/// - Normal windows (`<= work`) are preserved bit-for-bit (0px drift).
+/// - Oversized zoomed / long-strip windows (`> work` along an axis) intersect with the
+///   visible monitor slice so the remembered position reflects where the user was actually viewing.
+pub fn normalize_window_rect_for_memory(rc: WinRect, work: WinRect, mon: WinRect) -> WinRect {
+    let work_w = (work.right - work.left).max(128);
+    let work_h = (work.bottom - work.top).max(128);
+
+    let (left, right) = if rc.width() > work_w {
+        let vl = rc.left.max(mon.left);
+        let vr = rc.right.min(mon.right);
+        if vr - vl >= 120 {
+            (vl, vr)
+        } else {
+            (work.left, work.right)
+        }
+    } else {
+        (rc.left, rc.right)
+    };
+
+    let (top, bottom) = if rc.height() > work_h {
+        let vt = rc.top.max(work.top);
+        let vb = rc.bottom.min(work.bottom);
+        if vb - vt >= 80 {
+            (vt, vb)
+        } else {
+            (work.top, work.bottom)
+        }
+    } else {
+        (rc.top, rc.bottom)
+    };
+
+    WinRect {
+        left,
+        top,
+        right,
+        bottom,
+    }
+}
+
+/// Restore window `(x, y)` from remembered `(saved_x, saved_y, saved_w, saved_h)` without drift:
+/// - When `(target_w, target_h) == (saved_w, saved_h)`, returns exact `(saved_x, saved_y)` (0px error).
+/// - When dimensions differ (e.g. switching between different-sized images or welcome page),
+///   anchors visual center `(saved_x + saved_w/2, saved_y + saved_h/2)` cleanly with zero cumulative walk.
+/// - Prevents edge-snapped small windows from spilling a larger next image off-screen, while
+///   preserving intentionally partially-offscreen placements and enforcing minimum on-screen visibility.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_restored_window_pos(
+    saved_x: i32,
+    saved_y: i32,
+    saved_w: Option<i32>,
+    saved_h: Option<i32>,
+    target_w: i32,
+    target_h: i32,
+    work: WinRect,
+    mon: WinRect,
+) -> (i32, i32) {
+    let lw = saved_w.filter(|&w| w > 0).unwrap_or(target_w);
+    let lh = saved_h.filter(|&h| h > 0).unwrap_or(target_h);
+
+    let raw_x = saved_x + ((lw - target_w) as f64 * 0.5).round() as i32;
+    let raw_y = saved_y + ((lh - target_h) as f64 * 0.5).round() as i32;
+
+    let allow_min_x = work.left.min(saved_x);
+    let allow_max_x = (work.right - target_w)
+        .max(work.left)
+        .max(saved_x + lw - target_w);
+    let allow_min_y = work.top.min(saved_y);
+    let allow_max_y = (work.bottom - target_h)
+        .max(work.top)
+        .max(saved_y + lh - target_h);
+
+    let cx = raw_x.clamp(allow_min_x, allow_max_x.max(allow_min_x));
+    let cy = raw_y.clamp(allow_min_y, allow_max_y.max(allow_min_y));
+
+    let mon_w = (mon.right - mon.left).max(128);
+    let span_h = (work.bottom - mon.top).max(128);
+    let min_vx = 80.min(target_w).min(mon_w);
+    let min_vy = 60.min(target_h).min(span_h);
+    let vis_min_x = mon.left - target_w + min_vx;
+    let vis_max_x = (mon.right - min_vx).max(vis_min_x);
+    let vis_min_y = mon.top - target_h + min_vy;
+    let vis_max_y = (work.bottom - min_vy).max(vis_min_y);
+
+    (
+        cx.clamp(vis_min_x, vis_max_x),
+        cy.clamp(vis_min_y, vis_max_y),
     )
 }

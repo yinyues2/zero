@@ -172,6 +172,40 @@ fn test_theme_presets_accent_luminance_and_window_memory() {
     assert_eq!(parsed.general.accent_hex, "#2563EB");
     assert_eq!(parsed.general.last_win_x, Some(180));
     assert_eq!(parsed.general.last_welcome_w, Some(920));
+
+    // Window position memory zero-offset tests
+    use zero_core::{compute_restored_window_pos, normalize_window_rect_for_memory};
+    let work = WinRect { left: 0, top: 0, right: 2560, bottom: 1392 };
+    let mon = WinRect { left: 0, top: 0, right: 2560, bottom: 1440 };
+
+    // 1. Same-size image (1920x1080 at 412,188) restores bit-exact (0px shift)
+    let (rx1, ry1) = compute_restored_window_pos(412, 188, Some(1920), Some(1080), 1920, 1080, work, mon);
+    assert_eq!((rx1, ry1), (412, 188));
+
+    // 2. Multi-step mixed sizes (1920x1080 -> 800x600 -> 860x620 welcome -> 1920x1080): zero cumulative drift!
+    let (bx, by) = compute_restored_window_pos(412, 188, Some(1920), Some(1080), 800, 600, work, mon);
+    assert_eq!((bx, by), (972, 428));
+    let (wx, wy) = compute_restored_window_pos(bx, by, Some(800), Some(600), 860, 620, work, mon);
+    assert_eq!((wx, wy), (942, 418));
+    let (back_x, back_y) = compute_restored_window_pos(wx, wy, Some(860), Some(620), 1920, 1080, work, mon);
+    assert_eq!((back_x, back_y), (412, 188));
+
+    // 3. Edge-snapped small window (400x300 at right edge 2160..2560) followed by 1920x1080 stays flush inside work!
+    let (ex, ey) = compute_restored_window_pos(2160, 500, Some(400), Some(300), 1920, 1080, work, mon);
+    assert_eq!((ex, ey), (640, 110));
+    assert_eq!(ex + 1920, 2560);
+
+    // 4. Intentionally partially off-edge window (1000x800 at -120, 150) keeps exact -120, 150 on reopen
+    let (ox, oy) = compute_restored_window_pos(-120, 150, Some(1000), Some(800), 1000, 800, work, mon);
+    assert_eq!((ox, oy), (-120, 150));
+
+    // 5. Oversized zoomed long image (960x4096 at 800, -2704) normalizes to visible slice [800, 0, 1760, 1392]
+    let norm = normalize_window_rect_for_memory(
+        WinRect { left: 800, top: -2704, right: 1760, bottom: 1392 },
+        work,
+        mon,
+    );
+    assert_eq!((norm.left, norm.top, norm.right, norm.bottom), (800, 0, 1760, 1392));
 }
 
 #[test]
