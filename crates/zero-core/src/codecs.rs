@@ -189,11 +189,20 @@ pub fn decode_bytes_with_opts(
         }
     }
 
-    // 8. Standard `image` crate formats (JPEG, BMP, ICO, TIFF, TGA, DDS, EXR, HDR, QOI, PNM, Farbfeld)
+    // 8. Standard `image` crate formats (JPEG, BMP, ICO, TIFF, TGA, DDS DXT1/3/5, EXR, HDR, QOI, PNM, Farbfeld)
     if let Ok(mut img) = decode_via_image_crate(bytes, ext_ref, opts) {
         img.source_bytes = bytes.len();
         img.decode_ms = start.elapsed().as_secs_f64() * 1000.0;
         return Ok(img);
+    }
+
+    // 8.5 Uncompressed & DX10 DirectDraw Surface (.dds) fallback (RGBA8/BGRA8/BGRX8/RGB24)
+    if ext_ref == "dds" || (bytes.len() >= 128 && &bytes[..4] == b"DDS ") {
+        if let Ok(mut img) = decode_dds_uncompressed(bytes) {
+            img.source_bytes = bytes.len();
+            img.decode_ms = start.elapsed().as_secs_f64() * 1000.0;
+            return Ok(img);
+        }
     }
 
     // 9. Windows 11 WIC memory-stream fallback (HEIC, HEIF, AVIF, JXR, WDP, installed RAW codecs)
@@ -433,25 +442,26 @@ fn decode_png_or_apng(bytes: &[u8], opts: DecodeOptions) -> Result<DecodedImage,
             let mut buf = vec![0u8; reader.output_buffer_size()];
 
             for _ in 0..actl.num_frames {
-                let fctl = reader.info().frame_control;
                 let out_info = match reader.next_frame(&mut buf) {
                     Ok(i) => i,
                     Err(_) => break,
                 };
+                // Read frame_control AFTER next_frame so delta-cropped fdAT frames use their own fcTL, not the previous frame's!
+                let fctl = reader.info().frame_control;
                 let frame_rgba = convert_png_raw_to_rgba(
                     &buf[..out_info.buffer_size()],
                     out_info.width,
                     out_info.height,
                     out_info.color_type,
                 );
-                let (fx, fy, fw, fh, delay_ms, dispose, blend) = if let Some(fc) = fctl {
+                let fw = out_info.width;
+                let fh = out_info.height;
+                let (fx, fy, delay_ms, dispose, blend) = if let Some(fc) = fctl {
                     let den = if fc.delay_den == 0 { 100 } else { fc.delay_den };
                     let ms = ((fc.delay_num as u32) * 1000 / (den as u32)).max(16);
                     (
                         fc.x_offset,
                         fc.y_offset,
-                        fc.width,
-                        fc.height,
                         ms,
                         fc.dispose_op,
                         fc.blend_op,
@@ -460,8 +470,6 @@ fn decode_png_or_apng(bytes: &[u8], opts: DecodeOptions) -> Result<DecodedImage,
                     (
                         0,
                         0,
-                        out_info.width,
-                        out_info.height,
                         100,
                         png::DisposeOp::None,
                         png::BlendOp::Source,
@@ -567,12 +575,22 @@ fn decode_png_or_apng(bytes: &[u8], opts: DecodeOptions) -> Result<DecodedImage,
 }
 
 fn convert_png_raw_to_rgba(raw: &[u8], w: u32, h: u32, color_type: png::ColorType) -> Vec<u8> {
-    let count = (w as usize) * (h as usize);
+    let count = (w as usize).saturating_mul(h as usize);
     match color_type {
-        png::ColorType::Rgba => raw[..count * 4].to_vec(),
+        png::ColorType::Rgba => {
+            let need = count.saturating_mul(4);
+            if raw.len() >= need {
+                raw[..need].to_vec()
+            } else {
+                let mut out = vec![0u8; need];
+                out[..raw.len()].copy_from_slice(raw);
+                out
+            }
+        }
         png::ColorType::Rgb => {
             let mut out = vec![255u8; count * 4];
-            for i in 0..count {
+            let avail = count.min(raw.len() / 3);
+            for i in 0..avail {
                 out[i * 4] = raw[i * 3];
                 out[i * 4 + 1] = raw[i * 3 + 1];
                 out[i * 4 + 2] = raw[i * 3 + 2];
@@ -581,7 +599,8 @@ fn convert_png_raw_to_rgba(raw: &[u8], w: u32, h: u32, color_type: png::ColorTyp
         }
         png::ColorType::GrayscaleAlpha => {
             let mut out = vec![255u8; count * 4];
-            for i in 0..count {
+            let avail = count.min(raw.len() / 2);
+            for i in 0..avail {
                 let g = raw[i * 2];
                 out[i * 4] = g;
                 out[i * 4 + 1] = g;
@@ -592,7 +611,8 @@ fn convert_png_raw_to_rgba(raw: &[u8], w: u32, h: u32, color_type: png::ColorTyp
         }
         png::ColorType::Grayscale => {
             let mut out = vec![255u8; count * 4];
-            for i in 0..count {
+            let avail = count.min(raw.len());
+            for i in 0..avail {
                 let g = raw[i];
                 out[i * 4] = g;
                 out[i * 4 + 1] = g;
@@ -600,7 +620,12 @@ fn convert_png_raw_to_rgba(raw: &[u8], w: u32, h: u32, color_type: png::ColorTyp
             }
             out
         }
-        png::ColorType::Indexed => raw.to_vec(),
+        png::ColorType::Indexed => {
+            let mut out = vec![0u8; count * 4];
+            let n = out.len().min(raw.len());
+            out[..n].copy_from_slice(&raw[..n]);
+            out
+        }
     }
 }
 
@@ -628,6 +653,9 @@ fn blit_subframe(
             }
             let si = ((y * fw + x) as usize) * 4;
             let di = ((dy * cw + dx) as usize) * 4;
+            if si + 4 > sub.len() || di + 4 > canvas.len() {
+                break;
+            }
             if !alpha_over {
                 canvas[di..di + 4].copy_from_slice(&sub[si..si + 4]);
             } else {
@@ -1121,6 +1149,156 @@ fn decode_via_image_crate(bytes: &[u8], ext: &str, opts: DecodeOptions) -> Resul
         source_bytes: 0,
         decode_ms: 0.0,
     })
+}
+
+/// Uncompressed & DX10 DirectDraw Surface (.dds) decoder (complements `image` crate's DXT1/3/5 decoder).
+fn decode_dds_uncompressed(bytes: &[u8]) -> Result<DecodedImage, String> {
+    if bytes.len() < 128 || &bytes[..4] != b"DDS " {
+        return Err("无效 DDS 文件头".into());
+    }
+    let hdr_size = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    if hdr_size != 124 {
+        return Err(format!("不支持的 DDS 头长度: {hdr_size}"));
+    }
+    let h = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+    let w = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
+    if w == 0 || h == 0 || w > 32768 || h > 32768 {
+        return Err(format!("DDS 尺寸异常: {w}x{h}"));
+    }
+    let count = (w as usize)
+        .checked_mul(h as usize)
+        .filter(|&c| c <= 128_000_000)
+        .ok_or("DDS 像素数量溢出")?;
+
+    let pf_flags = u32::from_le_bytes(bytes[80..84].try_into().unwrap());
+    let fourcc = &bytes[84..88];
+    let rgb_bits = u32::from_le_bytes(bytes[88..92].try_into().unwrap());
+    let r_mask = u32::from_le_bytes(bytes[92..96].try_into().unwrap());
+    let g_mask = u32::from_le_bytes(bytes[96..100].try_into().unwrap());
+    let b_mask = u32::from_le_bytes(bytes[100..104].try_into().unwrap());
+    let a_mask = u32::from_le_bytes(bytes[104..108].try_into().unwrap());
+
+    let mut rgba = vec![255u8; count * 4];
+    let color_info: String;
+
+    if (pf_flags & 0x4) != 0 && fourcc == b"DX10" {
+        if bytes.len() < 148 {
+            return Err("DDS DX10 扩展头截断".into());
+        }
+        let dxgi = u32::from_le_bytes(bytes[128..132].try_into().unwrap());
+        let src = &bytes[148..];
+        let need = count * 4;
+        if src.len() < need {
+            return Err("DDS DX10 像素数据不足".into());
+        }
+        match dxgi {
+            28 | 29 => {
+                // DXGI_FORMAT_R8G8B8A8_UNORM / SRGB
+                rgba.copy_from_slice(&src[..need]);
+                color_info = "DX10 RGBA8".into();
+            }
+            87 | 91 => {
+                // DXGI_FORMAT_B8G8R8A8_UNORM / SRGB
+                for i in 0..count {
+                    rgba[i * 4] = src[i * 4 + 2];
+                    rgba[i * 4 + 1] = src[i * 4 + 1];
+                    rgba[i * 4 + 2] = src[i * 4];
+                    rgba[i * 4 + 3] = src[i * 4 + 3];
+                }
+                color_info = "DX10 BGRA8".into();
+            }
+            88 | 93 => {
+                // DXGI_FORMAT_B8G8R8X8_UNORM / SRGB
+                for i in 0..count {
+                    rgba[i * 4] = src[i * 4 + 2];
+                    rgba[i * 4 + 1] = src[i * 4 + 1];
+                    rgba[i * 4 + 2] = src[i * 4];
+                    rgba[i * 4 + 3] = 255;
+                }
+                color_info = "DX10 BGRX8".into();
+            }
+            _ => return Err(format!("暂不支持的 DDS DXGI 格式: {dxgi}")),
+        }
+    } else if (pf_flags & 0x40) != 0 {
+        let src = &bytes[128..];
+        match rgb_bits {
+            32 => {
+                let need = count * 4;
+                if src.len() < need {
+                    return Err("DDS 32-bit 像素数据不足".into());
+                }
+                let has_alpha = (pf_flags & 0x1) != 0 && a_mask != 0;
+                for i in 0..count {
+                    let px = u32::from_le_bytes(src[i * 4..i * 4 + 4].try_into().unwrap());
+                    rgba[i * 4] = extract_mask_u8(px, r_mask, 0);
+                    rgba[i * 4 + 1] = extract_mask_u8(px, g_mask, 0);
+                    rgba[i * 4 + 2] = extract_mask_u8(px, b_mask, 0);
+                    rgba[i * 4 + 3] = if has_alpha {
+                        extract_mask_u8(px, a_mask, 255)
+                    } else {
+                        255
+                    };
+                }
+                color_info = "Uncompressed 32-bit".into();
+            }
+            24 => {
+                let need = count * 3;
+                if src.len() < need {
+                    return Err("DDS 24-bit 像素数据不足".into());
+                }
+                let is_bgr = r_mask == 0x00FF_0000;
+                for i in 0..count {
+                    if is_bgr {
+                        rgba[i * 4] = src[i * 3 + 2];
+                        rgba[i * 4 + 1] = src[i * 3 + 1];
+                        rgba[i * 4 + 2] = src[i * 3];
+                    } else {
+                        rgba[i * 4] = src[i * 3];
+                        rgba[i * 4 + 1] = src[i * 3 + 1];
+                        rgba[i * 4 + 2] = src[i * 3 + 2];
+                    }
+                    rgba[i * 4 + 3] = 255;
+                }
+                color_info = "Uncompressed 24-bit".into();
+            }
+            _ => return Err(format!("暂不支持的 DDS 位深: {rgb_bits}")),
+        }
+    } else {
+        return Err("不支持的 DDS 像素格式".into());
+    }
+
+    Ok(DecodedImage {
+        width: w,
+        height: h,
+        frames: vec![DecodedFrame {
+            width: w,
+            height: h,
+            rgba,
+            delay_ms: 0,
+        }],
+        format_name: "DDS".to_string(),
+        color_info,
+        exif: ExifSummary::default(),
+        source_bytes: 0,
+        decode_ms: 0.0,
+    })
+}
+
+#[inline]
+fn extract_mask_u8(px: u32, mask: u32, default_val: u8) -> u8 {
+    if mask == 0 {
+        return default_val;
+    }
+    let shift = mask.trailing_zeros();
+    let max_v = mask >> shift;
+    let v = (px & mask) >> shift;
+    if max_v == 255 {
+        v as u8
+    } else if max_v == 0 {
+        default_val
+    } else {
+        ((v as u64 * 255 + (max_v as u64) / 2) / (max_v as u64)).min(255) as u8
+    }
 }
 
 /// Zero-lock Windows 11 WIC decoder using `SHCreateMemStream` (unlocks HEIC, HEIF, AVIF, JXR, WDP, installed RAW codecs).

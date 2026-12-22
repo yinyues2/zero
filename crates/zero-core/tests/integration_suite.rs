@@ -325,6 +325,136 @@ fn test_multiformat_decode_and_fidelity() {
     assert_eq!((psd_dec.width, psd_dec.height), (32, 24));
     assert_eq!(&psd_dec.frames[0].rgba[0..4], &[12, 180, 240, 255]);
 
+    // Uncompressed 32-bit RGBA DDS & DX10 RGBA8 DDS
+    let dds_w = 16u32;
+    let dds_h = 12u32;
+    let dds_pixels = make_test_rgba(dds_w, dds_h);
+    let mut dds_classic = Vec::with_capacity(128 + dds_pixels.as_raw().len());
+    dds_classic.extend_from_slice(b"DDS ");
+    dds_classic.extend_from_slice(&124u32.to_le_bytes());
+    dds_classic.extend_from_slice(&(0x1u32 | 0x2 | 0x4 | 0x8 | 0x1000).to_le_bytes());
+    dds_classic.extend_from_slice(&dds_h.to_le_bytes());
+    dds_classic.extend_from_slice(&dds_w.to_le_bytes());
+    dds_classic.extend_from_slice(&(dds_w * 4).to_le_bytes());
+    dds_classic.extend_from_slice(&0u32.to_le_bytes());
+    dds_classic.extend_from_slice(&1u32.to_le_bytes());
+    dds_classic.extend_from_slice(&[0u8; 44]);
+    // DDPF_RGB | DDPF_ALPHAPIXELS (32-bit RGBA)
+    dds_classic.extend_from_slice(&32u32.to_le_bytes());
+    dds_classic.extend_from_slice(&0x41u32.to_le_bytes());
+    dds_classic.extend_from_slice(&0u32.to_le_bytes());
+    dds_classic.extend_from_slice(&32u32.to_le_bytes());
+    dds_classic.extend_from_slice(&0x0000_00FFu32.to_le_bytes());
+    dds_classic.extend_from_slice(&0x0000_FF00u32.to_le_bytes());
+    dds_classic.extend_from_slice(&0x00FF_0000u32.to_le_bytes());
+    dds_classic.extend_from_slice(&0xFF00_0000u32.to_le_bytes());
+    dds_classic.extend_from_slice(&0x1000u32.to_le_bytes());
+    dds_classic.extend_from_slice(&[0u8; 16]);
+    dds_classic.extend_from_slice(dds_pixels.as_raw());
+    let dds_dec = decode_bytes(&dds_classic, Some("dds"), None).expect("decode classic RGBA DDS");
+    assert_eq!((dds_dec.width, dds_dec.height), (dds_w, dds_h));
+    assert_eq!(dds_dec.frames[0].rgba, dds_pixels.as_raw().as_slice());
+
+    let mut dds_dx10 = Vec::with_capacity(148 + dds_pixels.as_raw().len());
+    dds_dx10.extend_from_slice(&dds_classic[..76]);
+    dds_dx10.extend_from_slice(&32u32.to_le_bytes());
+    dds_dx10.extend_from_slice(&0x4u32.to_le_bytes());
+    dds_dx10.extend_from_slice(b"DX10");
+    dds_dx10.extend_from_slice(&[0u8; 20]);
+    dds_dx10.extend_from_slice(&0x1000u32.to_le_bytes());
+    dds_dx10.extend_from_slice(&[0u8; 16]);
+    dds_dx10.extend_from_slice(&28u32.to_le_bytes()); // DXGI_FORMAT_R8G8B8A8_UNORM
+    dds_dx10.extend_from_slice(&3u32.to_le_bytes());
+    dds_dx10.extend_from_slice(&0u32.to_le_bytes());
+    dds_dx10.extend_from_slice(&1u32.to_le_bytes());
+    dds_dx10.extend_from_slice(&0u32.to_le_bytes());
+    dds_dx10.extend_from_slice(dds_pixels.as_raw());
+    let dx10_dec = decode_bytes(&dds_dx10, Some("dds"), None).expect("decode DX10 RGBA DDS");
+    assert_eq!((dx10_dec.width, dx10_dec.height), (dds_w, dds_h));
+    assert_eq!(dx10_dec.frames[0].rgba, dds_pixels.as_raw().as_slice());
+
+    // Delta-cropped APNG (frame 0 = 16x16, frame 1 = 6x4 subframe at offset 4,5) must NEVER panic!
+    fn png_crc32(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in chunk_type.iter().chain(data.iter()) {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                crc = if (crc & 1) != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+            }
+        }
+        !crc
+    }
+    fn push_png_chunk(out: &mut Vec<u8>, ctype: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(ctype);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&png_crc32(ctype, data).to_be_bytes());
+    }
+    fn extract_idat(png_bytes: &[u8]) -> Vec<u8> {
+        let mut pos = 8usize;
+        let mut out = Vec::new();
+        while pos + 12 <= png_bytes.len() {
+            let len = u32::from_be_bytes(png_bytes[pos..pos + 4].try_into().unwrap()) as usize;
+            let ct = &png_bytes[pos + 4..pos + 8];
+            if ct == b"IDAT" {
+                out.extend_from_slice(&png_bytes[pos + 8..pos + 8 + len]);
+            }
+            pos += 12 + len;
+        }
+        out
+    }
+    let mut f0_png = Cursor::new(Vec::new());
+    make_test_rgba(16, 16).write_to(&mut f0_png, ImageFormat::Png).unwrap();
+    let mut f1_img = RgbaImage::from_pixel(6, 4, Rgba([250, 20, 40, 255]));
+    f1_img.put_pixel(0, 0, Rgba([10, 240, 20, 255]));
+    let mut f1_png = Cursor::new(Vec::new());
+    f1_img.write_to(&mut f1_png, ImageFormat::Png).unwrap();
+    let idat0 = extract_idat(f0_png.get_ref());
+    let idat1 = extract_idat(f1_png.get_ref());
+
+    let mut apng = Vec::new();
+    apng.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let ihdr0_len = u32::from_be_bytes(f0_png.get_ref()[8..12].try_into().unwrap()) as usize;
+    apng.extend_from_slice(&f0_png.get_ref()[8..8 + 12 + ihdr0_len]);
+    let mut actl = Vec::new();
+    actl.extend_from_slice(&2u32.to_be_bytes()); // num_frames = 2
+    actl.extend_from_slice(&0u32.to_be_bytes()); // num_plays = infinite
+    push_png_chunk(&mut apng, b"acTL", &actl);
+    let mut fctl0 = Vec::new();
+    fctl0.extend_from_slice(&0u32.to_be_bytes()); // seq 0
+    fctl0.extend_from_slice(&16u32.to_be_bytes());
+    fctl0.extend_from_slice(&16u32.to_be_bytes());
+    fctl0.extend_from_slice(&0u32.to_be_bytes());
+    fctl0.extend_from_slice(&0u32.to_be_bytes());
+    fctl0.extend_from_slice(&1u16.to_be_bytes());
+    fctl0.extend_from_slice(&10u16.to_be_bytes());
+    fctl0.push(0); // dispose none
+    fctl0.push(0); // blend source
+    push_png_chunk(&mut apng, b"fcTL", &fctl0);
+    push_png_chunk(&mut apng, b"IDAT", &idat0);
+    let mut fctl1 = Vec::new();
+    fctl1.extend_from_slice(&1u32.to_be_bytes()); // seq 1
+    fctl1.extend_from_slice(&6u32.to_be_bytes()); // cropped width 6
+    fctl1.extend_from_slice(&4u32.to_be_bytes()); // cropped height 4
+    fctl1.extend_from_slice(&4u32.to_be_bytes()); // x_offset 4
+    fctl1.extend_from_slice(&5u32.to_be_bytes()); // y_offset 5
+    fctl1.extend_from_slice(&1u16.to_be_bytes());
+    fctl1.extend_from_slice(&10u16.to_be_bytes());
+    fctl1.push(0);
+    fctl1.push(0);
+    push_png_chunk(&mut apng, b"fcTL", &fctl1);
+    let mut fdat1 = Vec::with_capacity(4 + idat1.len());
+    fdat1.extend_from_slice(&2u32.to_be_bytes()); // seq 2
+    fdat1.extend_from_slice(&idat1);
+    push_png_chunk(&mut apng, b"fdAT", &fdat1);
+    push_png_chunk(&mut apng, b"IEND", &[]);
+
+    let apng_dec = decode_bytes(&apng, Some("apng"), None).expect("decode delta-cropped APNG");
+    assert_eq!((apng_dec.width, apng_dec.height), (16, 16));
+    assert_eq!(apng_dec.frames.len(), 2);
+    let off = ((5 * 16 + 4) * 4) as usize;
+    assert_eq!(&apng_dec.frames[1].rgba[off..off + 4], &[10, 240, 20, 255]);
+
     // CBZ / ZIP memory archive zero-lock
     let mut png_bytes = Cursor::new(Vec::new());
     base.write_to(&mut png_bytes, ImageFormat::Png).unwrap();

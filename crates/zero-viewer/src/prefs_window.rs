@@ -2371,7 +2371,7 @@ impl EmbeddedPrefs {
                 let about_y = (act_y + 38.0 * s).min(sheet_r.bottom - 42.0 * s);
                 add_para(
                     &mut labels,
-                    "Zero（零）v1.0.2 · MIT 开源 · Rust + DirectComposition + Direct3D 11\n原片直出 · 即开即用 · 零后台零占用 · 双主题与 16 款动态壁纸",
+                    "Zero（零）v1.0.3 · MIT 开源 · Rust + DirectComposition + Direct3D 11\n原片直出 · 即开即用 · 零后台零占用 · 双主题与 16 款动态壁纸",
                     cx0 + 2.0 * s,
                     about_y,
                     cw - 4.0 * s,
