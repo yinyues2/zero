@@ -42,10 +42,11 @@ pub struct DecodedImage {
     pub vector_svg_data: Option<Arc<Vec<u8>>>,
 }
 
-/// Pure in-memory premultiplied BGRA8 squircle thumbnail ready for zero-copy Direct2D bitmap upload.
+/// Pure in-memory premultiplied BGRA8 uncropped aspect-preserving thumbnail ready for zero-copy Direct2D bitmap upload.
 #[derive(Debug, Clone)]
 pub struct DecodedThumb {
-    pub size: u32,
+    pub width: u32,
+    pub height: u32,
     pub bgra_premul: Vec<u8>,
 }
 
@@ -1498,9 +1499,9 @@ pub fn decode_thumbnail_bytes(
 
     // Fast path 1: SVG / SVGZ directly at thumbnail size (~0.4ms)
     if ext_ref == "svg" || ext_ref == "svgz" || looks_like_svg(bytes) {
-        if let Ok(img) = decode_svg(bytes, Some(sz * 2)) {
+        if let Ok(img) = decode_svg(bytes, Some(sz * 3)) {
             if let Some(f) = img.frames.first() {
-                return Ok(build_squircle_thumb(&f.rgba, f.width, f.height, sz, true));
+                return Ok(build_uncropped_thumb(&f.rgba, f.width, f.height, sz));
             }
         }
     }
@@ -1511,7 +1512,7 @@ pub fn decode_thumbnail_bytes(
             if let Some(Ok(first)) = dec.into_frames().next() {
                 let buf = first.into_buffer();
                 let (w, h) = buf.dimensions();
-                return Ok(build_squircle_thumb(&buf.into_raw(), w, h, sz, false));
+                return Ok(build_uncropped_thumb(&buf.into_raw(), w, h, sz));
             }
         }
     }
@@ -1523,14 +1524,14 @@ pub fn decode_thumbnail_bytes(
     ) {
         if let Some(img) = decode_raw_fast_thumb_preview(bytes, opts) {
             if let Some(f) = img.frames.first() {
-                return Ok(build_squircle_thumb(&f.rgba, f.width, f.height, sz, false));
+                return Ok(build_uncropped_thumb(&f.rgba, f.width, f.height, sz));
             }
         }
     }
 
-    let img = decode_bytes_with_opts(bytes, ext_hint, Some(sz * 2), opts)?;
+    let img = decode_bytes_with_opts(bytes, ext_hint, Some(sz * 3), opts)?;
     let f = img.frames.first().ok_or_else(|| "无有效帧".to_string())?;
-    Ok(build_squircle_thumb(&f.rgba, f.width, f.height, sz, false))
+    Ok(build_uncropped_thumb(&f.rgba, f.width, f.height, sz))
 }
 
 /// Fast RAW embedded JPEG scanner accepting small >= 2KB previews (like 160x120) for instant thumbnails.
@@ -1583,73 +1584,45 @@ fn decode_raw_fast_thumb_preview(bytes: &[u8], opts: DecodeOptions) -> Option<De
     Some(decoded)
 }
 
-/// High-quality area-sampled `size × size` premultiplied BGRA8 squircle thumbnail with SDF anti-aliased corners.
-fn build_squircle_thumb(
+/// High-quality area-sampled uncropped premultiplied BGRA8 thumbnail preserving the exact
+/// original aspect ratio and true alpha transparency, with gentle SDF anti-aliased corner rounding.
+fn build_uncropped_thumb(
     rgba: &[u8],
     src_w: u32,
     src_h: u32,
-    size: u32,
-    force_fit: bool,
+    target_h: u32,
 ) -> DecodedThumb {
     let sw = src_w.max(1) as f32;
     let sh = src_h.max(1) as f32;
-    let s = size.max(16);
-    let sf = s as f32;
+    let box_h = target_h.clamp(48, 256) as f32;
+    let box_w = (box_h * 2.35).round();
+    let scale = (box_w / sw).min(box_h / sh);
+    let dst_w = (sw * scale).round().clamp(8.0, box_w) as u32;
+    let dst_h = (sh * scale).round().clamp(8.0, box_h) as u32;
 
-    // Detect transparency (sample sparse grid) or extreme aspect ratio (ultra-long strips / banners)
-    let mut has_alpha = force_fit;
-    if !has_alpha && rgba.len() >= (src_w as usize * src_h as usize * 4) {
-        let step_y = (src_h / 16).max(1);
-        let step_x = (src_w / 16).max(1);
-        'alpha_scan: for y in (0..src_h).step_by(step_y as usize) {
-            for x in (0..src_w).step_by(step_x as usize) {
-                let idx = ((y * src_w + x) as usize) * 4;
-                if rgba[idx + 3] < 245 {
-                    has_alpha = true;
-                    break 'alpha_scan;
-                }
-            }
-        }
-    }
-    let aspect = sw / sh;
-    let use_fit = has_alpha || !(0.42..=2.35).contains(&aspect);
+    let dw_f = dst_w as f32;
+    let dh_f = dst_h as f32;
+    let mut out = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
 
-    let mut out = vec![0u8; (s as usize) * (s as usize) * 4];
-    let rad = (sf * 0.175).clamp(6.0, 26.0);
-    let half = sf * 0.5;
-    let inner_half = half - rad;
+    let min_side = dw_f.min(dh_f);
+    let rad = (min_side * 0.11).clamp(2.5, 11.0).min(min_side * 0.45);
+    let half_w = dw_f * 0.5;
+    let half_h = dh_f * 0.5;
+    let inner_hw = (half_w - rad).max(0.0);
+    let inner_hh = (half_h - rad).max(0.0);
 
-    // Destination image rect inside `[0..s, 0..s]`
-    let (dst_x0, dst_y0, dst_w, dst_h, crop_x0, crop_y0, crop_w, crop_h) = if use_fit {
-        let pad = sf * 0.08;
-        let avail = (sf - pad * 2.0).max(4.0);
-        let scale = (avail / sw).min(avail / sh);
-        let dw = (sw * scale).max(2.0);
-        let dh = (sh * scale).max(2.0);
-        let dx0 = (sf - dw) * 0.5;
-        let dy0 = (sf - dh) * 0.5;
-        (dx0, dy0, dw, dh, 0.0f32, 0.0f32, sw, sh)
-    } else if aspect > 1.0 {
-        let cw = sh;
-        let cx0 = (sw - cw) * 0.5;
-        (0.0f32, 0.0f32, sf, sf, cx0, 0.0f32, cw, sh)
-    } else {
-        let ch = sw;
-        let cy0 = (sh - ch) * 0.5;
-        (0.0f32, 0.0f32, sf, sf, 0.0f32, cy0, sw, ch)
-    };
-
-    let tile_bg_r = 24.0f32;
-    let tile_bg_g = 28.0f32;
-    let tile_bg_b = 38.0f32;
-    let tile_bg_a = 0.88f32;
-
-    for dy in 0..s {
+    for dy in 0..dst_h {
         let py = dy as f32 + 0.5;
-        let ry = (py - half).abs() - inner_half;
-        for dx in 0..s {
+        let ry = (py - half_h).abs() - inner_hh;
+        let v0 = (dy as f32 / dh_f).clamp(0.0, 1.0);
+        let v1 = ((dy + 1) as f32 / dh_f).clamp(0.0, 1.0);
+        let sy0 = (v0 * sh).floor().clamp(0.0, sh - 1.0) as u32;
+        let sy1 = (v1 * sh).ceil().clamp(sy0 as f32 + 1.0, sh) as u32;
+        let step_y = ((sy1 - sy0) / 4).max(1);
+
+        for dx in 0..dst_w {
             let px = dx as f32 + 0.5;
-            let rx = (px - half).abs() - inner_half;
+            let rx = (px - half_w).abs() - inner_hw;
             let qx = rx.max(0.0);
             let qy = ry.max(0.0);
             let sdf = (qx * qx + qy * qy).sqrt() + rx.max(ry).min(0.0) - rad;
@@ -1658,83 +1631,55 @@ fn build_squircle_thumb(
                 continue;
             }
 
-            let (mut r, mut g, mut b, mut a) = if use_fit {
-                (tile_bg_r, tile_bg_g, tile_bg_b, tile_bg_a)
-            } else {
-                (0.0f32, 0.0f32, 0.0f32, 1.0f32)
-            };
+            let u0 = (dx as f32 / dw_f).clamp(0.0, 1.0);
+            let u1 = ((dx + 1) as f32 / dw_f).clamp(0.0, 1.0);
+            let sx0 = (u0 * sw).floor().clamp(0.0, sw - 1.0) as u32;
+            let sx1 = (u1 * sw).ceil().clamp(sx0 as f32 + 1.0, sw) as u32;
+            let step_x = ((sx1 - sx0) / 4).max(1);
 
-            if px >= dst_x0 && px <= dst_x0 + dst_w && py >= dst_y0 && py <= dst_y0 + dst_h {
-                let u0 = ((px - 0.5 - dst_x0) / dst_w).clamp(0.0, 1.0);
-                let u1 = ((px + 0.5 - dst_x0) / dst_w).clamp(0.0, 1.0);
-                let v0 = ((py - 0.5 - dst_y0) / dst_h).clamp(0.0, 1.0);
-                let v1 = ((py + 0.5 - dst_y0) / dst_h).clamp(0.0, 1.0);
-
-                let sx0 = (crop_x0 + u0 * crop_w).floor().clamp(0.0, sw - 1.0) as u32;
-                let sx1 = (crop_x0 + u1 * crop_w).ceil().clamp(sx0 as f32 + 1.0, sw) as u32;
-                let sy0 = (crop_y0 + v0 * crop_h).floor().clamp(0.0, sh - 1.0) as u32;
-                let sy1 = (crop_y0 + v1 * crop_h).ceil().clamp(sy0 as f32 + 1.0, sh) as u32;
-
-                // Area-average up to 4x4 grid inside source footprint for crisp anti-aliased thumbnails
-                let step_x = ((sx1 - sx0) / 4).max(1);
-                let step_y = ((sy1 - sy0) / 4).max(1);
-                let mut sr = 0.0f32;
-                let mut sg = 0.0f32;
-                let mut sb = 0.0f32;
-                let mut sa = 0.0f32;
-                let mut cnt = 0.0f32;
-                let mut sy = sy0;
-                while sy < sy1 {
-                    let mut sx = sx0;
-                    while sx < sx1 {
-                        let si = ((sy * src_w + sx) as usize) * 4;
-                        if si + 4 <= rgba.len() {
-                            let pa = rgba[si + 3] as f32 / 255.0;
-                            sr += rgba[si] as f32 * pa;
-                            sg += rgba[si + 1] as f32 * pa;
-                            sb += rgba[si + 2] as f32 * pa;
-                            sa += pa;
-                            cnt += 1.0;
-                        }
-                        sx += step_x;
+            // Area-average up to 4x4 grid inside source footprint for crisp anti-aliased thumbnails
+            let mut sr = 0.0f32;
+            let mut sg = 0.0f32;
+            let mut sb = 0.0f32;
+            let mut sa = 0.0f32;
+            let mut cnt = 0.0f32;
+            let mut sy = sy0;
+            while sy < sy1 {
+                let mut sx = sx0;
+                while sx < sx1 {
+                    let si = ((sy * src_w + sx) as usize) * 4;
+                    if si + 4 <= rgba.len() {
+                        let pa = rgba[si + 3] as f32 / 255.0;
+                        sr += rgba[si] as f32 * pa;
+                        sg += rgba[si + 1] as f32 * pa;
+                        sb += rgba[si + 2] as f32 * pa;
+                        sa += pa;
+                        cnt += 1.0;
                     }
-                    sy += step_y;
+                    sx += step_x;
                 }
-                if cnt > 0.0 {
-                    let img_a = (sa / cnt).clamp(0.0, 1.0);
-                    let (img_r, img_g, img_b) = if sa > 1e-4 {
-                        (sr / sa, sg / sa, sb / sa)
-                    } else {
-                        (0.0, 0.0, 0.0)
-                    };
-                    if use_fit {
-                        let out_a = img_a + tile_bg_a * (1.0 - img_a);
-                        if out_a > 1e-4 {
-                            r = (img_r * img_a + tile_bg_r * tile_bg_a * (1.0 - img_a)) / out_a;
-                            g = (img_g * img_a + tile_bg_g * tile_bg_a * (1.0 - img_a)) / out_a;
-                            b = (img_b * img_a + tile_bg_b * tile_bg_a * (1.0 - img_a)) / out_a;
-                            a = out_a;
-                        }
-                    } else {
-                        r = img_r * img_a + tile_bg_r * (1.0 - img_a);
-                        g = img_g * img_a + tile_bg_g * (1.0 - img_a);
-                        b = img_b * img_a + tile_bg_b * (1.0 - img_a);
-                        a = 1.0;
-                    }
-                }
+                sy += step_y;
             }
-
-            let final_a = (a * corner_cov).clamp(0.0, 1.0);
-            let di = ((dy * s + dx) as usize) * 4;
-            out[di] = (b * final_a + 0.5).clamp(0.0, 255.0) as u8;
-            out[di + 1] = (g * final_a + 0.5).clamp(0.0, 255.0) as u8;
-            out[di + 2] = (r * final_a + 0.5).clamp(0.0, 255.0) as u8;
-            out[di + 3] = (final_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            if cnt > 0.0 {
+                let img_a = (sa / cnt).clamp(0.0, 1.0);
+                let (img_r, img_g, img_b) = if sa > 1e-4 {
+                    (sr / sa, sg / sa, sb / sa)
+                } else {
+                    (0.0, 0.0, 0.0)
+                };
+                let final_a = (img_a * corner_cov).clamp(0.0, 1.0);
+                let di = ((dy * dst_w + dx) as usize) * 4;
+                out[di] = (img_b * final_a + 0.5).clamp(0.0, 255.0) as u8;
+                out[di + 1] = (img_g * final_a + 0.5).clamp(0.0, 255.0) as u8;
+                out[di + 2] = (img_r * final_a + 0.5).clamp(0.0, 255.0) as u8;
+                out[di + 3] = (final_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            }
         }
     }
 
     DecodedThumb {
-        size: s,
+        width: dst_w,
+        height: dst_h,
         bgra_premul: out,
     }
 }
@@ -1765,14 +1710,35 @@ mod tests {
     }
 
     #[test]
-    fn squircle_thumbnail_has_transparent_outer_corners_and_opaque_center() {
-        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="#ff3366"/></svg>"##;
-        let thumb = decode_thumbnail_bytes(svg, Some("svg"), 112, DecodeOptions::default())
-            .expect("decode thumb");
-        assert_eq!(thumb.size, 112);
-        assert_eq!(thumb.bgra_premul.len(), 112 * 112 * 4);
-        assert_eq!(thumb.bgra_premul[3], 0, "top-left pixel outside rounded corner must be transparent");
-        let mid = ((56 * 112 + 56) * 4) as usize;
-        assert!(thumb.bgra_premul[mid + 3] >= 220, "center must be visible");
+    fn uncropped_thumbnail_preserves_landscape_and_portrait_aspect_and_edges() {
+        // 16:10 landscape (960x600) with distinct left red strip and right blue strip
+        let svg_land = br##"<svg xmlns="http://www.w3.org/2000/svg" width="960" height="600" viewBox="0 0 960 600">
+            <rect x="0" y="0" width="120" height="600" fill="#ff0000"/>
+            <rect x="120" y="0" width="720" height="600" fill="#22cc55"/>
+            <rect x="840" y="0" width="120" height="600" fill="#0044ff"/>
+        </svg>"##;
+        let thumb_l = decode_thumbnail_bytes(svg_land, Some("svg"), 112, DecodeOptions::default())
+            .expect("decode landscape thumb");
+        assert_eq!(thumb_l.height, 112);
+        assert!(thumb_l.width > 170 && thumb_l.width < 185, "expected ~179px width, got {}", thumb_l.width);
+        let aspect_l = thumb_l.width as f32 / thumb_l.height as f32;
+        assert!((aspect_l - 1.6).abs() < 0.03, "aspect {aspect_l} drifted from 1.6");
+        assert_eq!(thumb_l.bgra_premul.len(), (thumb_l.width * thumb_l.height * 4) as usize);
+        assert_eq!(thumb_l.bgra_premul[3], 0, "top-left corner outside rounded mask must be transparent");
+        // Verify uncropped left red edge and right blue edge are BOTH preserved in thumbnail!
+        let mid_y = thumb_l.height / 2;
+        let left_px = ((mid_y * thumb_l.width + 6) * 4) as usize;
+        let right_px = ((mid_y * thumb_l.width + (thumb_l.width - 7)) * 4) as usize;
+        assert!(thumb_l.bgra_premul[left_px + 2] > 200 && thumb_l.bgra_premul[left_px] < 40, "left red edge must not be cropped");
+        assert!(thumb_l.bgra_premul[right_px] > 200 && thumb_l.bgra_premul[right_px + 2] < 40, "right blue edge must not be cropped");
+
+        // 10:16 portrait (600x960)
+        let svg_port = br##"<svg xmlns="http://www.w3.org/2000/svg" width="600" height="960" viewBox="0 0 600 960">
+            <rect width="600" height="960" fill="#ff3366"/>
+        </svg>"##;
+        let thumb_p = decode_thumbnail_bytes(svg_port, Some("svg"), 112, DecodeOptions::default())
+            .expect("decode portrait thumb");
+        assert_eq!(thumb_p.height, 112);
+        assert!(thumb_p.width < thumb_p.height && thumb_p.width >= 66 && thumb_p.width <= 74, "expected ~70px width, got {}", thumb_p.width);
     }
 }

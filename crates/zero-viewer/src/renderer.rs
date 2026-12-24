@@ -56,8 +56,13 @@ use windows::Win32::System::Threading::WaitForSingleObject;
 use zero_core::{DecodedFrame, ThemeTone, UiTheme};
 
 use crate::glass::{draw_glass_text, GlassPipeline, GlassQuad};
-use crate::osc::{collect_glass_quads, draw_osc, top_safe_offset, ImageHudData, OscFonts, OscViewData};
+use crate::osc::{
+    collect_glass_quads, draw_osc, hud_safe_bounds, top_safe_offset, ImageHudData, OscFonts,
+    OscViewData,
+};
 use crate::prefs_window::EmbeddedPrefs;
+
+const DXGI_STATUS_OCCLUDED_HR: i32 = 0x087A_0001;
 
 /// Extended per-frame styling & overlay metadata for `Renderer::render_with_sync`.
 pub struct FrameStyle<'a> {
@@ -69,6 +74,8 @@ pub struct FrameStyle<'a> {
     pub accent_rgb: [f32; 3],
     pub accent_fg_dark: bool,
     pub quad_center_override: Option<(f32, f32)>,
+    pub is_stage_mode: bool,
+    pub is_zoom_animating: bool,
     pub zoom_toast: Option<(u32, f32)>,
     pub corner_radius_px: f32,
     pub window_opacity: f32,
@@ -396,7 +403,7 @@ impl Renderer {
             let mut wait_h = None;
             if used_flags != 0 {
                 if let Ok(sc2) = swap_chain.cast::<IDXGISwapChain2>() {
-                    let _ = sc2.SetMaximumFrameLatency(2);
+                    let _ = sc2.SetMaximumFrameLatency(1);
                     let h = sc2.GetFrameLatencyWaitableObject();
                     if !h.is_invalid() && !h.0.is_null() {
                         wait_h = Some(h);
@@ -533,7 +540,7 @@ impl Renderer {
                 if used_flags != 0 {
                     if let Some(ref sc) = self.swap_chain {
                         if let Ok(sc2) = sc.cast::<IDXGISwapChain2>() {
-                            let _ = sc2.SetMaximumFrameLatency(2);
+                            let _ = sc2.SetMaximumFrameLatency(1);
                             let h = sc2.GetFrameLatencyWaitableObject();
                             if !h.is_invalid() && !h.0.is_null() {
                                 self.frame_wait_handle = Some(h);
@@ -772,12 +779,14 @@ impl Renderer {
         self.thumb_lib_id = 0;
     }
 
-    /// Upload newly decoded in-memory squircle thumbnails for visible Dock range onto Direct2D GPU bitmaps.
+    /// Upload newly decoded in-memory uncropped thumbnails for visible Dock range onto Direct2D GPU bitmaps
+    /// and record their exact aspect ratios (`width / height`) for variable-width Dock layout.
     pub fn sync_visible_thumb_bitmaps(
         &mut self,
         lib: &crate::loader::ImageLibrary,
         first_idx: usize,
         last_idx: usize,
+        thumb_aspects: &mut [f32],
     ) {
         let lib_id = lib.library_id();
         if self.thumb_lib_id != lib_id {
@@ -806,16 +815,26 @@ impl Renderer {
             ..Default::default()
         };
         for idx in first_idx..=last_idx {
-            if self.thumb_bitmaps.contains_key(&(lib_id, idx)) {
+            if let Some(bmp) = self.thumb_bitmaps.get(&(lib_id, idx)) {
+                if let Some(slot) = thumb_aspects.get_mut(idx) {
+                    let sz = unsafe { bmp.GetPixelSize() };
+                    if sz.width > 0 && sz.height > 0 {
+                        *slot = sz.width as f32 / sz.height as f32;
+                    }
+                }
                 continue;
             }
             if let Some(thumb) = lib.get_thumb(idx) {
-                let sz = thumb.size;
-                let pitch = sz * 4;
-                if thumb.bgra_premul.len() >= (pitch as usize) * (sz as usize) {
+                let w = thumb.width;
+                let h = thumb.height;
+                let pitch = w * 4;
+                if w > 0 && h > 0 && thumb.bgra_premul.len() >= (pitch as usize) * (h as usize) {
+                    if let Some(slot) = thumb_aspects.get_mut(idx) {
+                        *slot = w as f32 / h as f32;
+                    }
                     unsafe {
                         if let Ok(bmp1) = dc.CreateBitmap(
-                            D2D_SIZE_U { width: sz, height: sz },
+                            D2D_SIZE_U { width: w, height: h },
                             Some(thumb.bgra_premul.as_ptr() as *const _),
                             pitch,
                             &props,
@@ -1002,7 +1021,7 @@ impl Renderer {
             None
         } else {
             hud.filter(|_| osd_anim > 0.005)
-                .map(|h| self.compute_hud_rect(h, osc))
+                .and_then(|h| self.compute_hud_rect(h, osc))
         };
 
         let glass_quads = if let Some(ref mut p) = prefs {
@@ -1047,6 +1066,8 @@ impl Renderer {
                         pan_y,
                         bg_rgba_mode,
                         style.quad_center_override,
+                        style.is_stage_mode,
+                        style.is_zoom_animating,
                     );
                 } else {
                     self.glass.render_glass_backdrop(
@@ -1092,6 +1113,8 @@ impl Renderer {
                 pan_y,
                 bg_rgba_mode,
                 style.quad_center_override,
+                style.is_stage_mode,
+                style.is_zoom_animating,
             );
         }
 
@@ -1134,9 +1157,12 @@ impl Renderer {
                 } else {
                     DXGI_PRESENT(0)
                 };
-                let _ = sc.Present(style.sync_interval, present_flags);
+                let hr = sc.Present(style.sync_interval, present_flags);
                 if let Some(ref dcomp) = self.dcomp_device {
                     let _ = dcomp.Commit();
+                }
+                if hr.0 == DXGI_STATUS_OCCLUDED_HR {
+                    std::thread::sleep(std::time::Duration::from_millis(4));
                 }
             }
         }
@@ -1194,23 +1220,31 @@ impl Renderer {
         }
     }
 
-    fn compute_hud_rect(&self, hud: &ImageHudData, osc: Option<&OscViewData<'_>>) -> [f32; 4] {
+    fn compute_hud_rect(&self, hud: &ImageHudData, osc: Option<&OscViewData<'_>>) -> Option<[f32; 4]> {
         let s = osc.map(|o| o.dpi_scale.clamp(1.0, 2.5)).unwrap_or(1.0);
-        let [vl, _, vr, vb] = osc
-            .map(|o| o.vis_rect)
-            .unwrap_or([0.0, 0.0, self.width as f32, self.height as f32]);
-        let vw = (vr - vl).max(200.0);
+        let [sl, st, sr, sb] = if let Some(o) = osc {
+            hud_safe_bounds(o)?
+        } else {
+            let l = 14.0 * s;
+            let t = osc.map(top_safe_offset).unwrap_or(14.0 * s);
+            let r = (self.width as f32 - 14.0 * s).max(l + 160.0 * s);
+            let b = (self.height as f32 - 14.0 * s).max(t + 68.0 * s);
+            [l, t, r, b]
+        };
+        let avail_w = (sr - sl).max(1.0);
+        let avail_h = (sb - st).max(1.0);
+        if avail_w < 160.0 * s || avail_h < 64.0 * s {
+            return None;
+        }
         let osd_anim = osc.map(|o| o.osd_anim).unwrap_or(1.0);
-        let top_offset = osc.map(top_safe_offset).unwrap_or(14.0 * s);
         let slide_y = -(1.0 - osd_anim) * 10.0 * s;
         let max_val_chars = hud.rows.iter().map(|(_, v)| v.chars().count()).max().unwrap_or(18) as f32;
-        let desired_w = (108.0 * s + max_val_chars * 7.6 * s).clamp(300.0 * s, 386.0 * s);
-        let box_w = desired_w.min((vw - 28.0 * s).max(220.0 * s));
+        let desired_w = (108.0 * s + max_val_chars * 7.6 * s).clamp(260.0 * s, 386.0 * s);
+        let box_w = desired_w.min(avail_w);
         let hdr_h = 38.0 * s;
         let row_h = 23.0 * s;
-        let box_h = (hdr_h + 12.0 * s + hud.rows.len().max(1) as f32 * row_h + 10.0 * s)
-            .min((vb - top_offset - 16.0 * s).max(68.0 * s));
-        [vl + 14.0 * s, top_offset + slide_y, box_w, box_h]
+        let box_h = (hdr_h + 12.0 * s + hud.rows.len().max(1) as f32 * row_h + 10.0 * s).min(avail_h);
+        Some([sl, st + slide_y, box_w, box_h])
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1224,10 +1258,12 @@ impl Renderer {
         pan_y: f64,
         bg_rgba_mode: [f32; 4],
         quad_center_override: Option<(f32, f32)>,
+        is_stage_mode: bool,
+        is_zoom_animating: bool,
     ) {
         unsafe {
-            let clear = if quad_center_override.is_some() {
-                // DirectComposition Transparent Envelope GPU Zoom: outer margin is 100% invisible (0 alpha)!
+            let clear = if is_stage_mode || quad_center_override.is_some() {
+                // Stationary DirectComposition Stage Canvas: outer margin is 100% invisible & click-through (0 alpha)!
                 [0.0f32, 0.0f32, 0.0f32, 0.0f32]
             } else if bg_rgba_mode[3] > 1.5 {
                 // Premultiplied transparent canvas (alpha = 1/255 prevents click-through while invisible)
@@ -1265,8 +1301,9 @@ impl Renderer {
 
             let scaled_w = grid.img_w as f64 * zoom;
             let scaled_h = grid.img_h as f64 * zoom;
-            let exact_1to1 = (zoom - 1.0).abs() < 1e-4 && quad_center_override.is_none();
-            let tight_fit_single = quad_center_override.is_none()
+            let exact_1to1 = (zoom - 1.0).abs() < 1e-4 && !is_zoom_animating;
+            let tight_fit_single = !is_stage_mode
+                && quad_center_override.is_none()
                 && !exact_1to1
                 && grid.tiles.len() == 1
                 && pan_x.abs() < 0.5
@@ -1279,7 +1316,7 @@ impl Renderer {
             } else {
                 ((vp_w as f64 - scaled_w) * 0.5 + pan_x, (vp_h as f64 - scaled_h) * 0.5 + pan_y)
             };
-            if exact_1to1 {
+            if !is_zoom_animating {
                 origin_x = origin_x.round();
                 origin_y = origin_y.round();
             }
@@ -1354,7 +1391,7 @@ impl Renderer {
                     let pqh = (patch.norm_rect[3] - patch.norm_rect[1]) * scaled_h;
                     if pqx + pqw >= 0.0 && pqy + pqh >= 0.0 && pqx <= vp_w as f64 && pqy <= vp_h as f64 {
                         let patch_scale = (zoom / patch.raster_zoom.max(1e-4)) as f32;
-                        let patch_1to1 = (patch_scale - 1.0).abs() < 2e-3 && quad_center_override.is_none();
+                        let patch_1to1 = (patch_scale - 1.0).abs() < 2e-3 && !is_zoom_animating;
                         if patch_1to1 {
                             pqx = pqx.round();
                             pqy = pqy.round();
@@ -1455,27 +1492,49 @@ impl Renderer {
             let mut draw_content = |rt: &ID2D1RenderTarget| {
                 if let Some(ref mut p) = prefs {
                     if has_image {
-                        // Subtle dimmed backdrop scrim around floating Settings over an open image
-                        if let Ok(scrim) = rt.CreateSolidColorBrush(
-                            &D2D1_COLOR_F { r: 0.03, g: 0.04, b: 0.07, a: 0.44 },
-                            None,
-                        ) {
-                            if is_glass {
-                                // Only dim the outside margin so LiquidGlass blur behind the sheet stays luminous!
-                                let pr = p.panel_rect();
-                                let strips = [
-                                    D2D_RECT_F { left: 0.0, top: 0.0, right: vp_w, bottom: pr.top },
-                                    D2D_RECT_F { left: 0.0, top: pr.bottom, right: vp_w, bottom: vp_h },
-                                    D2D_RECT_F { left: 0.0, top: pr.top, right: pr.left, bottom: pr.bottom },
-                                    D2D_RECT_F { left: pr.right, top: pr.top, right: vp_w, bottom: pr.bottom },
-                                ];
-                                for st in &strips {
-                                    if st.right > st.left && st.bottom > st.top {
-                                        rt.FillRectangle(st, &scrim);
+                        // Subtle dimmed backdrop scrim ONLY over the image bounds (never dimming transparent desktop margin!)
+                        let [sl, st, sr, sb] = if style.is_stage_mode {
+                            osc.map(|o| {
+                                [
+                                    o.vis_rect[0].clamp(0.0, vp_w),
+                                    o.vis_rect[1].clamp(0.0, vp_h),
+                                    o.vis_rect[2].clamp(0.0, vp_w),
+                                    o.vis_rect[3].clamp(0.0, vp_h),
+                                ]
+                            })
+                            .unwrap_or([0.0, 0.0, vp_w, vp_h])
+                        } else {
+                            [0.0, 0.0, vp_w, vp_h]
+                        };
+                        if sr > sl && sb > st {
+                            if let Ok(scrim) = rt.CreateSolidColorBrush(
+                                &D2D1_COLOR_F { r: 0.03, g: 0.04, b: 0.07, a: 0.44 },
+                                None,
+                            ) {
+                                if is_glass {
+                                    // Only dim outside panel_rect within image bounds so LiquidGlass blur behind the sheet stays luminous!
+                                    let pr = p.panel_rect();
+                                    let pr_l = pr.left.clamp(sl, sr);
+                                    let pr_t = pr.top.clamp(st, sb);
+                                    let pr_r = pr.right.clamp(sl, sr);
+                                    let pr_b = pr.bottom.clamp(st, sb);
+                                    let strips = [
+                                        D2D_RECT_F { left: sl, top: st, right: sr, bottom: pr_t },
+                                        D2D_RECT_F { left: sl, top: pr_b, right: sr, bottom: sb },
+                                        D2D_RECT_F { left: sl, top: pr_t, right: pr_l, bottom: pr_b },
+                                        D2D_RECT_F { left: pr_r, top: pr_t, right: sr, bottom: pr_b },
+                                    ];
+                                    for strip in &strips {
+                                        if strip.right > strip.left && strip.bottom > strip.top {
+                                            rt.FillRectangle(strip, &scrim);
+                                        }
                                     }
+                                } else {
+                                    rt.FillRectangle(
+                                        &D2D_RECT_F { left: sl, top: st, right: sr, bottom: sb },
+                                        &scrim,
+                                    );
                                 }
-                            } else {
-                                rt.FillRectangle(&D2D_RECT_F { left: 0.0, top: 0.0, right: vp_w, bottom: vp_h }, &scrim);
                             }
                         }
                     }
@@ -1748,7 +1807,7 @@ impl Renderer {
                 .map_err(|e| format!("Offscreen RTV 创建失败: {e}"))?;
             let rtv = rtv.ok_or("Offscreen RTV 为空")?;
 
-            self.render_into_rtv(&rtv, w, h, 1.0, 0.0, 0.0, [0.0, 0.0, 0.0, 0.0], None);
+            self.render_into_rtv(&rtv, w, h, 1.0, 0.0, 0.0, [0.0, 0.0, 0.0, 0.0], None, false, false);
 
             let stg_desc = D3D11_TEXTURE2D_DESC {
                 Usage: D3D11_USAGE_STAGING,

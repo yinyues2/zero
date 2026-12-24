@@ -14,8 +14,8 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
 };
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, BITMAPINFOHEADER, BI_RGB, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST,
+    CombineRgn, CreateRectRgn, DeleteObject, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow,
+    SetWindowRgn, BITMAPINFOHEADER, BI_RGB, HRGN, MONITORINFO, MONITOR_DEFAULTTONEAREST, RGN_OR,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -41,19 +41,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
     GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, IsIconic, KillTimer, LoadCursorW,
     LoadIconW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, RemovePropW, SetLayeredWindowAttributes, SetPropW, SetTimer,
+    RegisterClassExW, RemovePropW, SetCursor, SetLayeredWindowAttributes, SetPropW, SetTimer,
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, CS_DBLCLKS,
     GWL_EXSTYLE, GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT,
-    HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MINMAXINFO,
-    MSG, MWMO_INPUTAVAILABLE, PM_NOREMOVE, PM_REMOVE, QS_ALLINPUT, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER,
-    SW_MINIMIZE, SW_SHOW, SW_SHOWNOACTIVATE, WINDOWPLACEMENT, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT,
-    WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WM_ACTIVATE,
-    WM_CLOSE, WM_DESTROY, WM_DROPFILES, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE,
+    HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_SIZENESW,
+    IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, LWA_ALPHA, MINMAXINFO, MSG, MWMO_INPUTAVAILABLE,
+    PM_NOREMOVE, PM_REMOVE, QS_ALLINPUT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS,
+    SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, SW_MINIMIZE, SW_SHOW, SW_SHOWNOACTIVATE,
+    WINDOWPLACEMENT, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT,
+    WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_DROPFILES, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE,
     WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVING, WM_NCCALCSIZE, WM_NCHITTEST, WM_RBUTTONUP, WM_SIZE,
-    WM_SIZING, WM_TIMER, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_ACCEPTFILES, WS_EX_LAYERED,
-    WS_EX_NOREDIRECTIONBITMAP, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVING, WM_NCCALCSIZE, WM_NCHITTEST, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SIZE, WM_SIZING, WM_TIMER, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_ACCEPTFILES,
+    WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
 };
 
 use zero_core::{
@@ -65,7 +66,7 @@ use zero_core::{
 };
 
 use crate::glass::{Spring1D, TactileSpring};
-use crate::input::{resolve_keyboard_action, DragMode, MouseDragState};
+use crate::input::{resolve_keyboard_action, DragMode, MouseDragState, ResizeEdge};
 use crate::integration::{get_current_exe_dir, pick_folder_dialog};
 use crate::loader::ImageLibrary;
 use crate::menu::{
@@ -281,6 +282,7 @@ struct ViewerApp {
     saved_on_close: bool,
     library: Option<ImageLibrary>,
     playlist_names: Vec<String>,
+    thumb_aspects: Vec<f32>,
     current_image: Option<Arc<DecodedImage>>,
     current_frame_idx: usize,
     anim_playing: bool,
@@ -355,6 +357,8 @@ struct ViewerApp {
     pre_prefs_rect: Option<RECT>,
     self_test_prefs_close_at: Option<Instant>,
     renderer: Renderer,
+    stage_rect: RECT,
+    stage_rgn_applied: Option<([i32; 4], Option<[i32; 4]>)>,
     client_w: i32,
     client_h: i32,
 }
@@ -466,14 +470,29 @@ impl ViewerApp {
             (work.left + (work_w - win_w) / 2, work.top + (work_h - win_h) / 2)
         };
 
+        let init_stage = use_dcomp && current_image.is_some();
+        let (hwnd_x, hwnd_y, hwnd_w, hwnd_h) = if init_stage {
+            (work.left, work.top, work_w, work_h)
+        } else {
+            (x, y, win_w, win_h)
+        };
+
         unsafe {
             let z_after = if always_on_top { HWND_TOPMOST } else { HWND_NOTOPMOST };
             set_window_non_rude(hwnd, true);
-            let _ = SetWindowPos(hwnd, z_after, x, y, win_w, win_h, SWP_NOACTIVATE | SWP_FRAMECHANGED);
+            let _ = SetWindowPos(
+                hwnd,
+                z_after,
+                hwnd_x,
+                hwnd_y,
+                hwnd_w,
+                hwnd_h,
+                SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
             apply_shadowless_win11_style(hwnd);
         }
 
-        let mut renderer = Renderer::new(hwnd, win_w as u32, win_h as u32, use_dcomp)?;
+        let mut renderer = Renderer::new(hwnd, hwnd_w as u32, hwnd_h as u32, use_dcomp)?;
         if !renderer.has_dcomp() {
             unsafe {
                 apply_window_opacity(hwnd, config.general.window_opacity);
@@ -498,6 +517,13 @@ impl ViewerApp {
         let mut welcome_enter = Spring1D::new(if has_img || initial_prefs.is_some() { 1.0 } else { 0.0 });
         welcome_enter.target = 1.0;
 
+        let mut thumb_aspects = vec![1.33f32; playlist_names.len()];
+        if let (Some(ref lib), Some(ref img)) = (&library, &current_image) {
+            if let Some(slot) = thumb_aspects.get_mut(lib.current_index()) {
+                *slot = img.width.max(1) as f32 / img.height.max(1) as f32;
+            }
+        }
+
         let init_dock_scroll = library
             .as_ref()
             .map(|l| l.current_index() as f32 + 0.5)
@@ -513,6 +539,7 @@ impl ViewerApp {
             saved_on_close: false,
             library,
             playlist_names,
+            thumb_aspects,
             current_image,
             current_frame_idx: 0,
             anim_playing: true,
@@ -592,8 +619,10 @@ impl ViewerApp {
             pre_prefs_rect: None,
             self_test_prefs_close_at: None,
             renderer,
-            client_w: win_w,
-            client_h: win_h,
+            stage_rect: work,
+            stage_rgn_applied: None,
+            client_w: hwnd_w,
+            client_h: hwnd_h,
         });
 
         if let Some((tab, close_ms)) = initial_prefs {
@@ -615,6 +644,216 @@ impl ViewerApp {
             let _ = ShowWindow(hwnd, if no_activate { SW_SHOWNOACTIVATE } else { SW_SHOW });
         }
         Ok(app)
+    }
+
+    fn is_stage_mode(&self) -> bool {
+        self.renderer.has_dcomp() && self.current_image.is_some() && !self.is_fullscreen
+    }
+
+    fn clear_stage_hit_region(&mut self) {
+        if self.stage_rgn_applied.take().is_some() {
+            IN_PROGRAMMATIC_RESIZE.store(true, Ordering::SeqCst);
+            unsafe {
+                let _ = SetWindowRgn(self.hwnd, HRGN::default(), false);
+            }
+            IN_PROGRAMMATIC_RESIZE.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// Synchronize Win32 hit-testing region (`SetWindowRgn`) to the exact virtual image bounds
+    /// (plus any active `F5` Settings panel) while keeping the DirectComposition stage HWND stationary:
+    /// - Outside the virtual image: 100% native Windows 11 desktop click-through + automatic `WM_MOUSELEAVE`.
+    /// - During active zoom animation: covers `union(current_rect, target_rect)` so growing/shrinking quads
+    ///   are never clipped 1 VBlank early, then tightens cleanly upon settle with 0px shift and 0 flicker.
+    fn sync_stage_hit_region(&mut self) {
+        if !self.is_stage_mode() {
+            self.clear_stage_hit_region();
+            return;
+        }
+        let [ql, qt, qr, qb] = self.virtual_image_client_bounds();
+        let mut il = ql.floor() as i32;
+        let mut it = qt.floor() as i32;
+        let mut ir = qr.ceil() as i32;
+        let mut ib = qb.ceil() as i32;
+
+        let animating_zoom = self.win_zoom_anim
+            || (self.target_zoom - self.zoom).abs() > 1e-4
+            || (self.target_win_zoom_center.0 - self.win_zoom_center.0).abs() > 0.35
+            || (self.target_win_zoom_center.1 - self.win_zoom_center.1).abs() > 0.35;
+        if animating_zoom {
+            let [tl, tt, tr, tb] =
+                self.virtual_image_screen_bounds(self.target_zoom, self.target_win_zoom_center);
+            let ox = self.stage_rect.left as f64;
+            let oy = self.stage_rect.top as f64;
+            il = il.min((tl - ox).floor() as i32);
+            it = it.min((tt - oy).floor() as i32);
+            ir = ir.max((tr - ox).ceil() as i32);
+            ib = ib.max((tb - oy).ceil() as i32);
+        }
+
+        let cw = self.client_w.max(1);
+        let ch = self.client_h.max(1);
+        il = il.clamp(0, cw - 1);
+        it = it.clamp(0, ch - 1);
+        ir = ir.clamp(il + 1, cw);
+        ib = ib.clamp(it + 1, ch);
+
+        let prefs_rc = self.prefs.as_ref().map(|p| {
+            let pr = p.panel_rect();
+            let pad = (18.0 * self.dpi_scale()).ceil() as i32;
+            let pl = (pr.left.floor() as i32 - pad).clamp(0, cw - 1);
+            let pt = (pr.top.floor() as i32 - pad).clamp(0, ch - 1);
+            let pr_i = (pr.right.ceil() as i32 + pad).clamp(pl + 1, cw);
+            let pb_i = (pr.bottom.ceil() as i32 + pad + 4).clamp(pt + 1, ch);
+            [pl, pt, pr_i, pb_i]
+        });
+
+        let key = ([il, it, ir, ib], prefs_rc);
+        if self.stage_rgn_applied == Some(key) {
+            return;
+        }
+        self.stage_rgn_applied = Some(key);
+
+        IN_PROGRAMMATIC_RESIZE.store(true, Ordering::SeqCst);
+        unsafe {
+            let hrgn_img = CreateRectRgn(il, it, ir, ib);
+            if !hrgn_img.is_invalid() && !hrgn_img.0.is_null() {
+                let final_rgn = if let Some([pl, pt, pr, pb]) = prefs_rc {
+                    let hrgn_prefs = CreateRectRgn(pl, pt, pr, pb);
+                    let hrgn_dst = CreateRectRgn(0, 0, 0, 0);
+                    if !hrgn_prefs.is_invalid()
+                        && !hrgn_prefs.0.is_null()
+                        && !hrgn_dst.is_invalid()
+                        && !hrgn_dst.0.is_null()
+                    {
+                        let _ = CombineRgn(hrgn_dst, hrgn_img, hrgn_prefs, RGN_OR);
+                        let _ = DeleteObject(hrgn_img);
+                        let _ = DeleteObject(hrgn_prefs);
+                        hrgn_dst
+                    } else {
+                        if !hrgn_prefs.is_invalid() && !hrgn_prefs.0.is_null() {
+                            let _ = DeleteObject(hrgn_prefs);
+                        }
+                        if !hrgn_dst.is_invalid() && !hrgn_dst.0.is_null() {
+                            let _ = DeleteObject(hrgn_dst);
+                        }
+                        hrgn_img
+                    }
+                } else {
+                    hrgn_img
+                };
+                if SetWindowRgn(self.hwnd, final_rgn, false) == 0 {
+                    let _ = DeleteObject(final_rgn);
+                }
+            }
+        }
+        IN_PROGRAMMATIC_RESIZE.store(false, Ordering::SeqCst);
+    }
+
+    fn virtual_image_screen_bounds(&self, zoom: f64, center: (f64, f64)) -> [f64; 4] {
+        let (iw, ih) = self.effective_image_dims();
+        let sw = (iw.max(1) as f64 * zoom).max(1.0);
+        let sh = (ih.max(1) as f64 * zoom).max(1.0);
+        [
+            center.0 - sw * 0.5,
+            center.1 - sh * 0.5,
+            center.0 + sw * 0.5,
+            center.1 + sh * 0.5,
+        ]
+    }
+
+    fn virtual_image_screen_rect(&self) -> RECT {
+        let [l, t, r, b] = self.virtual_image_screen_bounds(self.zoom, self.win_zoom_center);
+        let rl = l.round() as i32;
+        let rt = t.round() as i32;
+        let rr = (r.round() as i32).max(rl + 1);
+        let rb = (b.round() as i32).max(rt + 1);
+        RECT {
+            left: rl,
+            top: rt,
+            right: rr,
+            bottom: rb,
+        }
+    }
+
+    fn virtual_image_client_bounds(&self) -> [f32; 4] {
+        let [l, t, r, b] = self.virtual_image_screen_bounds(self.zoom, self.win_zoom_center);
+        let ox = self.stage_rect.left as f64;
+        let oy = self.stage_rect.top as f64;
+        [
+            (l - ox) as f32,
+            (t - oy) as f32,
+            (r - ox) as f32,
+            (b - oy) as f32,
+        ]
+    }
+
+    fn ensure_stage_on_work_rect(&mut self, work: RECT) {
+        if !self.is_stage_mode() {
+            return;
+        }
+        let ww = (work.right - work.left).max(320);
+        let wh = (work.bottom - work.top).max(240);
+        let mut cur_wr = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(self.hwnd, &mut cur_wr);
+        }
+        if cur_wr.left == work.left
+            && cur_wr.top == work.top
+            && (cur_wr.right - cur_wr.left) == ww
+            && (cur_wr.bottom - cur_wr.top) == wh
+            && self.client_w == ww
+            && self.client_h == wh
+        {
+            self.stage_rect = work;
+            return;
+        }
+        self.stage_rect = work;
+        self.client_w = ww;
+        self.client_h = wh;
+        self.renderer.reset_dcomp_offset_and_commit();
+        self.set_window_pos_guarded(
+            None,
+            work.left,
+            work.top,
+            ww,
+            wh,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOREDRAW,
+        );
+        let _ = self.renderer.resize(ww as u32, wh as u32);
+    }
+
+    fn hit_virtual_resize_edge(&self, cx: f32, cy: f32) -> Option<ResizeEdge> {
+        if !self.is_stage_mode() || self.prefs.is_some() || self.is_maximized {
+            return None;
+        }
+        let [ql, qt, qr, qb] = self.virtual_image_client_bounds();
+        let border = (6.0 * self.dpi_scale()).max(5.0);
+        if cx < ql - 2.0 || cx > qr + 2.0 || cy < qt - 2.0 || cy > qb + 2.0 {
+            return None;
+        }
+        let left = cx < ql + border;
+        let right = cx > qr - border;
+        let top = cy < qt + border;
+        let bottom = cy > qb - border;
+        if !(left || right || top || bottom) {
+            return None;
+        }
+        let osc = self.make_osc_view();
+        if osc_hit_test(&osc, cx, cy) != OscHit::None {
+            return None;
+        }
+        match (top, bottom, left, right) {
+            (true, _, true, _) => Some(ResizeEdge::TopLeft),
+            (true, _, _, true) => Some(ResizeEdge::TopRight),
+            (_, true, true, _) => Some(ResizeEdge::BottomLeft),
+            (_, true, _, true) => Some(ResizeEdge::BottomRight),
+            (_, _, true, _) => Some(ResizeEdge::Left),
+            (_, _, _, true) => Some(ResizeEdge::Right),
+            (true, _, _, _) => Some(ResizeEdge::Top),
+            (_, true, _, _) => Some(ResizeEdge::Bottom),
+            _ => None,
+        }
     }
 
     fn set_window_pos_guarded(
@@ -778,7 +1017,14 @@ impl ViewerApp {
         let oriented_rect = if sw <= MAX_PATCH_EDGE && sh <= MAX_PATCH_EDGE {
             [0.0, 0.0, 1.0, 1.0]
         } else {
-            let (vp_w, vp_h, ox, oy) = if self.zoom_envelope_active {
+            let (vp_w, vp_h, ox, oy) = if self.is_stage_mode() {
+                (
+                    self.client_w.max(1) as f64,
+                    self.client_h.max(1) as f64,
+                    self.target_win_zoom_center.0 - self.stage_rect.left as f64 - sw * 0.5,
+                    self.target_win_zoom_center.1 - self.stage_rect.top as f64 - sh * 0.5,
+                )
+            } else if self.zoom_envelope_active {
                 let (_, _, nw, nh) =
                     self.compute_tight_rect_at(target_z, self.target_win_zoom_center);
                 (
@@ -1078,6 +1324,9 @@ impl ViewerApp {
         if self.is_fullscreen || self.is_maximized {
             return self.pre_fs_rect;
         }
+        if self.is_stage_mode() {
+            return self.virtual_image_screen_rect();
+        }
         let live_rc = unsafe {
             if IsIconic(self.hwnd).as_bool() {
                 let mut wp = WINDOWPLACEMENT {
@@ -1355,7 +1604,12 @@ impl ViewerApp {
                         (self.target_win_zoom_center.1 - self.win_zoom_center.1) * a;
                 }
 
-                if self.zoom_envelope_active {
+                if self.is_stage_mode() {
+                    if settled {
+                        self.win_zoom_anim = false;
+                        self.needs_redraw = true;
+                    }
+                } else if self.zoom_envelope_active {
                     if settled {
                         self.win_zoom_anim = false;
                         let idle_ready = self
@@ -1459,6 +1713,17 @@ impl ViewerApp {
         self.pre_prefs_rect = None;
         self.saved_cfg_before_prefs = None;
         let was_blank = self.current_image.is_none();
+        if was_blank && !self.is_fullscreen {
+            let mut wr = RECT::default();
+            unsafe {
+                let _ = GetWindowRect(self.hwnd, &mut wr);
+            }
+            self.win_zoom_center = (
+                (wr.left + wr.right) as f64 * 0.5,
+                (wr.top + wr.bottom) as f64 * 0.5,
+            );
+            self.target_win_zoom_center = self.win_zoom_center;
+        }
         self.current_image = Some(img);
         self.current_frame_idx = 0;
         self.anim_playing = true;
@@ -1474,6 +1739,14 @@ impl ViewerApp {
         let keep_dock_scroll = self.dock_switch_anchor_bottom.is_some();
         if let Some(ref lib) = self.library {
             let cur_idx = lib.current_index();
+            if self.thumb_aspects.len() != lib.len() {
+                self.thumb_aspects.resize(lib.len(), 1.33);
+            }
+            if let Some(ref cur_img) = self.current_image {
+                if let Some(slot) = self.thumb_aspects.get_mut(cur_idx) {
+                    *slot = cur_img.width.max(1) as f32 / cur_img.height.max(1) as f32;
+                }
+            }
             lib.set_thumb_focus(cur_idx);
             if !keep_dock_scroll {
                 self.dock_scroll_vel = 0.0;
@@ -1571,6 +1844,86 @@ impl ViewerApp {
             self.pan_y = 0.0;
             self.target_pan_x = 0.0;
             self.target_pan_y = 0.0;
+            return;
+        }
+
+        if self.is_stage_mode() {
+            let (ref_cx, ref_cy) = (
+                self.win_zoom_center.0.round() as i32,
+                self.win_zoom_center.1.round() as i32,
+            );
+            let work = get_monitor_work_rect_for_pt(ref_cx, ref_cy);
+            self.ensure_stage_on_work_rect(work);
+            let work_w = (work.right - work.left).max(320);
+            let work_h = (work.bottom - work.top).max(240);
+
+            if self.scrubbing {
+                if let Some(anc) = self.scrub_anchor {
+                    let work_r = WinRect {
+                        left: work.left,
+                        top: work.top,
+                        right: work.right,
+                        bottom: work.bottom,
+                    };
+                    let (new_x, new_y, win_w, win_h, fit_zoom) = compute_width_locked_scrub_rect(
+                        iw,
+                        ih,
+                        anc.locked_x,
+                        anc.locked_w,
+                        anc.locked_bottom,
+                        work_r,
+                        self.dpi_scale(),
+                    );
+                    self.zoom = fit_zoom;
+                    self.target_zoom = fit_zoom;
+                    self.pan_x = 0.0;
+                    self.pan_y = 0.0;
+                    self.target_pan_x = 0.0;
+                    self.target_pan_y = 0.0;
+                    self.win_zoom_center = (
+                        new_x as f64 + win_w as f64 * 0.5,
+                        new_y as f64 + win_h as f64 * 0.5,
+                    );
+                    self.target_win_zoom_center = self.win_zoom_center;
+                    self.redraw_with_sync(0);
+                    return;
+                }
+            }
+
+            if self.is_maximized {
+                let fit = (work_w as f64 / iw.max(1) as f64).min(work_h as f64 / ih.max(1) as f64);
+                self.zoom = fit;
+                self.target_zoom = fit;
+                self.pan_x = 0.0;
+                self.pan_y = 0.0;
+                self.target_pan_x = 0.0;
+                self.target_pan_y = 0.0;
+                self.win_zoom_center = (
+                    (work.left + work.right) as f64 * 0.5,
+                    (work.top + work.bottom) as f64 * 0.5,
+                );
+                self.target_win_zoom_center = self.win_zoom_center;
+                return;
+            }
+
+            let (win_w, win_h, fit_zoom) = compute_autofit_window_size(iw, ih, work_w, work_h);
+            let new_x = (ref_cx - win_w / 2).clamp(work.left, (work.right - win_w).max(work.left));
+            let new_y = if let Some(anchor_b) = self.dock_switch_anchor_bottom {
+                (anchor_b - win_h).clamp(work.top, (work.bottom - win_h).max(work.top))
+            } else {
+                (ref_cy - win_h / 2).clamp(work.top, (work.bottom - win_h).max(work.top))
+            };
+            self.zoom = fit_zoom;
+            self.target_zoom = fit_zoom;
+            self.pan_x = 0.0;
+            self.pan_y = 0.0;
+            self.target_pan_x = 0.0;
+            self.target_pan_y = 0.0;
+            self.win_zoom_center = (
+                new_x as f64 + win_w as f64 * 0.5,
+                new_y as f64 + win_h as f64 * 0.5,
+            );
+            self.target_win_zoom_center = self.win_zoom_center;
             return;
         }
 
@@ -1680,13 +2033,22 @@ impl ViewerApp {
         if self.current_image.is_none() {
             return;
         }
-        let mut wr = RECT::default();
-        unsafe {
-            let _ = GetWindowRect(self.hwnd, &mut wr);
-        }
+        let wr = if self.is_stage_mode() {
+            self.virtual_image_screen_rect()
+        } else {
+            let mut r = RECT::default();
+            unsafe {
+                let _ = GetWindowRect(self.hwnd, &mut r);
+            }
+            r
+        };
         let cx = (wr.left + wr.right) / 2;
         let (iw, ih) = self.effective_image_dims();
-        let work = get_window_monitor_work_rect(self.hwnd);
+        let work = if self.is_stage_mode() {
+            self.stage_rect
+        } else {
+            get_window_monitor_work_rect(self.hwnd)
+        };
         let work_h = (work.bottom - work.top).max(128) as f64;
         // For ultra-long vertical strips (e.g. 960x9600), zooming in via "原分辨率"/hotkey from autofit
         // anchors at the very top edge (`0px`) so the top of the long image is immediately visible!
@@ -1727,6 +2089,89 @@ impl ViewerApp {
         // Zooming via wheel/hotkey while maximized smoothly exits maximized state so window scales freely (zero black frame!)
         if !self.is_fullscreen && self.is_maximized && self.config.general.resize_window_on_zoom {
             self.is_maximized = false;
+        }
+
+        if self.is_stage_mode() && !self.is_maximized && self.config.general.resize_window_on_zoom {
+            // Stationary DirectComposition Stage Canvas Zoom:
+            // ZERO SetWindowPos, ZERO ResizeBuffers, ZERO SetOffset -> physically 0 zoom flicker!
+            let work = self.stage_rect;
+            let work_w = (work.right - work.left).max(128);
+            let work_h = (work.bottom - work.top).max(128);
+            let work_r = WinRect {
+                left: work.left,
+                top: work.top,
+                right: work.right,
+                bottom: work.bottom,
+            };
+
+            let old_sw = (iw.max(1) as f64 * self.target_zoom).max(1.0);
+            let old_sh = (ih.max(1) as f64 * self.target_zoom).max(1.0);
+            let max_d = MAX_WINDOW_ZOOM_DIM as f64;
+            let ow = old_sw.round().clamp(1.0, max_d) as i32;
+            let oh = old_sh.round().clamp(1.0, max_d) as i32;
+            let min_vx = 80.min(ow).min(work_w);
+            let min_vy = 60.min(oh).min(work_h);
+            let desired_l = self.target_win_zoom_center.0 - old_sw * 0.5;
+            let desired_t = self.target_win_zoom_center.1 - old_sh * 0.5;
+            let (ox, old_px) = if old_sw > max_d {
+                let pref_x = work.left + (work_w - ow) / 2;
+                decompose_oversized_axis(
+                    desired_l,
+                    old_sw,
+                    ow,
+                    pref_x,
+                    work.left - ow + min_vx,
+                    work.right - min_vx,
+                )
+            } else {
+                (desired_l.round() as i32, 0.0)
+            };
+            let (oy, old_py) = if old_sh > max_d {
+                let pref_y = work.top + (work_h - oh) / 2;
+                decompose_oversized_axis(
+                    desired_t,
+                    old_sh,
+                    oh,
+                    pref_y,
+                    work.top - oh + min_vy,
+                    work.bottom - min_vy,
+                )
+            } else {
+                (desired_t.round() as i32, 0.0)
+            };
+            let old_win = WinRect {
+                left: ox,
+                top: oy,
+                right: ox + ow,
+                bottom: oy + oh,
+            };
+
+            let (new_rc, new_zoom, new_px, new_py) = compute_window_zoom_rect(
+                iw,
+                ih,
+                self.target_zoom,
+                desired_zoom,
+                old_win,
+                old_px,
+                old_py,
+                screen_x,
+                screen_y,
+                work_r,
+            );
+            self.show_zoom_toast(new_zoom);
+            self.target_zoom = new_zoom;
+            self.target_win_zoom_center = (
+                (new_rc.left + new_rc.right) as f64 * 0.5 + new_px,
+                (new_rc.top + new_rc.bottom) as f64 * 0.5 + new_py,
+            );
+            self.pan_x = 0.0;
+            self.pan_y = 0.0;
+            self.target_pan_x = 0.0;
+            self.target_pan_y = 0.0;
+            self.win_zoom_anim = true;
+            self.maybe_schedule_svg_reraster();
+            self.needs_redraw = true;
+            return;
         }
 
         if !self.is_fullscreen && !self.is_maximized && self.config.general.resize_window_on_zoom {
@@ -1925,10 +2370,15 @@ impl ViewerApp {
 
     fn snapshot_pre_fs_state(&mut self) {
         self.settle_zoom_envelope_now();
-        let mut cur = RECT::default();
-        unsafe {
-            let _ = GetWindowRect(self.hwnd, &mut cur);
-        }
+        let cur = if self.is_stage_mode() {
+            self.virtual_image_screen_rect()
+        } else {
+            let mut r = RECT::default();
+            unsafe {
+                let _ = GetWindowRect(self.hwnd, &mut r);
+            }
+            r
+        };
         self.pre_fs_rect = cur;
         self.pre_fs_zoom = self.target_zoom;
         self.pre_fs_pan_x = self.target_pan_x;
@@ -1972,6 +2422,43 @@ impl ViewerApp {
             self.client_h = rh;
             self.set_window_pos_guarded(Some(z_after), rx, ry, rw, rh, SWP_FRAMECHANGED);
             let _ = self.renderer.resize(rw as u32, rh as u32);
+            return;
+        }
+
+        if self.is_stage_mode() {
+            self.stage_rect = work;
+            self.client_w = work_w;
+            self.client_h = work_h;
+            self.set_window_pos_guarded(Some(z_after), work.left, work.top, work_w, work_h, SWP_FRAMECHANGED);
+            let _ = self.renderer.resize(work_w as u32, work_h as u32);
+            let r = self.pre_fs_rect;
+            let rw = r.right - r.left;
+            let rh = r.bottom - r.top;
+            let same_img = self.current_img_ptr() == self.pre_fs_img_ptr && self.pre_fs_img_ptr != 0;
+            if same_img && rw >= 120 && rh >= 80 && self.pre_fs_zoom > 0.01 {
+                let min_vx = 80.min(rw).min(work_w);
+                let min_vy = 60.min(rh).min(work_h);
+                let rx = r.left.clamp(work.left - rw + min_vx, work.right - min_vx);
+                let ry = r.top.clamp(work.top - rh + min_vy, work.bottom - min_vy);
+                self.zoom = self.pre_fs_zoom;
+                self.target_zoom = self.pre_fs_zoom;
+                self.pan_x = 0.0;
+                self.pan_y = 0.0;
+                self.target_pan_x = 0.0;
+                self.target_pan_y = 0.0;
+                self.win_zoom_center = (
+                    rx as f64 + rw as f64 * 0.5,
+                    ry as f64 + rh as f64 * 0.5,
+                );
+                self.target_win_zoom_center = self.win_zoom_center;
+            } else {
+                self.win_zoom_center = (
+                    (work.left + work.right) as f64 * 0.5,
+                    (work.top + work.bottom) as f64 * 0.5,
+                );
+                self.target_win_zoom_center = self.win_zoom_center;
+                self.refit_window_to_image();
+            }
             return;
         }
 
@@ -2026,6 +2513,7 @@ impl ViewerApp {
             let mh = (mon.bottom - mon.top).max(240);
             self.is_fullscreen = true;
             self.is_maximized = false;
+            self.clear_stage_hit_region();
             self.client_w = mw;
             self.client_h = mh;
             unsafe {
@@ -2064,11 +2552,29 @@ impl ViewerApp {
         }
         if !self.is_maximized {
             self.snapshot_pre_fs_state();
-            let work = get_window_monitor_work_rect(self.hwnd);
+            let work = if self.is_stage_mode() {
+                self.stage_rect
+            } else {
+                get_window_monitor_work_rect(self.hwnd)
+            };
             let ww = (work.right - work.left).max(320);
             let wh = (work.bottom - work.top).max(240);
             self.is_maximized = true;
-            if self.current_image.is_some() {
+            if self.is_stage_mode() {
+                let (iw, ih) = self.effective_image_dims();
+                let fit = (ww as f64 / iw.max(1) as f64).min(wh as f64 / ih.max(1) as f64);
+                self.zoom = fit;
+                self.target_zoom = fit;
+                self.pan_x = 0.0;
+                self.pan_y = 0.0;
+                self.target_pan_x = 0.0;
+                self.target_pan_y = 0.0;
+                self.win_zoom_center = (
+                    (work.left + work.right) as f64 * 0.5,
+                    (work.top + work.bottom) as f64 * 0.5,
+                );
+                self.target_win_zoom_center = self.win_zoom_center;
+            } else if self.current_image.is_some() {
                 // Aspect-locked max inside work area -> ZERO black bars!
                 let (iw, ih) = self.effective_image_dims();
                 let fit = (ww as f64 / iw.max(1) as f64).min(wh as f64 / ih.max(1) as f64);
@@ -2102,6 +2608,16 @@ impl ViewerApp {
     fn center_window_on_monitor(&mut self) {
         self.settle_zoom_envelope_now();
         if self.is_fullscreen || self.is_maximized {
+            return;
+        }
+        if self.is_stage_mode() {
+            let work = self.stage_rect;
+            self.win_zoom_center = (
+                (work.left + work.right) as f64 * 0.5,
+                (work.top + work.bottom) as f64 * 0.5,
+            );
+            self.target_win_zoom_center = self.win_zoom_center;
+            self.redraw();
             return;
         }
         let work = get_window_monitor_work_rect(self.hwnd);
@@ -2179,6 +2695,8 @@ impl ViewerApp {
             start_win_y: wr.top,
             start_pan_x: self.pan_x,
             start_pan_y: self.pan_y,
+            start_center: self.win_zoom_center,
+            start_bounds: [0.0; 4],
         };
         self.last_lbtn_was_drag = true;
     }
@@ -2331,7 +2849,43 @@ impl ViewerApp {
     fn visible_client_rect(&self) -> [f32; 4] {
         let cw = self.client_w.max(1) as f32;
         let ch = self.client_h.max(1) as f32;
-        if self.is_fullscreen || self.prefs.is_some() {
+        if self.is_fullscreen {
+            return [0.0, 0.0, cw, ch];
+        }
+        if self.is_stage_mode() {
+            let [ql, qt, qr, qb] = self.virtual_image_client_bounds();
+            let sw = (qr - ql).max(1.0);
+            let sh = (qb - qt).max(1.0);
+            let s = self.dpi_scale();
+            let (l, r) = if sw <= cw {
+                (ql, qr)
+            } else {
+                let mut vl = ql.clamp(0.0, cw);
+                let mut vr = qr.clamp(0.0, cw);
+                let min_span = (260.0 * s).min(cw);
+                if vr - vl < min_span {
+                    let mid = (vl + vr) * 0.5;
+                    vl = (mid - min_span * 0.5).clamp(0.0, (cw - min_span).max(0.0));
+                    vr = (vl + min_span).min(cw);
+                }
+                (vl, vr)
+            };
+            let (t, b) = if sh <= ch {
+                (qt, qb)
+            } else {
+                let mut vt = qt.clamp(0.0, ch);
+                let mut vb = qb.clamp(0.0, ch);
+                let min_span = (180.0 * s).min(ch);
+                if vb - vt < min_span {
+                    let mid = (vt + vb) * 0.5;
+                    vt = (mid - min_span * 0.5).clamp(0.0, (ch - min_span).max(0.0));
+                    vb = (vt + min_span).min(ch);
+                }
+                (vt, vb)
+            };
+            return [l, t, r, b];
+        }
+        if self.prefs.is_some() {
             return [0.0, 0.0, cw, ch];
         }
         if self.zoom_envelope_active {
@@ -2471,6 +3025,7 @@ impl ViewerApp {
             hit_springs: &self.hit_spring_snapshot,
             hover_x: self.hover_x,
             playlist_names: &self.playlist_names,
+            thumb_aspects: &self.thumb_aspects,
             playlist_scroll_pos: self.playlist_scroll_spring.val,
             dock_scroll_pos: self.dock_scroll_pos,
             dock_mag_amt: self.dock_mag_spring.val.clamp(0.0, 1.0),
@@ -2491,7 +3046,7 @@ impl ViewerApp {
         }
     }
 
-    fn update_osc_hover_zones(&mut self, cy: f32) -> bool {
+    fn update_osc_hover_zones(&mut self, cx: f32, cy: f32) -> bool {
         let prev_top = self.top_osc_visible;
         let prev_bot = self.bot_osc_visible;
         if self.current_image.is_none() {
@@ -2501,25 +3056,29 @@ impl ViewerApp {
             self.set_top_osc_visible(false);
             self.set_bot_osc_visible(true);
         } else {
-            let [_, vt, _, vb] = self.visible_client_rect();
+            let [vl, vt, vr, vb] = self.visible_client_rect();
             let vh = (vb - vt).max(1.0);
             let s = self.dpi_scale();
+            let in_x = cx >= vl - 4.0 * s && cx <= vr + 4.0 * s;
             let has_dock = self.library.as_ref().map(|l| l.len() > 1).unwrap_or(false);
             let top_zone = (52.0 * s).min(vh * 0.34);
-            let bot_entry = (82.0 * s).min(vh * 0.38);
+            let bot_entry = (78.0 * s).min(vh * 0.36);
             let bot_stay = if has_dock {
-                (176.0 * s).min(vh * 0.56)
+                (160.0 * s).min(vh * 0.54)
             } else {
-                (82.0 * s).min(vh * 0.38)
+                (78.0 * s).min(vh * 0.36)
             };
             let bot_zone = if self.bot_osc_visible { bot_stay } else { bot_entry };
             let (want_top, want_bot) = match self.config.general.auto_hide_osc {
                 AutoHideMode::EdgeOnly => {
-                    let in_top = cy >= vt && cy <= vt + top_zone && (top_zone + bot_entry <= vh || cy < vt + vh * 0.5);
-                    let in_bot = !in_top && cy <= vb && cy >= vb - bot_zone;
+                    let in_top = in_x
+                        && cy >= vt
+                        && cy <= vt + top_zone
+                        && (top_zone + bot_entry <= vh || cy < vt + vh * 0.5);
+                    let in_bot = in_x && !in_top && cy <= vb && cy >= vb - bot_zone;
                     (in_top, in_bot)
                 }
-                AutoHideMode::MoveShow => (true, true),
+                AutoHideMode::MoveShow => (in_x, in_x),
                 AutoHideMode::AlwaysHidden => (false, false),
             };
             self.set_top_osc_visible(want_top);
@@ -2537,6 +3096,7 @@ impl ViewerApp {
     }
 
     fn redraw_with_sync_waitable(&mut self, sync_interval: u32, wait_consumed: bool) {
+        self.sync_stage_hit_region();
         self.hit_spring_snapshot.clear();
         for &(h, ref sp) in &self.hit_springs {
             self.hit_spring_snapshot.push((h, sp.hover.val, sp.press.val));
@@ -2550,7 +3110,17 @@ impl ViewerApp {
         let pan_x = self.pan_x;
         let pan_y = self.pan_y;
         let vis_rect = self.visible_client_rect();
-        let quad_center_override = if self.zoom_envelope_active {
+        let stage_mode = self.is_stage_mode();
+        let is_zoom_animating = self.win_zoom_anim
+            || (self.target_zoom - self.zoom).abs() > 1e-4
+            || (self.target_win_zoom_center.0 - self.win_zoom_center.0).abs() > 0.35
+            || (self.target_win_zoom_center.1 - self.win_zoom_center.1).abs() > 0.35;
+        let quad_center_override = if stage_mode {
+            Some((
+                (self.win_zoom_center.0 - self.stage_rect.left as f64) as f32,
+                (self.win_zoom_center.1 - self.stage_rect.top as f64) as f32,
+            ))
+        } else if self.zoom_envelope_active {
             Some(self.live_envelope_quad_center())
         } else {
             None
@@ -2577,6 +3147,62 @@ impl ViewerApp {
             ),
             None => (0, 0, 0, "Zero（零）"),
         };
+        if self.bot_osc_spring.val > 0.004 && item_count > 1 {
+            if let Some(ref lib) = self.library {
+                let probe_osc = OscViewData {
+                    vis_rect,
+                    dpi_scale: self.dpi_scale(),
+                    ui_theme: self.config.general.ui_theme,
+                    glass_optics: self.config.general.glass_optics(),
+                    backdrop_is_light,
+                    card_is_dark,
+                    accent_rgb,
+                    accent_fg_dark,
+                    has_image: self.current_image.is_some(),
+                    top_alpha: self.top_osc_spring.val.clamp(0.0, 1.0),
+                    top_slide: self.top_osc_spring.val,
+                    bot_alpha: self.bot_osc_spring.val.clamp(0.0, 1.0),
+                    bot_slide: self.bot_osc_spring.val,
+                    welcome_enter: self.welcome_enter.val,
+                    playlist_visible: self.playlist_visible,
+                    playlist_anim: self.playlist_spring.val,
+                    osd_anim: self.osd_spring.val,
+                    is_fullscreen: self.is_fullscreen,
+                    is_maximized: self.is_maximized,
+                    always_on_top: self.always_on_top,
+                    show_osd: self.show_osd,
+                    is_animated,
+                    anim_playing: self.anim_playing,
+                    filename,
+                    format_badge,
+                    img_w,
+                    img_h,
+                    zoom: self.zoom,
+                    library_id,
+                    item_index,
+                    item_count,
+                    frame_index: self.current_frame_idx,
+                    frame_count,
+                    hover_hit: self.hover_hit,
+                    pressed_hit: self.pressed_hit,
+                    hit_springs: &self.hit_spring_snapshot,
+                    hover_x: self.hover_x,
+                    playlist_names: &self.playlist_names,
+                    thumb_aspects: &self.thumb_aspects,
+                    playlist_scroll_pos: self.playlist_scroll_spring.val,
+                    dock_scroll_pos: self.dock_scroll_pos,
+                    dock_mag_amt: self.dock_mag_spring.val.clamp(0.0, 1.0),
+                    dock_hover_u: self.dock_hover_u,
+                };
+                if let Some((f_idx, l_idx)) = dock_visible_index_range(&probe_osc) {
+                    if self.thumb_aspects.len() != item_count {
+                        self.thumb_aspects.resize(item_count, 1.33);
+                    }
+                    self.renderer
+                        .sync_visible_thumb_bitmaps(lib, f_idx, l_idx, &mut self.thumb_aspects);
+                }
+            }
+        }
         let osc = OscViewData {
             vis_rect,
             dpi_scale: self.dpi_scale(),
@@ -2616,18 +3242,12 @@ impl ViewerApp {
             hit_springs: &self.hit_spring_snapshot,
             hover_x: self.hover_x,
             playlist_names: &self.playlist_names,
+            thumb_aspects: &self.thumb_aspects,
             playlist_scroll_pos: self.playlist_scroll_spring.val,
             dock_scroll_pos: self.dock_scroll_pos,
             dock_mag_amt: self.dock_mag_spring.val.clamp(0.0, 1.0),
             dock_hover_u: self.dock_hover_u,
         };
-        if osc.bot_alpha > 0.004 && item_count > 1 {
-            if let (Some(ref lib), Some((f_idx, l_idx))) =
-                (&self.library, dock_visible_index_range(&osc))
-            {
-                self.renderer.sync_visible_thumb_bitmaps(lib, f_idx, l_idx);
-            }
-        }
         let corner_radius = if self.current_image.is_some() || self.is_fullscreen || self.is_maximized {
             0.0
         } else {
@@ -2643,6 +3263,8 @@ impl ViewerApp {
             accent_rgb,
             accent_fg_dark,
             quad_center_override,
+            is_stage_mode: stage_mode,
+            is_zoom_animating,
             zoom_toast,
             corner_radius_px: corner_radius,
             window_opacity: win_opacity,
@@ -2758,6 +3380,10 @@ impl ViewerApp {
             self.redraw();
             return;
         }
+        if self.is_stage_mode() {
+            self.redraw();
+            return;
+        }
         let (iw, ih) = self.effective_image_dims();
         let tight_w = ((iw.max(1) as f64 * self.zoom).round() as i32).clamp(1, MAX_WINDOW_ZOOM_DIM);
         let tight_h = ((ih.max(1) as f64 * self.zoom).round() as i32).clamp(1, MAX_WINDOW_ZOOM_DIM);
@@ -2809,6 +3435,7 @@ impl ViewerApp {
             if let Ok(img) = lib.load_current() {
                 let init_u = lib.current_index() as f32 + 0.5;
                 self.playlist_names = lib.all_display_names();
+                self.thumb_aspects = vec![1.33; self.playlist_names.len()];
                 self.playlist_scroll = 0;
                 self.playlist_scroll_spring.snap(0.0);
                 self.dock_scroll_pos = init_u;
@@ -2836,7 +3463,9 @@ impl ViewerApp {
         self.saved_cfg_before_prefs = None;
         self.library = None;
         self.playlist_names.clear();
+        self.thumb_aspects.clear();
         self.current_image = None;
+        self.clear_stage_hit_region();
         self.renderer.current_grid = None;
         self.dock_scroll_vel = 0.0;
         self.dock_scroll_target = None;
@@ -2889,6 +3518,8 @@ impl ViewerApp {
                 if lib.len() > 0 && old_sort != self.config.general.sort_order {
                     lib.set_sort_order(self.config.general.sort_order);
                     self.playlist_names = lib.all_display_names();
+                    self.thumb_aspects = vec![1.33; self.playlist_names.len()];
+                    self.renderer.clear_thumb_bitmaps();
                 }
             }
             if need_reload_img {
@@ -2915,27 +3546,32 @@ impl ViewerApp {
         let s = self.dpi_scale();
         let min_w = (PREFS_PANEL_W * s).round() as i32;
         let min_h = (PREFS_PANEL_H * s).round() as i32;
-        if !self.is_fullscreen && !self.is_maximized && (self.client_w < min_w || self.client_h < min_h) {
-            let mut cur = RECT::default();
-            unsafe {
-                let _ = GetWindowRect(self.hwnd, &mut cur);
+        let stage_anchor = if self.is_stage_mode() {
+            Some(self.visible_client_rect())
+        } else {
+            if !self.is_fullscreen && !self.is_maximized && (self.client_w < min_w || self.client_h < min_h) {
+                let mut cur = RECT::default();
+                unsafe {
+                    let _ = GetWindowRect(self.hwnd, &mut cur);
+                }
+                self.pre_prefs_rect = Some(cur);
+                let work = get_window_monitor_work_rect(self.hwnd);
+                let work_w = (work.right - work.left).max(320);
+                let work_h = (work.bottom - work.top).max(240);
+                let ew = self.client_w.max(min_w).min(work_w);
+                let eh = self.client_h.max(min_h).min(work_h);
+                let cx = (cur.left + cur.right) / 2;
+                let cy = (cur.top + cur.bottom) / 2;
+                let ex = (cx - ew / 2).clamp(work.left, (work.right - ew).max(work.left));
+                let ey = (cy - eh / 2).clamp(work.top, (work.bottom - eh).max(work.top));
+                self.client_w = ew;
+                self.client_h = eh;
+                self.set_window_pos_guarded(None, ex, ey, ew, eh, SWP_NOZORDER | SWP_NOACTIVATE);
+                let _ = self.renderer.resize(ew as u32, eh as u32);
             }
-            self.pre_prefs_rect = Some(cur);
-            let work = get_window_monitor_work_rect(self.hwnd);
-            let work_w = (work.right - work.left).max(320);
-            let work_h = (work.bottom - work.top).max(240);
-            let ew = self.client_w.max(min_w).min(work_w);
-            let eh = self.client_h.max(min_h).min(work_h);
-            let cx = (cur.left + cur.right) / 2;
-            let cy = (cur.top + cur.bottom) / 2;
-            let ex = (cx - ew / 2).clamp(work.left, (work.right - ew).max(work.left));
-            let ey = (cy - eh / 2).clamp(work.top, (work.bottom - eh).max(work.top));
-            self.client_w = ew;
-            self.client_h = eh;
-            self.set_window_pos_guarded(None, ex, ey, ew, eh, SWP_NOZORDER | SWP_NOACTIVATE);
-            let _ = self.renderer.resize(ew as u32, eh as u32);
-        }
-        let prefs = EmbeddedPrefs::new(
+            None
+        };
+        let mut prefs = EmbeddedPrefs::new(
             self.hwnd,
             &self.exe_dir,
             &self.config,
@@ -2945,6 +3581,9 @@ impl ViewerApp {
             self.client_w as f32,
             self.client_h as f32,
         );
+        if stage_anchor.is_some() {
+            prefs.set_anchor_rect(stage_anchor);
+        }
         self.prefs = Some(prefs);
         self.needs_redraw = true;
         self.redraw();
@@ -3237,6 +3876,8 @@ impl ViewerApp {
                 if let Some(ref mut lib) = self.library {
                     lib.set_sort_order(so);
                     self.playlist_names = lib.all_display_names();
+                    self.thumb_aspects = vec![1.33; self.playlist_names.len()];
+                    self.renderer.clear_thumb_bitmaps();
                     self.update_window_title();
                 }
                 self.redraw();
@@ -3368,18 +4009,30 @@ impl ViewerApp {
             | OscHit::PlaylistHeader
             | OscHit::PlaylistScrollbar(_) => false,
             OscHit::ThumbDockItem(idx) => {
-                if let Some(ref mut lib) = self.library {
-                    if idx != lib.current_index() {
-                        if !self.is_fullscreen && !self.is_maximized {
+                let need_switch = self
+                    .library
+                    .as_ref()
+                    .map(|l| idx != l.current_index())
+                    .unwrap_or(false);
+                if need_switch {
+                    if !self.is_fullscreen && !self.is_maximized {
+                        let bottom_y = if self.is_stage_mode() {
+                            self.stage_rect.top + self.visible_client_rect()[3].round() as i32
+                        } else {
                             let mut wr = RECT::default();
                             unsafe {
                                 let _ = GetWindowRect(self.hwnd, &mut wr);
                             }
-                            self.dock_switch_anchor_bottom = Some(wr.bottom);
-                        }
-                        if let Ok(img) = lib.jump_to(idx) {
-                            self.apply_loaded_image(img);
-                        }
+                            wr.bottom
+                        };
+                        self.dock_switch_anchor_bottom = Some(bottom_y);
+                    }
+                    let img_opt = self
+                        .library
+                        .as_mut()
+                        .and_then(|lib| lib.jump_to(idx).ok());
+                    if let Some(img) = img_opt {
+                        self.apply_loaded_image(img);
                     }
                 }
                 true
@@ -3618,10 +4271,10 @@ pub fn run_viewer_with_opts(
         let app_ptr = Box::into_raw(app);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, app_ptr as isize);
 
-        // High-refresh uncapped animation loop:
-        // - During active UI / macOS Dock / zoom motion (`has_fast_motion()`): runs 100% UNCAPPED
-        //   (`sync_interval = 0`, zero VBlank sleep, zero frame cap) with microsecond `dt` precision!
-        // - During passive welcome dynamic wallpaper only: paces gently via DXGI waitable handle.
+        // Hardware-paced native high-refresh animation loop (60/120/144/165/240/360/540 Hz):
+        // - Always waits on DXGI `frame_wait_handle` (`SetMaximumFrameLatency(1)`) via `MsgWaitForMultipleObjectsEx`
+        //   with ZERO artificial sleep and `Present(1, 0)` -> runs at 100% native monitor refresh rate with
+        //   1-frame input-to-photon latency and ZERO `DXGI_ERROR_WAS_STILL_DRAWING` transparent buffer wipes!
         // - Whenever static / idle / minimized: blocks in `GetMessageW` at 0.00% CPU & 0.00% GPU!
         let mut msg = MSG::default();
         let mut last_tick = Instant::now();
@@ -3640,13 +4293,9 @@ pub fn run_viewer_with_opts(
                 }
             }
 
-            let (animate, fast_motion) = {
+            let animate = {
                 let cur_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ViewerApp;
-                if !cur_ptr.is_null() && !IsIconic(hwnd).as_bool() {
-                    ((*cur_ptr).is_animating(), (*cur_ptr).has_fast_motion())
-                } else {
-                    (false, false)
-                }
+                !cur_ptr.is_null() && !IsIconic(hwnd).as_bool() && (*cur_ptr).is_animating()
             };
 
             if animate {
@@ -3662,69 +4311,54 @@ pub fn run_viewer_with_opts(
                     break;
                 }
 
-                if fast_motion {
-                    // Uncapped ultra-smooth mode (macOS Dock magnification, inertia scroll, zoom, springs)
+                let wait_h = {
                     let cur_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ViewerApp;
                     if !cur_ptr.is_null() && (*cur_ptr).is_animating() && !IsIconic(hwnd).as_bool() {
-                        let now = Instant::now();
-                        let dt = now.duration_since(last_tick).as_secs_f32().clamp(0.00005, 0.05);
-                        last_tick = now;
-                        (*cur_ptr).needs_redraw = false;
-                        (*cur_ptr).step_animations(dt);
-                        (*cur_ptr).redraw_with_sync_waitable(0, true);
+                        (*cur_ptr).renderer.frame_wait_handle()
+                    } else {
+                        None
                     }
-                } else {
-                    // Passive idle dynamic wallpaper: smooth hardware VSync wait without blocking input
-                    let wait_h = {
-                        let cur_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ViewerApp;
-                        if !cur_ptr.is_null() && (*cur_ptr).is_animating() && !IsIconic(hwnd).as_bool() {
-                            (*cur_ptr).renderer.frame_wait_handle()
-                        } else {
-                            None
-                        }
-                    };
-                    let mut wait_consumed = false;
-                    if let Some(wh) = wait_h {
-                        let handles = [wh];
-                        let res = MsgWaitForMultipleObjectsEx(
-                            Some(&handles),
-                            16,
-                            QS_ALLINPUT,
-                            MWMO_INPUTAVAILABLE,
-                        );
-                        if res == WAIT_OBJECT_0 {
-                            wait_consumed = true;
-                        }
-                        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                            if msg.message == windows::Win32::UI::WindowsAndMessaging::WM_QUIT {
-                                running = false;
-                                break;
-                            }
-                            let _ = TranslateMessage(&msg);
-                            DispatchMessageW(&msg);
-                        }
-                        if !running {
+                };
+                let mut wait_consumed = false;
+                if let Some(wh) = wait_h {
+                    let handles = [wh];
+                    let res = MsgWaitForMultipleObjectsEx(
+                        Some(&handles),
+                        16,
+                        QS_ALLINPUT,
+                        MWMO_INPUTAVAILABLE,
+                    );
+                    if res == WAIT_OBJECT_0 {
+                        wait_consumed = true;
+                    }
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        if msg.message == windows::Win32::UI::WindowsAndMessaging::WM_QUIT {
+                            running = false;
                             break;
                         }
-                        if !wait_consumed && res.0 == WAIT_OBJECT_0.0 + 1 {
-                            if WaitForSingleObject(wh, 0) == WAIT_OBJECT_0 {
-                                wait_consumed = true;
-                            } else {
-                                continue;
-                            }
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                    if !running {
+                        break;
+                    }
+                    if !wait_consumed && res.0 == WAIT_OBJECT_0.0 + 1 {
+                        if WaitForSingleObject(wh, 0) == WAIT_OBJECT_0 {
+                            wait_consumed = true;
+                        } else {
+                            continue;
                         }
                     }
+                }
 
-                    let cur_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ViewerApp;
-                    if !cur_ptr.is_null() && (*cur_ptr).is_animating() && !IsIconic(hwnd).as_bool() {
-                        let now = Instant::now();
-                        let dt = now.duration_since(last_tick).as_secs_f32().clamp(0.00005, 0.05);
-                        last_tick = now;
-                        (*cur_ptr).needs_redraw = false;
-                        (*cur_ptr).step_animations(dt);
-                        let si = if (*cur_ptr).has_fast_motion() { 0 } else { 1 };
-                        (*cur_ptr).redraw_with_sync_waitable(si, wait_consumed || si == 0);
-                    }
+                let cur_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ViewerApp;
+                if !cur_ptr.is_null() && (*cur_ptr).is_animating() && !IsIconic(hwnd).as_bool() {
+                    let now = Instant::now();
+                    let dt = now.duration_since(last_tick).as_secs_f32().clamp(0.00005, 0.05);
+                    last_tick = now;
+                    (*cur_ptr).needs_redraw = false;
+                    (*cur_ptr).step_animations(dt);
+                    (*cur_ptr).redraw_with_sync_waitable(1, wait_consumed);
                 }
             } else {
                 if !GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -3765,6 +4399,9 @@ unsafe extern "system" fn wnd_proc(
         WM_NCHITTEST => {
             if !ptr.is_null() {
                 let app = &*ptr;
+                if app.is_stage_mode() {
+                    return LRESULT(HTCLIENT as isize);
+                }
                 if !app.is_fullscreen && !app.is_maximized {
                     let sx = (lparam.0 & 0xFFFF) as i16 as i32;
                     let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
@@ -3789,6 +4426,38 @@ unsafe extern "system" fn wnd_proc(
                 }
             }
             return LRESULT(HTCLIENT as isize);
+        }
+        WM_SETCURSOR => {
+            if !ptr.is_null() && (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
+                let app = &*ptr;
+                if app.is_stage_mode() {
+                    let edge_opt = match app.drag.mode {
+                        DragMode::EdgeResize(e) => Some(e),
+                        _ => app.hit_virtual_resize_edge(app.hover_x, app.hover_y),
+                    };
+                    let cur_id = match edge_opt {
+                        Some(ResizeEdge::TopLeft | ResizeEdge::BottomRight) => IDC_SIZENWSE,
+                        Some(ResizeEdge::TopRight | ResizeEdge::BottomLeft) => IDC_SIZENESW,
+                        Some(ResizeEdge::Left | ResizeEdge::Right) => IDC_SIZEWE,
+                        Some(ResizeEdge::Top | ResizeEdge::Bottom) => IDC_SIZENS,
+                        None => IDC_ARROW,
+                    };
+                    if let Ok(hc) = LoadCursorW(None, cur_id) {
+                        let _ = SetCursor(hc);
+                        return LRESULT(1);
+                    }
+                }
+            }
+        }
+        WM_DISPLAYCHANGE | WM_DPICHANGED => {
+            if !ptr.is_null() {
+                let app = &mut *ptr;
+                if app.is_stage_mode() {
+                    let work = get_window_monitor_work_rect(hwnd);
+                    app.ensure_stage_on_work_rect(work);
+                    app.needs_redraw = true;
+                }
+            }
         }
         WM_GETMINMAXINFO => {
             if !ptr.is_null() {
@@ -4059,6 +4728,30 @@ unsafe extern "system" fn wnd_proc(
                     return LRESULT(0);
                 }
 
+                if app.is_stage_mode() {
+                    if let Some(edge) = app.hit_virtual_resize_edge(cx, cy) {
+                        let sx = app.stage_rect.left + cx.round() as i32;
+                        let sy = app.stage_rect.top + cy.round() as i32;
+                        app.win_zoom_anim = false;
+                        app.zoom = app.target_zoom;
+                        app.win_zoom_center = app.target_win_zoom_center;
+                        app.drag = MouseDragState {
+                            mode: DragMode::EdgeResize(edge),
+                            start_screen_x: sx,
+                            start_screen_y: sy,
+                            start_win_x: app.stage_rect.left,
+                            start_win_y: app.stage_rect.top,
+                            start_pan_x: 0.0,
+                            start_pan_y: 0.0,
+                            start_center: app.win_zoom_center,
+                            start_bounds: app.virtual_image_screen_bounds(app.zoom, app.win_zoom_center),
+                        };
+                        app.last_lbtn_was_drag = true;
+                        SetCapture(hwnd);
+                        return LRESULT(0);
+                    }
+                }
+
                 let mut wr = RECT::default();
                 let _ = GetWindowRect(hwnd, &mut wr);
                 let sx = wr.left + cx.round() as i32;
@@ -4071,6 +4764,8 @@ unsafe extern "system" fn wnd_proc(
                     start_win_y: wr.top,
                     start_pan_x: app.pan_x,
                     start_pan_y: app.pan_y,
+                    start_center: app.win_zoom_center,
+                    start_bounds: [0.0; 4],
                 };
                 SetCapture(hwnd);
             }
@@ -4133,8 +4828,86 @@ unsafe extern "system" fn wnd_proc(
                             app.drag.mode = DragMode::CanvasPan;
                         } else {
                             app.settle_zoom_envelope_now();
+                            app.win_zoom_anim = false;
+                            app.zoom = app.target_zoom;
+                            app.win_zoom_center = app.target_win_zoom_center;
+                            app.drag.start_center = app.win_zoom_center;
                             app.drag.mode = DragMode::WindowDrag;
                         }
+                    }
+
+                    if let DragMode::EdgeResize(edge) = app.drag.mode {
+                        let [sl, st, sr, sb] = app.drag.start_bounds;
+                        let s = app.dpi_scale() as f64;
+                        let min_w = 120.0 * s;
+                        let min_h = 80.0 * s;
+                        let (iw, ih) = app.effective_image_dims();
+                        let iw_f = iw.max(1) as f64;
+                        let ih_f = ih.max(1) as f64;
+                        let ratio = iw_f / ih_f;
+
+                        let mut nl = sl;
+                        let mut nt = st;
+                        let mut nr = sr;
+                        let mut nb = sb;
+                        match edge {
+                            ResizeEdge::Left => nl = (sl + dx as f64).min(sr - min_w),
+                            ResizeEdge::Right => nr = (sr + dx as f64).max(sl + min_w),
+                            ResizeEdge::Top => nt = (st + dy as f64).min(sb - min_h),
+                            ResizeEdge::Bottom => nb = (sb + dy as f64).max(st + min_h),
+                            ResizeEdge::TopLeft => {
+                                nl = (sl + dx as f64).min(sr - min_w);
+                                nt = (st + dy as f64).min(sb - min_h);
+                            }
+                            ResizeEdge::TopRight => {
+                                nr = (sr + dx as f64).max(sl + min_w);
+                                nt = (st + dy as f64).min(sb - min_h);
+                            }
+                            ResizeEdge::BottomLeft => {
+                                nl = (sl + dx as f64).min(sr - min_w);
+                                nb = (sb + dy as f64).max(st + min_h);
+                            }
+                            ResizeEdge::BottomRight => {
+                                nr = (sr + dx as f64).max(sl + min_w);
+                                nb = (sb + dy as f64).max(st + min_h);
+                            }
+                        }
+
+                        let (new_w, _new_h) = match edge {
+                            ResizeEdge::Left | ResizeEdge::Right => {
+                                let w = (nr - nl).max(min_w);
+                                (w, (w / ratio).max(min_h))
+                            }
+                            ResizeEdge::Top | ResizeEdge::Bottom => {
+                                let h = (nb - nt).max(min_h);
+                                ((h * ratio).max(min_w), h)
+                            }
+                            _ => {
+                                let w = (nr - nl).max(min_w);
+                                let h = (w / ratio).max(min_h);
+                                (h * ratio, h)
+                            }
+                        };
+                        let new_zoom = (new_w / iw_f).clamp(0.02, 32.0);
+                        let fw = iw_f * new_zoom;
+                        let fh = ih_f * new_zoom;
+                        let (fl, ft) = match edge {
+                            ResizeEdge::Left => (sr - fw, (st + sb) * 0.5 - fh * 0.5),
+                            ResizeEdge::Right => (sl, (st + sb) * 0.5 - fh * 0.5),
+                            ResizeEdge::Top => ((sl + sr) * 0.5 - fw * 0.5, sb - fh),
+                            ResizeEdge::Bottom => ((sl + sr) * 0.5 - fw * 0.5, st),
+                            ResizeEdge::TopLeft => (sr - fw, sb - fh),
+                            ResizeEdge::TopRight => (sl, sb - fh),
+                            ResizeEdge::BottomLeft => (sr - fw, st),
+                            ResizeEdge::BottomRight => (sl, st),
+                        };
+                        app.zoom = new_zoom;
+                        app.target_zoom = new_zoom;
+                        app.win_zoom_center = (fl + fw * 0.5, ft + fh * 0.5);
+                        app.target_win_zoom_center = app.win_zoom_center;
+                        app.maybe_schedule_svg_reraster();
+                        app.needs_redraw = true;
+                        return LRESULT(0);
                     }
 
                     if app.drag.mode == DragMode::CanvasPan {
@@ -4145,6 +4918,60 @@ unsafe extern "system" fn wnd_proc(
                         app.target_pan_y = app.pan_y;
                         app.maybe_schedule_svg_reraster();
                         app.needs_redraw = true;
+                    } else if app.drag.mode == DragMode::WindowDrag && app.is_stage_mode() {
+                        // Zero-SetWindowPos GPU window drag inside Stationary Stage Canvas!
+                        let work = get_monitor_work_rect_for_pt(sp.x, sp.y);
+                        let mon = get_monitor_full_rect_for_pt(sp.x, sp.y);
+                        app.ensure_stage_on_work_rect(work);
+
+                        let (iw, ih) = app.effective_image_dims();
+                        let sw = (iw.max(1) as f64 * app.zoom).max(1.0);
+                        let sh = (ih.max(1) as f64 * app.zoom).max(1.0);
+                        let work_w = (work.right - work.left).max(128) as f64;
+                        let work_h = (work.bottom - work.top).max(128) as f64;
+                        let mon_w = (mon.right - mon.left).max(128) as f64;
+                        let span_h = (work.bottom - mon.top).max(128) as f64;
+                        let min_vx = 80.0_f64.min(sw).min(mon_w);
+                        let min_vy = 60.0_f64.min(sh).min(span_h);
+
+                        let mut raw_l = app.drag.start_center.0 - sw * 0.5 + dx as f64;
+                        let mut raw_t = app.drag.start_center.1 - sh * 0.5 + dy as f64;
+
+                        if sw <= work_w
+                            && sh <= work_h
+                            && (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) == 0
+                        {
+                            let snap = (8.0 * app.dpi_scale()).round() as i32;
+                            let sw_i = sw.round() as i32;
+                            let sh_i = sh.round() as i32;
+                            let rl = raw_l.round() as i32;
+                            let rt = raw_t.round() as i32;
+                            let snapped = snap_window_rect(
+                                WinRect { left: rl, top: rt, right: rl + sw_i, bottom: rt + sh_i },
+                                WinRect { left: work.left, top: work.top, right: work.right, bottom: work.bottom },
+                                WinRect { left: mon.left, top: mon.top, right: mon.right, bottom: mon.bottom },
+                                snap,
+                            );
+                            raw_l = snapped.left as f64;
+                            raw_t = snapped.top as f64;
+                        }
+
+                        let min_l = mon.left as f64 - sw + min_vx;
+                        let max_l = (mon.right as f64 - min_vx).max(min_l);
+                        let min_t = mon.top as f64 - sh + min_vy;
+                        let max_t = (work.bottom as f64 - min_vy).max(min_t);
+                        let fl = raw_l.clamp(min_l, max_l);
+                        let ft = raw_t.clamp(min_t, max_t);
+
+                        let new_center = (fl + sw * 0.5, ft + sh * 0.5);
+                        if (new_center.0 - app.win_zoom_center.0).abs() > 0.05
+                            || (new_center.1 - app.win_zoom_center.1).abs() > 0.05
+                        {
+                            app.win_zoom_center = new_center;
+                            app.target_win_zoom_center = new_center;
+                            app.maybe_schedule_svg_reraster();
+                            app.needs_redraw = true;
+                        }
                     } else if app.drag.mode == DragMode::WindowDrag {
                         // Unified overflow-pan + unrestricted window translation:
                         // - Normal images <= 4096px: max_px = max_py = 0 -> 100% direct window move!
@@ -4381,7 +5208,7 @@ unsafe extern "system" fn wnd_proc(
                 }
 
                 // Independent Top / Bottom hover-zone update (strictly mutually exclusive in EdgeOnly!)
-                let osc_vis_changed = app.update_osc_hover_zones(cy);
+                let osc_vis_changed = app.update_osc_hover_zones(cx, cy);
                 let (in_dock_band, new_hover_u, new_hit) = {
                     let osc = app.make_osc_view();
                     let in_band = is_in_thumb_dock_hover_band(&osc, cx, cy);
@@ -4436,7 +5263,7 @@ unsafe extern "system" fn wnd_proc(
         WM_LBUTTONUP => {
             if !ptr.is_null() {
                 let app = &mut *ptr;
-                if app.drag.mode == DragMode::WindowDrag {
+                if matches!(app.drag.mode, DragMode::WindowDrag | DragMode::EdgeResize(_)) {
                     app.last_lbtn_was_drag = true;
                     app.drag.mode = DragMode::None;
                     let _ = ReleaseCapture();
@@ -4576,6 +5403,8 @@ unsafe extern "system" fn wnd_proc(
                         start_win_y: wr.top,
                         start_pan_x: app.pan_x,
                         start_pan_y: app.pan_y,
+                        start_center: app.win_zoom_center,
+                        start_bounds: [0.0; 4],
                     };
                     SetCapture(hwnd);
                     return LRESULT(0);

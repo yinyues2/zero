@@ -383,6 +383,7 @@ pub struct EmbeddedPrefs {
     dpi_scale: f32,
     vp_w: f32,
     vp_h: f32,
+    anchor_rect: Option<[f32; 4]>,
     ox: f32,
     oy: f32,
     pw: f32,
@@ -540,6 +541,7 @@ impl EmbeddedPrefs {
             dpi_scale: s,
             vp_w,
             vp_h,
+            anchor_rect: None,
             ox,
             oy,
             pw,
@@ -629,15 +631,26 @@ impl EmbeddedPrefs {
         }
     }
 
-    pub fn on_viewport_resized(&mut self, vp_w: f32, vp_h: f32, dpi_scale: f32) {
-        let s = dpi_scale.clamp(1.0, 2.5);
-        self.dpi_scale = s;
-        self.vp_w = vp_w.max(1.0);
-        self.vp_h = vp_h.max(1.0);
-        self.pw = (PREFS_PANEL_W * s).min(self.vp_w);
-        self.ph = (PREFS_PANEL_H * s).min(self.vp_h);
-        self.ox = ((self.vp_w - self.pw) * 0.5).max(0.0);
-        self.oy = ((self.vp_h - self.ph) * 0.5).max(0.0);
+    pub fn set_anchor_rect(&mut self, anchor: Option<[f32; 4]>) {
+        self.anchor_rect = anchor;
+        self.recompute_panel_origin();
+    }
+
+    fn recompute_panel_origin(&mut self) {
+        let s = self.dpi_scale;
+        self.pw = (PREFS_PANEL_W * s).min(self.vp_w.max(320.0));
+        self.ph = (PREFS_PANEL_H * s).min(self.vp_h.max(300.0));
+        if let Some([al, at, ar, ab]) = self.anchor_rect {
+            let acx = (al + ar) * 0.5;
+            let acy = (at + ab) * 0.5;
+            let pad = (8.0 * s).min(((self.vp_w - self.pw) * 0.5).max(0.0));
+            let pad_y = (8.0 * s).min(((self.vp_h - self.ph) * 0.5).max(0.0));
+            self.ox = (acx - self.pw * 0.5).clamp(pad, (self.vp_w - self.pw - pad).max(pad));
+            self.oy = (acy - self.ph * 0.5).clamp(pad_y, (self.vp_h - self.ph - pad_y).max(pad_y));
+        } else {
+            self.ox = ((self.vp_w - self.pw) * 0.5).max(0.0);
+            self.oy = ((self.vp_h - self.ph) * 0.5).max(0.0);
+        }
         let tr = tab_slot_rect(self.ox, self.oy, self.pw, s, self.tab as usize);
         self.lens_x = tr.left;
         self.lens_w = tr.right - tr.left;
@@ -647,6 +660,14 @@ impl EmbeddedPrefs {
         for trk in &mut self.seg_tracks {
             trk.init = false;
         }
+    }
+
+    pub fn on_viewport_resized(&mut self, vp_w: f32, vp_h: f32, dpi_scale: f32) {
+        let s = dpi_scale.clamp(1.0, 2.5);
+        self.dpi_scale = s;
+        self.vp_w = vp_w.max(1.0);
+        self.vp_h = vp_h.max(1.0);
+        self.recompute_panel_origin();
     }
 
     pub fn is_animating(&self) -> bool {

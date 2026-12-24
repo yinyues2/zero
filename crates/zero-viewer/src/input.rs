@@ -7,11 +7,24 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use zero_core::{Action, ZeroConfig};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResizeEdge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DragMode {
     None,
     Pending,
     WindowDrag,
     CanvasPan,
+    EdgeResize(ResizeEdge),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -23,6 +36,8 @@ pub struct MouseDragState {
     pub start_win_y: i32,
     pub start_pan_x: f64,
     pub start_pan_y: f64,
+    pub start_center: (f64, f64),
+    pub start_bounds: [f64; 4],
 }
 
 impl Default for MouseDragState {
@@ -35,6 +50,8 @@ impl Default for MouseDragState {
             start_win_y: 0,
             start_pan_x: 0.0,
             start_pan_y: 0.0,
+            start_center: (0.0, 0.0),
+            start_bounds: [0.0; 4],
         }
     }
 }
