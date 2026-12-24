@@ -38,6 +38,7 @@ pub struct MouseDragState {
     pub start_pan_y: f64,
     pub start_center: (f64, f64),
     pub start_bounds: [f64; 4],
+    pub start_locked_vp: Option<[f64; 4]>,
 }
 
 impl Default for MouseDragState {
@@ -52,6 +53,7 @@ impl Default for MouseDragState {
             start_pan_y: 0.0,
             start_center: (0.0, 0.0),
             start_bounds: [0.0; 4],
+            start_locked_vp: None,
         }
     }
 }

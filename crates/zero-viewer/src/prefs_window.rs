@@ -157,6 +157,7 @@ enum HitId {
     Opacity(u8),
     Backdrop(BackdropStyle),
     Sort(SortOrder),
+    ToggleKeepWinSizeOnSwitch,
     ToggleLoopFolder,
     TogglePrefetch,
     ToggleIcc,
@@ -1180,6 +1181,11 @@ impl EmbeddedPrefs {
                 live_preview = true;
             }
             HitId::Sort(s) => self.draft.general.sort_order = s,
+            HitId::ToggleKeepWinSizeOnSwitch => {
+                self.draft.general.keep_window_size_on_switch =
+                    !self.draft.general.keep_window_size_on_switch;
+                live_preview = true;
+            }
             HitId::ToggleLoopFolder => self.draft.general.loop_folder = !self.draft.general.loop_folder,
             HitId::TogglePrefetch => {
                 self.draft.general.prefetch_neighbors = !self.draft.general.prefetch_neighbors;
@@ -2059,13 +2065,15 @@ impl EmbeddedPrefs {
                 y = c1_top + c1_h + 14.0 * s;
 
                 let c2_top = y;
-                let c2_h = 152.0 * s;
+                let c2_h = 186.0 * s;
                 add_card(&mut cards, rect(cx0, c2_top, cx0 + cw, c2_top + c2_h), 16.0 * s, false);
                 y += 10.0 * s;
+                let v_keep_win = self.draft.general.keep_window_size_on_switch;
                 let v_loop = self.draft.general.loop_folder;
                 let v_pre = self.draft.general.prefetch_neighbors;
                 let v_icc = self.draft.general.enable_icc;
                 let v_exif = self.draft.general.enable_exif_orient;
+                push_switch(self, &mut switches, "切换图片保持窗口大小", v_keep_win, HitId::ToggleKeepWinSizeOnSwitch, &mut y);
                 push_switch(self, &mut switches, "首尾循环浏览", v_loop, HitId::ToggleLoopFolder, &mut y);
                 push_switch(self, &mut switches, "预加载相邻图片", v_pre, HitId::TogglePrefetch, &mut y);
                 push_switch(self, &mut switches, "启用 ICC 色彩配置", v_icc, HitId::ToggleIcc, &mut y);

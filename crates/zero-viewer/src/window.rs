@@ -318,6 +318,8 @@ struct ViewerApp {
     pre_fs_pan_x: f64,
     pre_fs_pan_y: f64,
     pre_fs_img_ptr: usize,
+    pre_fs_locked_vp: Option<[f64; 4]>,
+    locked_viewport: Option<[f64; 4]>,
     always_on_top: bool,
     show_osd: bool,
     top_osc_visible: bool,
@@ -580,6 +582,8 @@ impl ViewerApp {
             pre_fs_pan_x: 0.0,
             pre_fs_pan_y: 0.0,
             pre_fs_img_ptr: init_img_ptr,
+            pre_fs_locked_vp: None,
+            locked_viewport: None,
             always_on_top,
             show_osd: false,
             top_osc_visible: !has_img,
@@ -675,6 +679,15 @@ impl ViewerApp {
         let mut it = qt.floor() as i32;
         let mut ir = qr.ceil() as i32;
         let mut ib = qb.ceil() as i32;
+
+        if let Some([lvl, lvt, lvr, lvb]) = self.locked_viewport {
+            let ox = self.stage_rect.left as f64;
+            let oy = self.stage_rect.top as f64;
+            il = il.min((lvl - ox).floor() as i32);
+            it = it.min((lvt - oy).floor() as i32);
+            ir = ir.max((lvr - ox).ceil() as i32);
+            ib = ib.max((lvb - oy).ceil() as i32);
+        }
 
         let animating_zoom = self.win_zoom_anim
             || (self.target_zoom - self.zoom).abs() > 1e-4
@@ -788,6 +801,21 @@ impl ViewerApp {
         ]
     }
 
+    fn current_vis_screen_bounds(&self) -> [f64; 4] {
+        if self.is_stage_mode() {
+            let [vl, vt, vr, vb] = self.visible_client_rect();
+            let ox = self.stage_rect.left as f64;
+            let oy = self.stage_rect.top as f64;
+            [ox + vl as f64, oy + vt as f64, ox + vr as f64, oy + vb as f64]
+        } else {
+            let mut wr = RECT::default();
+            unsafe {
+                let _ = GetWindowRect(self.hwnd, &mut wr);
+            }
+            [wr.left as f64, wr.top as f64, wr.right as f64, wr.bottom as f64]
+        }
+    }
+
     fn ensure_stage_on_work_rect(&mut self, work: RECT) {
         if !self.is_stage_mode() {
             return;
@@ -827,7 +855,11 @@ impl ViewerApp {
         if !self.is_stage_mode() || self.prefs.is_some() || self.is_maximized {
             return None;
         }
-        let [ql, qt, qr, qb] = self.virtual_image_client_bounds();
+        let [ql, qt, qr, qb] = if self.locked_viewport.is_some() {
+            self.visible_client_rect()
+        } else {
+            self.virtual_image_client_bounds()
+        };
         let border = (6.0 * self.dpi_scale()).max(5.0);
         if cx < ql - 2.0 || cx > qr + 2.0 || cy < qt - 2.0 || cy > qb + 2.0 {
             return None;
@@ -1325,7 +1357,14 @@ impl ViewerApp {
             return self.pre_fs_rect;
         }
         if self.is_stage_mode() {
-            return self.virtual_image_screen_rect();
+            let mut rc = self.virtual_image_screen_rect();
+            if let Some([lvl, lvt, lvr, lvb]) = self.locked_viewport {
+                rc.left = rc.left.min(lvl.round() as i32);
+                rc.top = rc.top.min(lvt.round() as i32);
+                rc.right = rc.right.max(lvr.round() as i32);
+                rc.bottom = rc.bottom.max(lvb.round() as i32);
+            }
+            return rc;
         }
         let live_rc = unsafe {
             if IsIconic(self.hwnd).as_bool() {
@@ -1515,30 +1554,38 @@ impl ViewerApp {
             if let Some((min_sc, max_sc)) = bounds {
                 if let Some(tgt) = self.dock_scroll_target {
                     let clamped_tgt = tgt.clamp(min_sc, max_sc);
+                    let cur_vis = self.dock_scroll_pos.clamp(min_sc, max_sc);
                     let a = 1.0 - (-16.0 * dt).exp();
-                    self.dock_scroll_pos += (clamped_tgt - self.dock_scroll_pos) * a;
+                    let next_pos = cur_vis + (clamped_tgt - cur_vis) * a;
                     dock_moved = true;
-                    if (clamped_tgt - self.dock_scroll_pos).abs() < 0.01 {
-                        self.dock_scroll_pos = clamped_tgt;
+                    if (clamped_tgt - next_pos).abs() < 0.01 {
+                        // Preserve logical target (e.g. 0.5 for #1 or n-0.5 for #N) so opening/closing F6 File List
+                        // or resizing never pushes the first/last thumbnail off-screen!
+                        self.dock_scroll_pos = tgt;
                         self.dock_scroll_target = None;
+                    } else {
+                        self.dock_scroll_pos = next_pos;
                     }
                 } else if self.dock_scroll_vel.abs() > 0.04 {
-                    self.dock_scroll_pos += self.dock_scroll_vel * dt;
+                    let mut pos = self.dock_scroll_pos.clamp(min_sc, max_sc);
+                    pos += self.dock_scroll_vel * dt;
                     let decay = (-8.5 * dt).exp();
                     self.dock_scroll_vel *= decay;
-                    if self.dock_scroll_pos < min_sc {
-                        self.dock_scroll_pos = min_sc;
+                    if pos <= min_sc {
+                        // Pin cleanly to start so #1 stays unclipped even if Dock width later changes
+                        self.dock_scroll_pos = 0.0;
                         self.dock_scroll_vel = 0.0;
-                    } else if self.dock_scroll_pos > max_sc {
-                        self.dock_scroll_pos = max_sc;
+                    } else if pos >= max_sc {
+                        let max_u = self.library.as_ref().map(|l| l.len() as f32).unwrap_or(max_sc);
+                        self.dock_scroll_pos = max_u;
                         self.dock_scroll_vel = 0.0;
+                    } else {
+                        self.dock_scroll_pos = pos;
                     }
                     if self.dock_scroll_vel.abs() <= 0.04 {
                         self.dock_scroll_vel = 0.0;
                     }
                     dock_moved = true;
-                } else {
-                    self.dock_scroll_pos = self.dock_scroll_pos.clamp(min_sc, max_sc);
                 }
             } else {
                 self.dock_scroll_vel = 0.0;
@@ -1713,6 +1760,19 @@ impl ViewerApp {
         self.pre_prefs_rect = None;
         self.saved_cfg_before_prefs = None;
         let was_blank = self.current_image.is_none();
+        if !was_blank
+            && !self.is_fullscreen
+            && !self.is_maximized
+            && !self.scrubbing
+            && self.config.general.keep_window_size_on_switch
+        {
+            let vp = self
+                .locked_viewport
+                .unwrap_or_else(|| self.current_vis_screen_bounds());
+            self.locked_viewport = Some(vp);
+        } else if was_blank || !self.config.general.keep_window_size_on_switch {
+            self.locked_viewport = None;
+        }
         if was_blank && !self.is_fullscreen {
             let mut wr = RECT::default();
             unsafe {
@@ -1750,7 +1810,12 @@ impl ViewerApp {
             lib.set_thumb_focus(cur_idx);
             if !keep_dock_scroll {
                 self.dock_scroll_vel = 0.0;
-                self.dock_scroll_target = Some(cur_idx as f32 + 0.5);
+                if self.bot_osc_visible || self.bot_osc_spring.val > 0.004 {
+                    self.dock_scroll_target = Some(cur_idx as f32 + 0.5);
+                } else {
+                    self.dock_scroll_pos = cur_idx as f32 + 0.5;
+                    self.dock_scroll_target = None;
+                }
             }
         }
 
@@ -1845,6 +1910,40 @@ impl ViewerApp {
             self.target_pan_x = 0.0;
             self.target_pan_y = 0.0;
             return;
+        }
+
+        if let Some([lvl, lvt, lvr, lvb]) = self.locked_viewport {
+            if !self.is_maximized && !self.scrubbing {
+                let vp_w = (lvr - lvl).max(120.0);
+                let vp_h = (lvb - lvt).max(80.0);
+                let fit_zoom = (vp_w / iw.max(1) as f64).min(vp_h / ih.max(1) as f64);
+                let cx = (lvl + lvr) * 0.5;
+                let cy = (lvt + lvb) * 0.5;
+                self.zoom = fit_zoom;
+                self.target_zoom = fit_zoom;
+                self.pan_x = 0.0;
+                self.pan_y = 0.0;
+                self.target_pan_x = 0.0;
+                self.target_pan_y = 0.0;
+                self.win_zoom_center = (cx, cy);
+                self.target_win_zoom_center = (cx, cy);
+                if self.is_stage_mode() {
+                    let work = get_monitor_work_rect_for_pt(cx.round() as i32, cy.round() as i32);
+                    self.ensure_stage_on_work_rect(work);
+                } else {
+                    let nx = lvl.round() as i32;
+                    let ny = lvt.round() as i32;
+                    let nw = vp_w.round() as i32;
+                    let nh = vp_h.round() as i32;
+                    if nw != self.client_w || nh != self.client_h {
+                        self.client_w = nw;
+                        self.client_h = nh;
+                        self.set_window_pos_guarded(None, nx, ny, nw, nh, SWP_NOZORDER | SWP_NOACTIVATE);
+                        let _ = self.renderer.resize(nw as u32, nh as u32);
+                    }
+                }
+                return;
+            }
         }
 
         if self.is_stage_mode() {
@@ -2158,12 +2257,44 @@ impl ViewerApp {
                 screen_y,
                 work_r,
             );
+            let prev_target_z = self.target_zoom;
+            let new_cx = (new_rc.left + new_rc.right) as f64 * 0.5 + new_px;
+            let new_cy = (new_rc.top + new_rc.bottom) as f64 * 0.5 + new_py;
+            if let Some([lvl, lvt, lvr, lvb]) = self.locked_viewport {
+                let nsw = (iw.max(1) as f64 * new_zoom).max(1.0);
+                let nsh = (ih.max(1) as f64 * new_zoom).max(1.0);
+                let nl = new_cx - nsw * 0.5;
+                let nt = new_cy - nsh * 0.5;
+                let nr = new_cx + nsw * 0.5;
+                let nb = new_cy + nsh * 0.5;
+                let old_vpw = (lvr - lvl).max(1.0);
+                let old_vph = (lvb - lvt).max(1.0);
+                if new_zoom < prev_target_z - 1e-5 && nsw < old_vpw && nsh < old_vph {
+                    let ratio = (new_zoom / prev_target_z.max(1e-6)).clamp(0.25, 1.0);
+                    let s = self.dpi_scale() as f64;
+                    let nvpw = (old_vpw * ratio).max(120.0 * s).max(nsw);
+                    let nvph = (old_vph * ratio).max(80.0 * s).max(nsh);
+                    self.locked_viewport = Some([
+                        new_cx - nvpw * 0.5,
+                        new_cy - nvph * 0.5,
+                        new_cx + nvpw * 0.5,
+                        new_cy + nvph * 0.5,
+                    ]);
+                } else if new_zoom > prev_target_z + 1e-5
+                    && nsw <= work_w as f64
+                    && nsh <= work_h as f64
+                {
+                    self.locked_viewport = Some([
+                        lvl.min(nl),
+                        lvt.min(nt),
+                        lvr.max(nr),
+                        lvb.max(nb),
+                    ]);
+                }
+            }
             self.show_zoom_toast(new_zoom);
             self.target_zoom = new_zoom;
-            self.target_win_zoom_center = (
-                (new_rc.left + new_rc.right) as f64 * 0.5 + new_px,
-                (new_rc.top + new_rc.bottom) as f64 * 0.5 + new_py,
-            );
+            self.target_win_zoom_center = (new_cx, new_cy);
             self.pan_x = 0.0;
             self.pan_y = 0.0;
             self.target_pan_x = 0.0;
@@ -2384,6 +2515,7 @@ impl ViewerApp {
         self.pre_fs_pan_x = self.target_pan_x;
         self.pre_fs_pan_y = self.target_pan_y;
         self.pre_fs_img_ptr = self.current_img_ptr();
+        self.pre_fs_locked_vp = self.locked_viewport;
     }
 
     fn restore_from_fs_or_max(&mut self) {
@@ -2451,7 +2583,9 @@ impl ViewerApp {
                     ry as f64 + rh as f64 * 0.5,
                 );
                 self.target_win_zoom_center = self.win_zoom_center;
+                self.locked_viewport = self.pre_fs_locked_vp;
             } else {
+                self.locked_viewport = None;
                 self.win_zoom_center = (
                     (work.left + work.right) as f64 * 0.5,
                     (work.top + work.bottom) as f64 * 0.5,
@@ -2563,6 +2697,7 @@ impl ViewerApp {
             if self.is_stage_mode() {
                 let (iw, ih) = self.effective_image_dims();
                 let fit = (ww as f64 / iw.max(1) as f64).min(wh as f64 / ih.max(1) as f64);
+                self.locked_viewport = None;
                 self.zoom = fit;
                 self.target_zoom = fit;
                 self.pan_x = 0.0;
@@ -2612,10 +2747,16 @@ impl ViewerApp {
         }
         if self.is_stage_mode() {
             let work = self.stage_rect;
-            self.win_zoom_center = (
-                (work.left + work.right) as f64 * 0.5,
-                (work.top + work.bottom) as f64 * 0.5,
-            );
+            let ncx = (work.left + work.right) as f64 * 0.5;
+            let ncy = (work.top + work.bottom) as f64 * 0.5;
+            if let Some([lvl, lvt, lvr, lvb]) = self.locked_viewport {
+                let dx = ncx - (lvl + lvr) * 0.5;
+                let dy = ncy - (lvt + lvb) * 0.5;
+                self.locked_viewport = Some([lvl + dx, lvt + dy, lvr + dx, lvb + dy]);
+                self.win_zoom_center = (self.win_zoom_center.0 + dx, self.win_zoom_center.1 + dy);
+            } else {
+                self.win_zoom_center = (ncx, ncy);
+            }
             self.target_win_zoom_center = self.win_zoom_center;
             self.redraw();
             return;
@@ -2697,6 +2838,7 @@ impl ViewerApp {
             start_pan_y: self.pan_y,
             start_center: self.win_zoom_center,
             start_bounds: [0.0; 4],
+            start_locked_vp: self.locked_viewport,
         };
         self.last_lbtn_was_drag = true;
     }
@@ -2853,7 +2995,15 @@ impl ViewerApp {
             return [0.0, 0.0, cw, ch];
         }
         if self.is_stage_mode() {
-            let [ql, qt, qr, qb] = self.virtual_image_client_bounds();
+            let [mut ql, mut qt, mut qr, mut qb] = self.virtual_image_client_bounds();
+            if let Some([lvl, lvt, lvr, lvb]) = self.locked_viewport {
+                let ox = self.stage_rect.left as f64;
+                let oy = self.stage_rect.top as f64;
+                ql = ql.min((lvl - ox) as f32);
+                qt = qt.min((lvt - oy) as f32);
+                qr = qr.max((lvr - ox) as f32);
+                qb = qb.max((lvb - oy) as f32);
+            }
             let sw = (qr - ql).max(1.0);
             let sh = (qb - qt).max(1.0);
             let s = self.dpi_scale();
@@ -3149,6 +3299,10 @@ impl ViewerApp {
         };
         if self.bot_osc_spring.val > 0.004 && item_count > 1 {
             if let Some(ref lib) = self.library {
+                if self.thumb_aspects.len() != item_count {
+                    self.thumb_aspects.resize(item_count, 1.33);
+                }
+                lib.sync_all_ready_thumb_aspects(&mut self.thumb_aspects);
                 let probe_osc = OscViewData {
                     vis_rect,
                     dpi_scale: self.dpi_scale(),
@@ -3443,6 +3597,7 @@ impl ViewerApp {
                 self.dock_scroll_target = None;
                 self.dock_hover_u = init_u;
                 self.dock_mag_spring.snap(0.0);
+                self.locked_viewport = None;
                 self.library = Some(lib);
                 self.apply_loaded_image(img);
             }
@@ -3464,6 +3619,7 @@ impl ViewerApp {
         self.library = None;
         self.playlist_names.clear();
         self.thumb_aspects.clear();
+        self.locked_viewport = None;
         self.current_image = None;
         self.clear_stage_hit_region();
         self.renderer.current_grid = None;
@@ -3669,6 +3825,7 @@ impl ViewerApp {
             }
             Action::ZoomResetFit => {
                 self.is_maximized = false;
+                self.locked_viewport = None;
                 self.refit_window_to_image();
                 self.redraw();
             }
@@ -3709,12 +3866,32 @@ impl ViewerApp {
                 }
             }
             Action::RotateCw => {
+                if !self.is_fullscreen
+                    && !self.is_maximized
+                    && self.current_image.is_some()
+                    && self.config.general.keep_window_size_on_switch
+                {
+                    let vp = self
+                        .locked_viewport
+                        .unwrap_or_else(|| self.current_vis_screen_bounds());
+                    self.locked_viewport = Some(vp);
+                }
                 self.rotation_quarters = (self.rotation_quarters + 1) % 4;
                 self.upload_current_frame();
                 self.refit_window_to_image();
                 self.redraw();
             }
             Action::RotateCcw => {
+                if !self.is_fullscreen
+                    && !self.is_maximized
+                    && self.current_image.is_some()
+                    && self.config.general.keep_window_size_on_switch
+                {
+                    let vp = self
+                        .locked_viewport
+                        .unwrap_or_else(|| self.current_vis_screen_bounds());
+                    self.locked_viewport = Some(vp);
+                }
                 self.rotation_quarters = (self.rotation_quarters + 3) % 4;
                 self.upload_current_frame();
                 self.refit_window_to_image();
@@ -3887,6 +4064,16 @@ impl ViewerApp {
                 self.config_dirty = true;
             }
             CMD_ROTATE_0 => {
+                if !self.is_fullscreen
+                    && !self.is_maximized
+                    && self.current_image.is_some()
+                    && self.config.general.keep_window_size_on_switch
+                {
+                    let vp = self
+                        .locked_viewport
+                        .unwrap_or_else(|| self.current_vis_screen_bounds());
+                    self.locked_viewport = Some(vp);
+                }
                 self.rotation_quarters = 0;
                 self.flip_h = false;
                 self.flip_v = false;
@@ -4679,12 +4866,21 @@ unsafe extern "system" fn wnd_proc(
                         OscHit::ThumbDockItem(idx) => Some(idx),
                         _ => None,
                     };
+                    let start_sc = {
+                        let osc = app.make_osc_view();
+                        if let Some((_, _, _, _, _, lo, hi)) = dock_metrics(&osc) {
+                            app.dock_scroll_pos.clamp(lo, hi)
+                        } else {
+                            app.dock_scroll_pos
+                        }
+                    };
                     app.drag.mode = DragMode::None;
+                    app.dock_scroll_pos = start_sc;
                     app.dock_scroll_vel = 0.0;
                     app.dock_scroll_target = None;
                     app.dock_drag = Some(DockDragState {
                         start_cx: cx,
-                        start_scroll: app.dock_scroll_pos,
+                        start_scroll: start_sc,
                         last_cx: cx,
                         last_t: Instant::now(),
                         vel_est: 0.0,
@@ -4735,6 +4931,11 @@ unsafe extern "system" fn wnd_proc(
                         app.win_zoom_anim = false;
                         app.zoom = app.target_zoom;
                         app.win_zoom_center = app.target_win_zoom_center;
+                        let start_b = if app.locked_viewport.is_some() {
+                            app.current_vis_screen_bounds()
+                        } else {
+                            app.virtual_image_screen_bounds(app.zoom, app.win_zoom_center)
+                        };
                         app.drag = MouseDragState {
                             mode: DragMode::EdgeResize(edge),
                             start_screen_x: sx,
@@ -4744,7 +4945,8 @@ unsafe extern "system" fn wnd_proc(
                             start_pan_x: 0.0,
                             start_pan_y: 0.0,
                             start_center: app.win_zoom_center,
-                            start_bounds: app.virtual_image_screen_bounds(app.zoom, app.win_zoom_center),
+                            start_bounds: start_b,
+                            start_locked_vp: app.locked_viewport,
                         };
                         app.last_lbtn_was_drag = true;
                         SetCapture(hwnd);
@@ -4766,6 +4968,7 @@ unsafe extern "system" fn wnd_proc(
                     start_pan_y: app.pan_y,
                     start_center: app.win_zoom_center,
                     start_bounds: [0.0; 4],
+                    start_locked_vp: app.locked_viewport,
                 };
                 SetCapture(hwnd);
             }
@@ -4832,6 +5035,7 @@ unsafe extern "system" fn wnd_proc(
                             app.zoom = app.target_zoom;
                             app.win_zoom_center = app.target_win_zoom_center;
                             app.drag.start_center = app.win_zoom_center;
+                            app.drag.start_locked_vp = app.locked_viewport;
                             app.drag.mode = DragMode::WindowDrag;
                         }
                     }
@@ -4905,6 +5109,11 @@ unsafe extern "system" fn wnd_proc(
                         app.target_zoom = new_zoom;
                         app.win_zoom_center = (fl + fw * 0.5, ft + fh * 0.5);
                         app.target_win_zoom_center = app.win_zoom_center;
+                        app.locked_viewport = if app.config.general.keep_window_size_on_switch {
+                            Some([fl, ft, fl + fw, ft + fh])
+                        } else {
+                            None
+                        };
                         app.maybe_schedule_svg_reraster();
                         app.needs_redraw = true;
                         return LRESULT(0);
@@ -4925,25 +5134,43 @@ unsafe extern "system" fn wnd_proc(
                         app.ensure_stage_on_work_rect(work);
 
                         let (iw, ih) = app.effective_image_dims();
-                        let sw = (iw.max(1) as f64 * app.zoom).max(1.0);
-                        let sh = (ih.max(1) as f64 * app.zoom).max(1.0);
+                        let img_sw = (iw.max(1) as f64 * app.zoom).max(1.0);
+                        let img_sh = (ih.max(1) as f64 * app.zoom).max(1.0);
+                        let (base_l, base_t, env_w, env_h) = if let Some([sl, st, sr, sb]) = app.drag.start_locked_vp {
+                            let il0 = app.drag.start_center.0 - img_sw * 0.5;
+                            let it0 = app.drag.start_center.1 - img_sh * 0.5;
+                            let ir0 = app.drag.start_center.0 + img_sw * 0.5;
+                            let ib0 = app.drag.start_center.1 + img_sh * 0.5;
+                            let el = sl.min(il0);
+                            let et = st.min(it0);
+                            let er = sr.max(ir0);
+                            let eb = sb.max(ib0);
+                            (el, et, (er - el).max(1.0), (eb - et).max(1.0))
+                        } else {
+                            (
+                                app.drag.start_center.0 - img_sw * 0.5,
+                                app.drag.start_center.1 - img_sh * 0.5,
+                                img_sw,
+                                img_sh,
+                            )
+                        };
                         let work_w = (work.right - work.left).max(128) as f64;
                         let work_h = (work.bottom - work.top).max(128) as f64;
                         let mon_w = (mon.right - mon.left).max(128) as f64;
                         let span_h = (work.bottom - mon.top).max(128) as f64;
-                        let min_vx = 80.0_f64.min(sw).min(mon_w);
-                        let min_vy = 60.0_f64.min(sh).min(span_h);
+                        let min_vx = 80.0_f64.min(env_w).min(mon_w);
+                        let min_vy = 60.0_f64.min(env_h).min(span_h);
 
-                        let mut raw_l = app.drag.start_center.0 - sw * 0.5 + dx as f64;
-                        let mut raw_t = app.drag.start_center.1 - sh * 0.5 + dy as f64;
+                        let mut raw_l = base_l + dx as f64;
+                        let mut raw_t = base_t + dy as f64;
 
-                        if sw <= work_w
-                            && sh <= work_h
+                        if env_w <= work_w
+                            && env_h <= work_h
                             && (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) == 0
                         {
                             let snap = (8.0 * app.dpi_scale()).round() as i32;
-                            let sw_i = sw.round() as i32;
-                            let sh_i = sh.round() as i32;
+                            let sw_i = env_w.round() as i32;
+                            let sh_i = env_h.round() as i32;
                             let rl = raw_l.round() as i32;
                             let rt = raw_t.round() as i32;
                             let snapped = snap_window_rect(
@@ -4956,19 +5183,32 @@ unsafe extern "system" fn wnd_proc(
                             raw_t = snapped.top as f64;
                         }
 
-                        let min_l = mon.left as f64 - sw + min_vx;
+                        let min_l = mon.left as f64 - env_w + min_vx;
                         let max_l = (mon.right as f64 - min_vx).max(min_l);
-                        let min_t = mon.top as f64 - sh + min_vy;
+                        let min_t = mon.top as f64 - env_h + min_vy;
                         let max_t = (work.bottom as f64 - min_vy).max(min_t);
                         let fl = raw_l.clamp(min_l, max_l);
                         let ft = raw_t.clamp(min_t, max_t);
 
-                        let new_center = (fl + sw * 0.5, ft + sh * 0.5);
+                        let applied_dx = fl - base_l;
+                        let applied_dy = ft - base_t;
+                        let new_center = (
+                            app.drag.start_center.0 + applied_dx,
+                            app.drag.start_center.1 + applied_dy,
+                        );
                         if (new_center.0 - app.win_zoom_center.0).abs() > 0.05
                             || (new_center.1 - app.win_zoom_center.1).abs() > 0.05
                         {
                             app.win_zoom_center = new_center;
                             app.target_win_zoom_center = new_center;
+                            if let Some([sl, st, sr, sb]) = app.drag.start_locked_vp {
+                                app.locked_viewport = Some([
+                                    sl + applied_dx,
+                                    st + applied_dy,
+                                    sr + applied_dx,
+                                    sb + applied_dy,
+                                ]);
+                            }
                             app.maybe_schedule_svg_reraster();
                             app.needs_redraw = true;
                         }
@@ -5405,6 +5645,7 @@ unsafe extern "system" fn wnd_proc(
                         start_pan_y: app.pan_y,
                         start_center: app.win_zoom_center,
                         start_bounds: [0.0; 4],
+                        start_locked_vp: app.locked_viewport,
                     };
                     SetCapture(hwnd);
                     return LRESULT(0);
@@ -5529,6 +5770,12 @@ unsafe extern "system" fn wnd_proc(
                         app.dock_last_wheel_at = Some(now);
                         app.dock_wheel_boost = boost;
                         app.dock_scroll_target = None;
+                        {
+                            let osc = app.make_osc_view();
+                            if let Some((_, _, _, _, _, lo, hi)) = dock_metrics(&osc) {
+                                app.dock_scroll_pos = app.dock_scroll_pos.clamp(lo, hi);
+                            }
+                        }
                         let notches = (delta as f32) / 120.0;
                         app.dock_scroll_vel =
                             (app.dock_scroll_vel - notches * 16.0 * boost).clamp(-120.0, 120.0);
@@ -5570,6 +5817,12 @@ unsafe extern "system" fn wnd_proc(
                     };
                     if over_dock {
                         app.dock_scroll_target = None;
+                        {
+                            let osc = app.make_osc_view();
+                            if let Some((_, _, _, _, _, lo, hi)) = dock_metrics(&osc) {
+                                app.dock_scroll_pos = app.dock_scroll_pos.clamp(lo, hi);
+                            }
+                        }
                         let notches = (delta as f32) / 120.0;
                         app.dock_scroll_vel =
                             (app.dock_scroll_vel + notches * 16.0).clamp(-120.0, 120.0);

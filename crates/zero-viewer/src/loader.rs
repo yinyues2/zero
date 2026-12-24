@@ -349,6 +349,21 @@ impl ImageLibrary {
         self.thumb_pool.as_ref()?.get(idx)
     }
 
+    pub fn sync_all_ready_thumb_aspects(&self, out: &mut [f32]) {
+        let Some(ref pool) = self.thumb_pool else {
+            return;
+        };
+        if let Ok(map) = pool.thumbs.lock() {
+            for (&idx, thumb) in map.iter() {
+                if let Some(slot) = out.get_mut(idx) {
+                    if thumb.width > 0 && thumb.height > 0 {
+                        *slot = thumb.width as f32 / thumb.height as f32;
+                    }
+                }
+            }
+        }
+    }
+
     fn respawn_thumb_pool(&mut self) {
         self.library_id = NEXT_LIBRARY_ID.fetch_add(1, Ordering::Relaxed);
         self.thumb_pool = ThumbPool::spawn(&self.source, self.index, self.decode_opts);

@@ -1,4 +1,4 @@
-# Zero (零) — 便携配置文件示例（v1.0.4）
+# Zero (零) — 便携配置文件示例（v1.0.7）
 # 将本文件重命名为 zero.toml 并放在 Zero.exe 同目录，或直接在程序内按 F5 打开「设置」可视化配置并导出/导入。
 # 默认情况下不创建任何配置文件、不写注册表、不留后台进程。
 
@@ -38,6 +38,8 @@ window_opacity = 100
 auto_hide_osc = "edge_only"
 # 窗口模式下缩放时整体缩放窗口（无相框黑边，默认 true）
 resize_window_on_zoom = true
+# 切换图片/旋转时保持当前窗口大小与菜单位置不变（方便连续操作，默认 true）
+keep_window_size_on_switch = true
 # 拖拽边缘缩放窗口时锁定原图宽高比（默认 true）
 lock_aspect_on_resize = true
 # 自动应用内嵌 ICC 色彩配置文件（原汁原味不加滤镜）
