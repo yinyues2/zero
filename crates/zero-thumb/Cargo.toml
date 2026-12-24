@@ -1,0 +1,19 @@
+[package]
+name = "zero-thumb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[lib]
+name = "ZeroThumb"
+crate-type = ["cdylib"]
+
+[dependencies]
+zero-core = { path = "../zero-core" }
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+] }
+windows-core = { workspace = true }

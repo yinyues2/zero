@@ -16,7 +16,7 @@ use windows::Win32::UI::Shell::SHCreateMemStream;
 
 use crate::archive::MemoryArchive;
 use crate::color_exif::{apply_icc_to_srgb_rgba, apply_orientation, extract_exif, extract_jpeg_icc, ExifSummary};
-use crate::fs_unlock::{is_supported_archive_ext, read_bytes_unlocked};
+use crate::fs_unlock::{is_camera_raw_ext, is_supported_archive_ext, read_bytes_unlocked};
 
 #[derive(Debug, Clone)]
 pub struct DecodedFrame {
@@ -189,10 +189,7 @@ pub fn decode_bytes_with_opts(
     }
 
     // 7. Camera RAW fast full-size embedded JPEG preview extractor
-    if matches!(
-        ext_ref,
-        "cr2" | "cr3" | "nef" | "arw" | "dng" | "raf" | "orf" | "rw2" | "pef" | "srw"
-    ) {
+    if is_camera_raw_ext(ext_ref) {
         if let Some(mut img) = decode_raw_embedded_preview(bytes, ext_ref, opts) {
             img.source_bytes = bytes.len();
             img.decode_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -200,7 +197,7 @@ pub fn decode_bytes_with_opts(
         }
     }
 
-    // 8. Standard `image` crate formats (JPEG, BMP, ICO, TIFF, TGA, DDS DXT1/3/5, EXR, HDR, QOI, PNM, Farbfeld)
+    // 8. Standard `image` crate formats (JPEG, BMP, ICO/CUR, TIFF, TGA, DDS DXT1/3/5, EXR, HDR, QOI, PNM, Farbfeld)
     if let Ok(mut img) = decode_via_image_crate(bytes, ext_ref, opts) {
         img.source_bytes = bytes.len();
         img.decode_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -216,11 +213,27 @@ pub fn decode_bytes_with_opts(
         }
     }
 
-    // 9. Windows 11 WIC memory-stream fallback (HEIC, HEIF, AVIF, JXR, WDP, installed RAW codecs)
+    // 9. Windows 11 WIC memory-stream fallback (HEIC, HEIF, HIF, AVIF, JXR, WDP, HDP, installed RAW codecs)
     if let Ok(mut img) = decode_via_wic_memstream(bytes, ext_ref, opts) {
         img.source_bytes = bytes.len();
         img.decode_ms = start.elapsed().as_secs_f64() * 1000.0;
         return Ok(img);
+    }
+
+    // 10. Extensionless stream fallbacks (for Windows Shell IInitializeWithStream without filename hint)
+    if ext_ref.is_empty() {
+        if let Some(mut img) = decode_raw_embedded_preview(bytes, "raw", opts) {
+            img.source_bytes = bytes.len();
+            img.decode_ms = start.elapsed().as_secs_f64() * 1000.0;
+            return Ok(img);
+        }
+        if looks_like_tga(bytes) {
+            if let Ok(mut img) = decode_via_image_crate(bytes, "tga", opts) {
+                img.source_bytes = bytes.len();
+                img.decode_ms = start.elapsed().as_secs_f64() * 1000.0;
+                return Ok(img);
+            }
+        }
     }
 
     Err(format!(
@@ -230,13 +243,43 @@ pub fn decode_bytes_with_opts(
 }
 
 fn looks_like_svg(bytes: &[u8]) -> bool {
-    let head_len = bytes.len().min(512);
-    if let Ok(s) = std::str::from_utf8(&bytes[..head_len]) {
-        let lower = s.to_ascii_lowercase();
-        lower.contains("<svg")
+    // Gzipped SVGZ stream magic (usvg natively decompresses gzip via flate2; non-SVG gzip cleanly returns Err)
+    if bytes.len() >= 3 && bytes[0] == 0x1F && bytes[1] == 0x8B && bytes[2] == 0x08 {
+        return true;
+    }
+    let slice = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        &bytes[3..]
+    } else {
+        bytes
+    };
+    let head_len = slice.len().min(1024);
+    if let Ok(s) = std::str::from_utf8(&slice[..head_len]) {
+        s.to_ascii_lowercase().contains("<svg")
     } else {
         false
     }
+}
+
+fn looks_like_tga(bytes: &[u8]) -> bool {
+    if bytes.len() < 18 {
+        return false;
+    }
+    // TGA v2 footer signature
+    if bytes.len() >= 26 && bytes[bytes.len() - 26..].windows(17).any(|w| w == b"TRUEVISION-XFILE.") {
+        return true;
+    }
+    let color_map_type = bytes[1];
+    let image_type = bytes[2];
+    let w = u16::from_le_bytes([bytes[12], bytes[13]]);
+    let h = u16::from_le_bytes([bytes[14], bytes[15]]);
+    let bpp = bytes[16];
+    let desc = bytes[17];
+    color_map_type <= 1
+        && matches!(image_type, 1 | 2 | 3 | 9 | 10 | 11)
+        && (1..=16384).contains(&w)
+        && (1..=16384).contains(&h)
+        && matches!(bpp, 8 | 15 | 16 | 24 | 32)
+        && (desc & 0xC0) == 0
 }
 
 fn looks_like_jxl(bytes: &[u8]) -> bool {
@@ -1149,8 +1192,42 @@ fn decode_via_image_crate(bytes: &[u8], ext: &str, opts: DecodeOptions) -> Resul
         .with_guessed_format()
         .map_err(|e| format!("读取格式头失败: {e}"))?;
     if reader.format().is_none() {
-        if let Some(fmt) = ImageFormat::from_extension(ext) {
+        let by_ext = match ext {
+            "cur" | "ico" => Some(ImageFormat::Ico),
+            "jfi" | "jfif" | "jpe" | "jpeg" | "jpg" => Some(ImageFormat::Jpeg),
+            "dib" | "rle" | "bmp" => Some(ImageFormat::Bmp),
+            "rgbe" | "hdr" => Some(ImageFormat::Hdr),
+            "pnm" | "pam" | "pbm" | "pgm" | "ppm" => Some(ImageFormat::Pnm),
+            "ff" => Some(ImageFormat::Farbfeld),
+            "tga" => Some(ImageFormat::Tga),
+            _ => ImageFormat::from_extension(ext),
+        };
+        if let Some(fmt) = by_ext {
             reader.set_format(fmt);
+        } else if ext.is_empty() {
+            // Pure stream magic-header detection when Windows Shell provides IStream without filename
+            let by_magic = if bytes.len() >= 6 && bytes[..4] == [0x00, 0x00, 0x02, 0x00] {
+                Some(ImageFormat::Ico)
+            } else if bytes.starts_with(b"#?RADIANCE") || bytes.starts_with(b"#?RGBE") {
+                Some(ImageFormat::Hdr)
+            } else if bytes.starts_with(&[0x76, 0x2F, 0x31, 0x01]) {
+                Some(ImageFormat::OpenExr)
+            } else if bytes.starts_with(b"qoif") {
+                Some(ImageFormat::Qoi)
+            } else if bytes.starts_with(b"farbfeld") {
+                Some(ImageFormat::Farbfeld)
+            } else if bytes.len() >= 3
+                && bytes[0] == b'P'
+                && matches!(bytes[1], b'1'..=b'7')
+                && bytes[2].is_ascii_whitespace()
+            {
+                Some(ImageFormat::Pnm)
+            } else {
+                None
+            };
+            if let Some(fmt) = by_magic {
+                reader.set_format(fmt);
+            }
         }
     }
     let format = reader.format();
@@ -1518,10 +1595,7 @@ pub fn decode_thumbnail_bytes(
     }
 
     // Fast path 3: Camera RAW fast embedded JPEG thumbnail (even 160x120 IFD1 preview -> < 0.3ms!)
-    if matches!(
-        ext_ref,
-        "cr2" | "cr3" | "nef" | "arw" | "dng" | "raf" | "orf" | "rw2" | "pef" | "srw"
-    ) {
+    if is_camera_raw_ext(ext_ref) {
         if let Some(img) = decode_raw_fast_thumb_preview(bytes, opts) {
             if let Some(f) = img.frames.first() {
                 return Ok(build_uncropped_thumb(&f.rgba, f.width, f.height, sz));
@@ -1532,6 +1606,185 @@ pub fn decode_thumbnail_bytes(
     let img = decode_bytes_with_opts(bytes, ext_hint, Some(sz * 3), opts)?;
     let f = img.frames.first().ok_or_else(|| "无有效帧".to_string())?;
     Ok(build_uncropped_thumb(&f.rgba, f.width, f.height, sz))
+}
+
+/// Crisp, uncropped, sharp-cornered premultiplied BGRA8 thumbnail for Windows Explorer (`IThumbnailProvider`).
+/// Fits proportionally inside `cx x cx` (`16..=1024`) with true alpha transparency and ZERO artificial corner rounding.
+pub fn decode_shell_thumbnail_bytes(
+    bytes: &[u8],
+    ext_hint: Option<&str>,
+    cx: u32,
+) -> Result<DecodedThumb, String> {
+    let box_edge = cx.clamp(16, 1024);
+    let opts = DecodeOptions::default();
+    let ext = ext_hint.map(|s| s.to_ascii_lowercase());
+    let ext_ref = ext.as_deref().unwrap_or("");
+
+    // Fast path 1: SVG / SVGZ rasterized directly at Explorer requested cx for razor-sharp vectors
+    if ext_ref == "svg" || ext_ref == "svgz" || looks_like_svg(bytes) {
+        if let Ok(img) = decode_svg(bytes, Some(box_edge)) {
+            if let Some(f) = img.frames.first() {
+                return Ok(build_shell_thumb(&f.rgba, f.width, f.height, box_edge));
+            }
+        }
+    }
+
+    // Fast path 2: GIF first frame only
+    if ext_ref == "gif" || (bytes.len() >= 6 && (&bytes[..6] == b"GIF89a" || &bytes[..6] == b"GIF87a")) {
+        if let Ok(dec) = GifDecoder::new(Cursor::new(bytes)) {
+            if let Some(Ok(first)) = dec.into_frames().next() {
+                let buf = first.into_buffer();
+                let (w, h) = buf.dimensions();
+                return Ok(build_shell_thumb(&buf.into_raw(), w, h, box_edge));
+            }
+        }
+    }
+
+    // Fast path 3: Camera RAW fast embedded preview
+    if is_camera_raw_ext(ext_ref) {
+        if let Some(img) = decode_raw_fast_thumb_preview(bytes, opts) {
+            if let Some(f) = img.frames.first() {
+                return Ok(build_shell_thumb(&f.rgba, f.width, f.height, box_edge));
+            }
+        }
+    }
+
+    match decode_bytes_with_opts(bytes, ext_hint, Some(box_edge), opts) {
+        Ok(img) => {
+            let f = img.frames.first().ok_or_else(|| "无有效帧".to_string())?;
+            Ok(build_shell_thumb(&f.rgba, f.width, f.height, box_edge))
+        }
+        Err(err) => {
+            if ext_ref.is_empty() {
+                if let Some(img) = decode_raw_fast_thumb_preview(bytes, opts) {
+                    if let Some(f) = img.frames.first() {
+                        return Ok(build_shell_thumb(&f.rgba, f.width, f.height, box_edge));
+                    }
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
+fn build_shell_thumb(rgba: &[u8], src_w: u32, src_h: u32, box_edge: u32) -> DecodedThumb {
+    let sw = src_w.max(1);
+    let sh = src_h.max(1);
+    let max_dim = sw.max(sh);
+
+    if max_dim > box_edge {
+        // High-quality area-averaged downsample preserving exact aspect ratio and true alpha (sharp rectangular corners)
+        let scale = box_edge as f32 / max_dim as f32;
+        let dst_w = (sw as f32 * scale).round().clamp(1.0, box_edge as f32) as u32;
+        let dst_h = (sh as f32 * scale).round().clamp(1.0, box_edge as f32) as u32;
+        let sw_f = sw as f32;
+        let sh_f = sh as f32;
+        let dw_f = dst_w as f32;
+        let dh_f = dst_h as f32;
+        let mut out = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+
+        for dy in 0..dst_h {
+            let v0 = (dy as f32 / dh_f).clamp(0.0, 1.0);
+            let v1 = ((dy + 1) as f32 / dh_f).clamp(0.0, 1.0);
+            let sy0 = (v0 * sh_f).floor().clamp(0.0, sh_f - 1.0) as u32;
+            let sy1 = (v1 * sh_f).ceil().clamp(sy0 as f32 + 1.0, sh_f) as u32;
+            let step_y = ((sy1 - sy0) / 4).max(1);
+
+            for dx in 0..dst_w {
+                let u0 = (dx as f32 / dw_f).clamp(0.0, 1.0);
+                let u1 = ((dx + 1) as f32 / dw_f).clamp(0.0, 1.0);
+                let sx0 = (u0 * sw_f).floor().clamp(0.0, sw_f - 1.0) as u32;
+                let sx1 = (u1 * sw_f).ceil().clamp(sx0 as f32 + 1.0, sw_f) as u32;
+                let step_x = ((sx1 - sx0) / 4).max(1);
+
+                let mut sr = 0.0f32;
+                let mut sg = 0.0f32;
+                let mut sb = 0.0f32;
+                let mut sa = 0.0f32;
+                let mut cnt = 0.0f32;
+                let mut sy = sy0;
+                while sy < sy1 {
+                    let mut sx = sx0;
+                    while sx < sx1 {
+                        let si = ((sy * sw + sx) as usize) * 4;
+                        if si + 4 <= rgba.len() {
+                            let pa = rgba[si + 3] as f32 / 255.0;
+                            sr += rgba[si] as f32 * pa;
+                            sg += rgba[si + 1] as f32 * pa;
+                            sb += rgba[si + 2] as f32 * pa;
+                            sa += pa;
+                            cnt += 1.0;
+                        }
+                        sx += step_x;
+                    }
+                    sy += step_y;
+                }
+                if cnt > 0.0 {
+                    let final_a = (sa / cnt).clamp(0.0, 1.0);
+                    let (img_r, img_g, img_b) = if sa > 1e-4 {
+                        (sr / sa, sg / sa, sb / sa)
+                    } else {
+                        (0.0, 0.0, 0.0)
+                    };
+                    let di = ((dy * dst_w + dx) as usize) * 4;
+                    out[di] = (img_b * final_a + 0.5).clamp(0.0, 255.0) as u8;
+                    out[di + 1] = (img_g * final_a + 0.5).clamp(0.0, 255.0) as u8;
+                    out[di + 2] = (img_r * final_a + 0.5).clamp(0.0, 255.0) as u8;
+                    out[di + 3] = (final_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        DecodedThumb {
+            width: dst_w,
+            height: dst_h,
+            bgra_premul: out,
+        }
+    } else if max_dim <= 64 && box_edge > max_dim {
+        // Crisp nearest-neighbor upscale (up to 4x) for small cursors/icons (e.g. 32x32 .cur)
+        let scale = (box_edge as f32 / max_dim as f32).min(4.0).max(1.0);
+        let dst_w = (sw as f32 * scale).round().clamp(1.0, box_edge as f32) as u32;
+        let dst_h = (sh as f32 * scale).round().clamp(1.0, box_edge as f32) as u32;
+        let mut out = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+        for dy in 0..dst_h {
+            let sy = (((dy as u64) * (sh as u64)) / (dst_h as u64)).min((sh - 1) as u64) as u32;
+            for dx in 0..dst_w {
+                let sx = (((dx as u64) * (sw as u64)) / (dst_w as u64)).min((sw - 1) as u64) as u32;
+                let si = ((sy * sw + sx) as usize) * 4;
+                if si + 4 <= rgba.len() {
+                    let a = rgba[si + 3] as u32;
+                    let di = ((dy * dst_w + dx) as usize) * 4;
+                    out[di] = ((rgba[si + 2] as u32 * a + 127) / 255) as u8;
+                    out[di + 1] = ((rgba[si + 1] as u32 * a + 127) / 255) as u8;
+                    out[di + 2] = ((rgba[si] as u32 * a + 127) / 255) as u8;
+                    out[di + 3] = a as u8;
+                }
+            }
+        }
+        DecodedThumb {
+            width: dst_w,
+            height: dst_h,
+            bgra_premul: out,
+        }
+    } else {
+        // 1:1 native copy with RGBA -> premultiplied BGRA
+        let mut out = vec![0u8; (sw as usize) * (sh as usize) * 4];
+        let px_count = (sw as usize) * (sh as usize);
+        for i in 0..px_count {
+            let si = i * 4;
+            if si + 4 <= rgba.len() {
+                let a = rgba[si + 3] as u32;
+                out[si] = ((rgba[si + 2] as u32 * a + 127) / 255) as u8;
+                out[si + 1] = ((rgba[si + 1] as u32 * a + 127) / 255) as u8;
+                out[si + 2] = ((rgba[si] as u32 * a + 127) / 255) as u8;
+                out[si + 3] = a as u8;
+            }
+        }
+        DecodedThumb {
+            width: sw,
+            height: sh,
+            bgra_premul: out,
+        }
+    }
 }
 
 /// Fast RAW embedded JPEG scanner accepting small >= 2KB previews (like 160x120) for instant thumbnails.
@@ -1740,5 +1993,64 @@ mod tests {
             .expect("decode portrait thumb");
         assert_eq!(thumb_p.height, 112);
         assert!(thumb_p.width < thumb_p.height && thumb_p.width >= 66 && thumb_p.width <= 74, "expected ~70px width, got {}", thumb_p.width);
+    }
+
+    #[test]
+    fn shell_thumbnail_decodes_stream_without_extension_and_keeps_sharp_corners() {
+        // 1. Opaque SVG decoded with ext_hint = None -> sharp rectangular corners (top-left alpha == 255)
+        let svg_opaque = br##"<svg xmlns="http://www.w3.org/2000/svg" width="320" height="200" viewBox="0 0 320 200">
+            <rect width="320" height="200" fill="#22aa66"/>
+        </svg>"##;
+        let t_svg = decode_shell_thumbnail_bytes(svg_opaque, None, 256).expect("shell svg no-ext");
+        assert_eq!(t_svg.width, 256);
+        assert_eq!(t_svg.height, 160);
+        assert_eq!(t_svg.bgra_premul[3], 255, "opaque shell thumb must keep sharp top-left corner");
+
+        // 2. Transparent SVG decoded with ext_hint = None -> preserves true alpha transparency
+        let svg_alpha = br##"<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+            <circle cx="64" cy="64" r="40" fill="#ff3366"/>
+        </svg>"##;
+        let t_alpha = decode_shell_thumbnail_bytes(svg_alpha, None, 256).expect("shell alpha svg");
+        assert_eq!(t_alpha.bgra_premul[3], 0, "transparent SVG corner must remain transparent");
+        let center_i = ((t_alpha.height / 2 * t_alpha.width + t_alpha.width / 2) * 4) as usize;
+        assert_eq!(t_alpha.bgra_premul[center_i + 3], 255, "SVG circle center must be opaque");
+
+        // 3. Uncompressed 32-bit TGA (no magic header!) decoded with ext_hint = None
+        let mut tga = vec![0u8; 18 + 16 * 12 * 4];
+        tga[2] = 2; // uncompressed true-color
+        tga[12..14].copy_from_slice(&16u16.to_le_bytes());
+        tga[14..16].copy_from_slice(&12u16.to_le_bytes());
+        tga[16] = 32; // 32 bpp BGRA
+        tga[17] = 0x28; // top-left origin + 8-bit alpha
+        for px in tga[18..].chunks_exact_mut(4) {
+            px[0] = 0xEE;
+            px[1] = 0x77;
+            px[2] = 0x22;
+            px[3] = 0xFF;
+        }
+        let t_tga = decode_shell_thumbnail_bytes(&tga, None, 128).expect("shell tga no-ext");
+        assert_eq!(t_tga.width, 64); // 16 * 4 crisp small-image scale
+        assert_eq!(t_tga.height, 48);
+        assert_eq!(t_tga.bgra_premul[3], 255);
+
+        // 4. QOI & PPM & Farbfeld decoded with ext_hint = None
+        let ppm = b"P6\n100 80\n255\n"
+            .iter()
+            .copied()
+            .chain(std::iter::repeat([10u8, 120, 240]).take(100 * 80).flatten())
+            .collect::<Vec<u8>>();
+        let t_ppm = decode_shell_thumbnail_bytes(&ppm, None, 256).expect("shell ppm no-ext");
+        assert_eq!((t_ppm.width, t_ppm.height), (100, 80));
+        assert_eq!(t_ppm.bgra_premul[3], 255);
+
+        let mut ff = b"farbfeld".to_vec();
+        ff.extend_from_slice(&80u32.to_be_bytes());
+        ff.extend_from_slice(&60u32.to_be_bytes());
+        for _ in 0..(80 * 60) {
+            ff.extend_from_slice(&[0xFF, 0xFF, 0x40, 0x00, 0x20, 0x00, 0xFF, 0xFF]);
+        }
+        let t_ff = decode_shell_thumbnail_bytes(&ff, None, 256).expect("shell ff no-ext");
+        assert_eq!((t_ff.width, t_ff.height), (80, 60));
+        assert_eq!(t_ff.bgra_premul[3], 255);
     }
 }

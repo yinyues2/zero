@@ -1798,7 +1798,7 @@ checksum = "7a5a4b21e1a62b67a2970e6831bc091d7b87e119e7f9791aef9702e3bef04448"
 
 [[package]]
 name = "zero-core"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "image",
  "image-webp 0.2.5",
@@ -1815,8 +1815,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "zero-thumb"
+version = "1.0.8"
+dependencies = [
+ "windows",
+ "windows-core",
+ "zero-core",
+]
+
+[[package]]
 name = "zero-viewer"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "image",
  "windows",

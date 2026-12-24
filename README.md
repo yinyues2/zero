@@ -1,12 +1,12 @@
 # Zero（零）
 
 <p align="center">
-  <strong>Windows 11 原生极速无边框图片查看器（v1.0.7）</strong><br/>
-  Rust + DirectComposition + Direct3D 11 · 原片直出 · 零后台 · 零文件占用 · 无边框原比例 macOS Dock 缩略图栏 · 双主题液态玻璃光学引擎
+  <strong>Windows 11 原生极速无边框图片查看器（v1.0.8）</strong><br/>
+  Rust + DirectComposition + Direct3D 11 · 55+ 格式原片直出 & 资源管理器缩略图全补全 · 零后台 · 零文件占用 · 无边框原比例 macOS Dock 缩略图栏 · 双主题液态玻璃光学引擎
 </p>
 
 <p align="center">
-  <a href="https://github.com/yinyues2/zero/releases/latest">⬇️ 下载 v1.0.7 便携版</a> ·
+  <a href="https://github.com/yinyues2/zero/releases/latest">⬇️ 下载 v1.0.8 便携版</a> ·
   <a href="./LICENSE">📄 MIT License</a>
 </p>
 
@@ -14,9 +14,9 @@
 
 ## 快速上手
 
-1. 前往 [Releases](https://github.com/yinyues2/zero/releases/latest) 下载 `Zero-v1.0.7-win11-x64.zip`（便携绿色版，无需安装，不写后台服务）。
+1. 前往 [Releases](https://github.com/yinyues2/zero/releases/latest) 下载 `Zero-v1.0.8-win11-x64.zip`（便携绿色版，无需安装，不写后台服务）。
 2. 解压至任意目录，直接运行 `Zero.exe` 或将图片拖入窗口即可查看。
-3. 如需接入右键菜单「在 Zero 中打开」或设为默认看图程序，按 `F5` 打开内置「设置 → 关联」一键开关（仅当前用户 `HKCU`，无需管理员权限，关闭即零残留清理）。
+3. 如需接入右键菜单「在 Zero 中打开」、设为默认看图程序，或补全 Windows 资源管理器缺失格式缩略图，按 `F5` 打开内置「设置 → 关联」一键开关（仅当前用户 `HKCU`，无需管理员权限，关闭即零残留清理）。
 
 ## 核心特性
 
@@ -36,8 +36,9 @@
   - **清爽卡片（默认）**：内置 6 款背景 + 自定义无留白 `cover` 壁纸 + 8 款专业配色与自定义取色器（WCAG 自动对比度适配）。
   - **液态玻璃（一键切换）**：中央玻璃默认零雾化通透（`磨砂 = 0%`），在 `F5 → 常规` 提供「折射 / 色散 / 磨砂 / 浓度」4 条实时滑块；内置 16 款 8 大引擎原生 HLSL 动态壁纸（移窗与打开菜单期间均不暂停），BT.709 亮度探测自动适配明暗文字对比度。
   - **统一单窗内嵌设置 & 一键配置迁移**：`F5` 设置与空白页统一为 `860×620` 单窗内嵌 5 页结构（常规 / 浏览 / 键鼠 / 关联 / 关于），支持记忆窗口位置与 `zero.toml` 一键导出/导入（亦支持 CLI `--export-config` / `--import-config`）。
-- **40+ 格式全支持**
-  - 原生解码 JPEG、PNG、APNG、WebP（静/动）、GIF、JPEG XL (`.jxl`)、SVG/SVGZ、Photoshop (`.psd`/`.psb`)、OpenEXR (`.exr`)、HDR、DDS、TGA、QOI、TIFF、BMP、ICO、CUR、PNM、Farbfeld、相机 RAW + Windows 11 WIC 兜底（HEIC/HEIF/AVIF/JXR）+ `.zip`/`.cbz` 内存无锁直看。
+- **55+ 格式全支持 & Windows 11 资源管理器全格式缩略图补全**
+  - 原生解码 JPEG（`.jpg/.jpeg/.jfif/.jpe/.jfi`）、PNG、APNG、WebP（静/动）、GIF、JPEG XL (`.jxl`)、SVG/SVGZ、Photoshop (`.psd`/`.psb`)、OpenEXR (`.exr`)、Radiance HDR (`.hdr`/`.rgbe`)、DDS（BC1~BC3 及无压缩/DX10）、TGA、QOI、TIFF、BMP/DIB/RLE、ICO、CUR、PNM/PAM/PBM/PGM/PPM、Farbfeld (`.ff`)、24 种相机 RAW（CR2/CR3/CRW/NEF/NRW/ARW/SRF/SR2/DNG/RAF/ORF/RW2/RWL/PEF/SRW/3FR/FFF/IIQ/MEF/MOS/Erf/KDC/DCR/MRW/X3F）+ Windows 11 WIC（HEIC/HEIF/HIF/AVIF/AVIFS/JXR/WDP/HDP）+ `.cbz`/`.zip` 内存无锁直看。
+  - **搭配 Windows 自带缩略图实现全量直显**：内置原生 COM `IThumbnailProvider`（`IInitializeWithStream` 按需由系统 `DllHost.exe` 隔离加载，直接复用 Windows 原生缩略图缓存、零后台进程、零文件占用），保持 JPG/PNG/WebP/HEIC/AVIF/标准 RAW 使用系统自带缩略图，仅精准补全系统缺失格式（APNG / JXL / SVG / SVGZ / PSD / PSB / CUR / TGA / DDS / EXR / HDR / RGBE / QOI / PNM / PAM / PBM / PGM / PPM / FF / HDP / CBZ 及扩展 RAW），在 `F5 → 关联` 中可随时一键开关与刷新（纯 `HKCU`，关闭即零残留卸载）。
 
 ## 默认键鼠操作（均可在 `F5 → 键鼠` 下拉选择自定义，右键单项停用）
 

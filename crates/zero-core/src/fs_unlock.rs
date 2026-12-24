@@ -15,13 +15,38 @@ use crate::config::SortOrder;
 const FILE_SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
 
 pub const SUPPORTED_IMAGE_EXTS: &[&str] = &[
-    "jpg", "jpeg", "jfif", "jpe", "png", "apng", "webp", "gif", "jxl", "svg", "svgz", "psd", "psb",
-    "bmp", "dib", "ico", "cur", "tif", "tiff", "tga", "dds", "exr", "hdr", "qoi", "pnm", "pam",
-    "pbm", "pgm", "ppm", "ff", "heic", "heif", "avif", "jxr", "wdp", "hdp", "cr2", "cr3", "nef",
-    "arw", "dng", "raf", "orf", "rw2", "pef", "srw",
+    // JPEG family
+    "jpg", "jpeg", "jfif", "jpe", "jfi",
+    // PNG / APNG
+    "png", "apng",
+    // Modern Web & Next-Gen
+    "webp", "gif", "jxl", "avif", "avifs", "heic", "heif", "hif",
+    // Vector & Photoshop
+    "svg", "svgz", "psd", "psb",
+    // Windows Raster, Icon & Cursor
+    "bmp", "dib", "rle", "ico", "cur",
+    // Print, Game Texture & HDR
+    "tif", "tiff", "tga", "dds", "exr", "hdr", "rgbe",
+    // Lossless / Netpbm / Academic
+    "qoi", "pnm", "pam", "pbm", "pgm", "ppm", "ff",
+    // Microsoft JPEG XR / HD Photo
+    "jxr", "wdp", "hdp",
+    // Camera RAW (24 formats)
+    "cr2", "cr3", "crw", "nef", "nrw", "arw", "srf", "sr2", "dng", "raf", "orf", "rw2", "rwl",
+    "pef", "srw", "3fr", "fff", "iiq", "mef", "mos", "erf", "kdc", "dcr", "mrw", "x3f",
+];
+
+pub const CAMERA_RAW_EXTS: &[&str] = &[
+    "cr2", "cr3", "crw", "nef", "nrw", "arw", "srf", "sr2", "dng", "raf", "orf", "rw2", "rwl",
+    "pef", "srw", "3fr", "fff", "iiq", "mef", "mos", "erf", "kdc", "dcr", "mrw", "x3f",
 ];
 
 pub const SUPPORTED_ARCHIVE_EXTS: &[&str] = &["cbz", "zip"];
+
+pub fn is_camera_raw_ext(ext: &str) -> bool {
+    let lower = ext.to_ascii_lowercase();
+    CAMERA_RAW_EXTS.contains(&lower.as_str())
+}
 
 pub fn is_supported_image_ext(ext: &str) -> bool {
     let lower = ext.to_ascii_lowercase();

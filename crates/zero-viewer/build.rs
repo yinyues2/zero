@@ -11,9 +11,26 @@ fn main() {
     println!("cargo:rerun-if-changed=shaders/corner_mask_ps.hlsl");
     println!("cargo:rerun-if-changed=shaders/wallpaper_ps.hlsl");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=ZERO_EMBED_THUMB_DLL");
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR missing"));
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR missing"));
+
+    // Embed built ZeroThumb.dll when ZERO_EMBED_THUMB_DLL is supplied (e.g. by build_dist.ps1),
+    // or create an empty placeholder so single-pass `cargo test` always compiles cleanly.
+    let embedded_thumb_dst = out_dir.join("ZeroThumb.dll");
+    let mut embedded_ok = false;
+    if let Ok(dll_src) = env::var("ZERO_EMBED_THUMB_DLL") {
+        let src_path = PathBuf::from(dll_src.trim());
+        if src_path.is_file() {
+            println!("cargo:rerun-if-changed={}", src_path.display());
+            fs::copy(&src_path, &embedded_thumb_dst).expect("copy ZeroThumb.dll into OUT_DIR");
+            embedded_ok = true;
+        }
+    }
+    if !embedded_ok {
+        fs::write(&embedded_thumb_dst, &[]).expect("write placeholder ZeroThumb.dll");
+    }
 
     let sdk_bin = find_windows_sdk_x64_bin().expect("Windows 10/11 SDK x64 bin not found");
     let fxc = sdk_bin.join("fxc.exe");
@@ -67,7 +84,7 @@ fn main() {
         &app_manifest_path,
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
-  <assemblyIdentity version="1.0.7.0" processorArchitecture="amd64" name="Zero.Viewer" type="win32"/>
+  <assemblyIdentity version="1.0.8.0" processorArchitecture="amd64" name="Zero.Viewer" type="win32"/>
   <description>Zero (零)</description>
   <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
     <application>
@@ -95,8 +112,8 @@ fn main() {
 1 ICON "zero.ico"
 1 24 "Zero.manifest"
 1 VERSIONINFO
-FILEVERSION 1,0,7,0
-PRODUCTVERSION 1,0,7,0
+FILEVERSION 1,0,8,0
+PRODUCTVERSION 1,0,8,0
 FILEOS 0x40004
 FILETYPE 0x1
 BEGIN
@@ -106,11 +123,11 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "Zero Open Source"
       VALUE "FileDescription", "Zero (零)"
-      VALUE "FileVersion", "1.0.7.0"
+      VALUE "FileVersion", "1.0.8.0"
       VALUE "InternalName", "Zero"
       VALUE "OriginalFilename", "Zero.exe"
       VALUE "ProductName", "Zero (零)"
-      VALUE "ProductVersion", "1.0.7.0"
+      VALUE "ProductVersion", "1.0.8.0"
     END
   END
   BLOCK "VarFileInfo"

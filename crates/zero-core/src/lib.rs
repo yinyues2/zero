@@ -7,8 +7,8 @@ pub mod fs_unlock;
 pub use archive::MemoryArchive;
 pub use codecs::{
     decode_bytes, decode_bytes_with_opts, decode_file_unlocked, decode_file_unlocked_with_opts,
-    decode_thumbnail_bytes, decode_thumbnail_file_unlocked, rasterize_svg_region, DecodeOptions,
-    DecodedFrame, DecodedImage, DecodedThumb,
+    decode_shell_thumbnail_bytes, decode_thumbnail_bytes, decode_thumbnail_file_unlocked,
+    rasterize_svg_region, DecodeOptions, DecodedFrame, DecodedImage, DecodedThumb,
 };
 pub use color_exif::ExifSummary;
 pub use config::{
@@ -19,7 +19,7 @@ pub use config::{
     ZeroConfig, ACCENT_PRESETS, CARD_BG_PRESETS, DYNAMIC_WALLPAPERS, MAX_WINDOW_ZOOM_DIM,
 };
 pub use fs_unlock::{
-    detach_working_directory, is_supported_archive_ext, is_supported_image_ext,
+    detach_working_directory, is_camera_raw_ext, is_supported_archive_ext, is_supported_image_ext,
     list_folder_images_sorted, list_sibling_images, list_sibling_images_sorted, natural_cmp,
-    read_bytes_unlocked, SUPPORTED_ARCHIVE_EXTS, SUPPORTED_IMAGE_EXTS,
+    read_bytes_unlocked, CAMERA_RAW_EXTS, SUPPORTED_ARCHIVE_EXTS, SUPPORTED_IMAGE_EXTS,
 };

@@ -25,6 +25,7 @@ fn main() {
     let mut export_cfg_path: Option<PathBuf> = None;
     let mut import_cfg_path: Option<PathBuf> = None;
     let mut reg_ctx: Option<bool> = None;
+    let mut reg_thumbs: Option<bool> = None;
     let mut file_arg: Option<PathBuf> = None;
 
     let mut it = raw_args.drain(..).peekable();
@@ -65,6 +66,8 @@ fn main() {
             }
             "--enable-context-menu" => reg_ctx = Some(true),
             "--disable-context-menu" => reg_ctx = Some(false),
+            "--enable-thumbnails" => reg_thumbs = Some(true),
+            "--disable-thumbnails" => reg_thumbs = Some(false),
             _ => {
                 if file_arg.is_none() {
                     let p = PathBuf::from(&arg);
@@ -78,6 +81,15 @@ fn main() {
     detach_working_directory();
     // Self-heal any stale mojibake Windows Shell MuiCache entry for Zero.exe
     integration::heal_shell_mui_cache_for_current_exe();
+
+    if let Some(enable) = reg_thumbs {
+        let code = if integration::set_shell_thumbnails_enabled(enable).is_ok() {
+            0
+        } else {
+            1
+        };
+        std::process::exit(code);
+    }
 
     if let Some(dest) = export_cfg_path {
         let exe_dir = integration::get_current_exe_dir();
@@ -130,6 +142,9 @@ fn main() {
         };
         std::process::exit(code);
     }
+
+    // Automatically deploy/update missing-format Windows Explorer thumbnail handler when already integrated
+    integration::auto_sync_shell_thumbnails_if_associated();
 
     if window::run_viewer(file_arg, no_activate).is_err() {
         std::process::exit(1);

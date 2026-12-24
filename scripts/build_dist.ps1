@@ -13,12 +13,25 @@ try {
         }
     }
 
-    Write-Host "[Zero] Building release workspace..."
-    cargo build --release --workspace
-    if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed ($LASTEXITCODE)" }
-
     $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repoRoot "target" }
     $releaseDir = Join-Path $targetDir "release"
+
+    Write-Host "[Zero] Step 1/2: Building ZeroThumb.dll (Windows Shell IThumbnailProvider)..."
+    cargo build --release -p zero-thumb
+    if ($LASTEXITCODE -ne 0) { throw "cargo build --release -p zero-thumb failed ($LASTEXITCODE)" }
+
+    $thumbDll = Join-Path $releaseDir "ZeroThumb.dll"
+    if (-not (Test-Path $thumbDll)) { throw "ZeroThumb.dll not found at $thumbDll" }
+
+    Write-Host "[Zero] Step 2/2: Building Zero.exe with embedded ZeroThumb.dll..."
+    $env:ZERO_EMBED_THUMB_DLL = $thumbDll
+    try {
+        cargo build --release -p zero-viewer
+        if ($LASTEXITCODE -ne 0) { throw "cargo build --release -p zero-viewer failed ($LASTEXITCODE)" }
+    } finally {
+        Remove-Item Env:ZERO_EMBED_THUMB_DLL -ErrorAction SilentlyContinue
+    }
+
     $distDir = Join-Path $repoRoot "dist"
     New-Item -ItemType Directory -Force -Path $distDir | Out-Null
 

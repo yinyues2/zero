@@ -20,8 +20,9 @@ use zero_core::{
 use crate::glass::{draw_glass_text, GlassQuad, Spring1D, TactileSpring};
 use crate::input::format_vk_combo;
 use crate::integration::{
-    is_context_menu_enabled, is_default_app_registered, pick_accent_color_dialog,
-    set_context_menu_enabled, set_default_app_registered,
+    is_context_menu_enabled, is_default_app_registered, is_shell_thumbnails_enabled,
+    pick_accent_color_dialog, refresh_shell_thumbnails, set_context_menu_enabled,
+    set_default_app_registered, set_shell_thumb_opt_out, set_shell_thumbnails_enabled,
 };
 use crate::typography::create_text_format;
 
@@ -173,6 +174,8 @@ enum HitId {
     ResetHotkeys,
     ToggleCtxMenu,
     ToggleDefaultApp,
+    ToggleShellThumbs,
+    RefreshShellThumbs,
     OpenWinDefaultApps,
     CopyPropsText,
     RevealPropFile,
@@ -416,6 +419,7 @@ pub struct EmbeddedPrefs {
     pub draft: ZeroConfig,
     ctx_menu_on: bool,
     default_app_on: bool,
+    shell_thumbs_on: bool,
     capturing_action: Option<Action>,
     open_mouse_dropdown: Option<usize>,
     hotkey_scroll: i32,
@@ -574,6 +578,7 @@ impl EmbeddedPrefs {
             draft: current_cfg.clone(),
             ctx_menu_on: false,
             default_app_on: false,
+            shell_thumbs_on: false,
             capturing_action: None,
             open_mouse_dropdown: None,
             hotkey_scroll: 0,
@@ -747,6 +752,7 @@ impl EmbeddedPrefs {
     fn refresh_system_states(&mut self) {
         self.ctx_menu_on = is_context_menu_enabled();
         self.default_app_on = is_default_app_registered();
+        self.shell_thumbs_on = is_shell_thumbnails_enabled();
     }
 
     fn apply_config_to_disk(&mut self) {
@@ -1240,14 +1246,44 @@ impl EmbeddedPrefs {
                     Ok(()) => {
                         self.refresh_system_states();
                         self.status_note = if next {
-                            "已注册至系统默认应用列表".into()
+                            "已注册至系统默认应用列表并补全缺失缩略图".into()
                         } else {
-                            "已移除默认应用注册".into()
+                            "已移除默认应用与缩略图注册（零残留）".into()
                         };
                     }
                     Err(e) => self.status_note = e,
                 }
             }
+            HitId::ToggleShellThumbs => {
+                let next = !self.shell_thumbs_on;
+                if !next && self.default_app_on {
+                    set_shell_thumb_opt_out(true);
+                } else if next {
+                    set_shell_thumb_opt_out(false);
+                }
+                match set_shell_thumbnails_enabled(next) {
+                    Ok(count) => {
+                        self.refresh_system_states();
+                        self.status_note = if next {
+                            format!("已补全 {count} 种系统缺失格式的资源管理器缩略图")
+                        } else {
+                            "已卸载 Zero 缩略图扩展（保留系统原生缩略图）".into()
+                        };
+                    }
+                    Err(e) => self.status_note = e,
+                }
+            }
+            HitId::RefreshShellThumbs => match refresh_shell_thumbnails() {
+                Ok(count) => {
+                    self.refresh_system_states();
+                    self.status_note = if count > 0 {
+                        format!("已同步 {count} 种扩展格式并通知资源管理器刷新缩略图")
+                    } else {
+                        "已通知资源管理器刷新缩略图显示".into()
+                    };
+                }
+                Err(e) => self.status_note = e,
+            },
             HitId::OpenWinDefaultApps => {
                 let _ = std::process::Command::new("cmd")
                     .args(["/C", "start", "", "ms-settings:defaultapps"])
@@ -2305,13 +2341,15 @@ impl EmbeddedPrefs {
             PrefsTab::Associations => {
                 add_heading(&mut labels, "系统集成", &mut y);
                 let c1_top = y;
-                let c1_h = 88.0 * s;
+                let c1_h = 124.0 * s;
                 add_card(&mut cards, rect(cx0, c1_top, cx0 + cw, c1_top + c1_h), 16.0 * s, false);
                 y += 10.0 * s;
                 let v_ctx = self.ctx_menu_on;
                 let v_def = self.default_app_on;
+                let v_th = self.shell_thumbs_on;
                 push_switch(self, &mut switches, "右键菜单「在 Zero 中打开」", v_ctx, HitId::ToggleCtxMenu, &mut y);
                 push_switch(self, &mut switches, "注册到系统默认应用列表", v_def, HitId::ToggleDefaultApp, &mut y);
+                push_switch(self, &mut switches, "补全资源管理器缺失格式缩略图", v_th, HitId::ToggleShellThumbs, &mut y);
                 y = c1_top + c1_h + 16.0 * s;
 
                 push_btn(
@@ -2325,16 +2363,27 @@ impl EmbeddedPrefs {
                     None,
                     true,
                 );
+                push_btn(
+                    self,
+                    &mut pills,
+                    "刷新缩略图显示",
+                    rect(cx0 + 198.0 * s, y, cx0 + 356.0 * s, y + 34.0 * s),
+                    false,
+                    BtnStyle::Action,
+                    HitId::RefreshShellThumbs,
+                    None,
+                    true,
+                );
                 y += 50.0 * s;
 
-                add_card(&mut cards, rect(cx0, y, cx0 + cw, y + 72.0 * s), 16.0 * s, false);
+                add_card(&mut cards, rect(cx0, y, cx0 + cw, y + 86.0 * s), 16.0 * s, false);
                 add_para(
                     &mut labels,
-                    "仅写入当前用户（HKCU）注册表，无需管理员权限、无后台常驻。\n关闭开关即可移除全部关联，不留系统残留。",
+                    "自动搭配 Windows 自带缩略图，仅接管系统缺失格式（APNG / JXL / SVG / SVGZ / PSD / PSB / CUR / TGA / DDS / EXR / HDR / QOI / PNM / FF / HDP / CBZ 及扩展 RAW），全量实现 55+ 图片格式缩略图直显。\n仅写入当前用户（HKCU）注册表，按需由系统代理加载、无后台常驻、零文件占用；关闭开关即彻底清理无残留。",
                     cx0 + 14.0 * s,
-                    y + 14.0 * s,
+                    y + 12.0 * s,
                     cw - 28.0 * s,
-                    48.0 * s,
+                    66.0 * s,
                     true,
                     true,
                 );
