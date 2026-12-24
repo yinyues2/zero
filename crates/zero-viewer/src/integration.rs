@@ -8,8 +8,8 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW,
-    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegEnumValueW, RegOpenKeyExW,
+    RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 use windows::Win32::UI::Controls::Dialogs::{ChooseColorW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW};
 use windows::Win32::UI::Shell::{
@@ -132,6 +132,7 @@ pub fn set_context_menu_enabled(enabled: bool, exe_path: &Path) -> Result<(), St
     }
 
     notify_shell();
+    heal_shell_mui_cache_for_current_exe();
     Ok(())
 }
 
@@ -146,13 +147,30 @@ pub fn set_default_app_registered(enabled: bool, exe_path: &Path) -> Result<(), 
         reg_set_sz(r"Software\Classes\Zero.ImageFile\shell\open", Some("FriendlyAppName"), "Zero (零)")?;
         reg_set_sz(r"Software\Classes\Zero.ImageFile\shell\open\command", None, &cmd)?;
 
+        reg_set_sz(
+            r"Software\Classes\Applications\Zero.exe",
+            Some("FriendlyAppName"),
+            "Zero (零)",
+        )?;
+        reg_set_sz(r"Software\Classes\Applications\Zero.exe\DefaultIcon", None, &icon)?;
+        reg_set_sz(
+            r"Software\Classes\Applications\Zero.exe\shell\open",
+            Some("FriendlyAppName"),
+            "Zero (零)",
+        )?;
+        reg_set_sz(
+            r"Software\Classes\Applications\Zero.exe\shell\open\command",
+            None,
+            &cmd,
+        )?;
+
         reg_set_sz(r"Software\Zero\Capabilities", Some("ApplicationName"), "Zero (零)")?;
         reg_set_sz(
             r"Software\Zero\Capabilities",
             Some("ApplicationDescription"),
             "Zero (零) — 极速无边框图片查看器",
         )?;
-        for ext in SUPPORTED_IMAGE_EXTS {
+        for ext in SUPPORTED_IMAGE_EXTS.iter().chain(["cbz"].iter()) {
             reg_set_sz(
                 r"Software\Zero\Capabilities\FileAssociations",
                 Some(&format!(".{ext}")),
@@ -166,11 +184,101 @@ pub fn set_default_app_registered(enabled: bool, exe_path: &Path) -> Result<(), 
         )?;
     } else {
         reg_delete_tree(r"Software\Classes\Zero.ImageFile");
+        reg_delete_tree(r"Software\Classes\Applications\Zero.exe");
         reg_delete_tree(r"Software\Zero");
         reg_delete_value(r"Software\RegisteredApplications", "ZeroViewer");
     }
     notify_shell();
+    heal_shell_mui_cache_for_current_exe();
     Ok(())
+}
+
+/// Self-heal any stale or mojibake `Zero.exe.FriendlyAppName` entry in Windows Shell MuiCache
+/// so Windows 11's "Open With" dialog immediately displays clean `Zero (零)`.
+pub fn heal_shell_mui_cache_for_current_exe() {
+    const MUI_SUBKEY: &str =
+        r"Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache";
+    const CLEAN_NAME: &str = "Zero (零)";
+
+    let sub_w = to_wide(MUI_SUBKEY);
+    let mut hkey = HKEY::default();
+    let open_ok = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(sub_w.as_ptr()),
+            0,
+            KEY_READ | KEY_WRITE,
+            &mut hkey,
+        )
+        .is_ok()
+    };
+    if !open_ok {
+        return;
+    }
+
+    let mut to_fix: Vec<Vec<u16>> = Vec::new();
+    let mut idx = 0u32;
+    let mut name_buf = vec![0u16; 1024];
+    let mut data_buf = vec![0u8; 2048];
+    loop {
+        let mut name_len = name_buf.len() as u32;
+        let mut data_len = data_buf.len() as u32;
+        let mut reg_type = 0u32;
+        let res = unsafe {
+            RegEnumValueW(
+                hkey,
+                idx,
+                PWSTR(name_buf.as_mut_ptr()),
+                &mut name_len,
+                None,
+                Some(&mut reg_type),
+                Some(data_buf.as_mut_ptr()),
+                Some(&mut data_len),
+            )
+        };
+        if res.is_err() {
+            break;
+        }
+        idx += 1;
+
+        let name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(r"\zero.exe.friendlyappname") || lower == "zero.exe.friendlyappname" {
+            let cur_val = if reg_type == REG_SZ.0 && data_len >= 2 {
+                let u16_count = (data_len as usize) / 2;
+                let mut wide = Vec::with_capacity(u16_count);
+                for chunk in data_buf[..u16_count * 2].chunks_exact(2) {
+                    let v = u16::from_le_bytes([chunk[0], chunk[1]]);
+                    if v == 0 {
+                        break;
+                    }
+                    wide.push(v);
+                }
+                String::from_utf16_lossy(&wide)
+            } else {
+                String::new()
+            };
+            if cur_val != CLEAN_NAME {
+                let mut vn = name_buf[..name_len as usize].to_vec();
+                vn.push(0);
+                to_fix.push(vn);
+            }
+        }
+    }
+
+    let clean_w = to_wide(CLEAN_NAME);
+    let clean_bytes = unsafe {
+        std::slice::from_raw_parts(clean_w.as_ptr() as *const u8, clean_w.len() * 2)
+    };
+    for vn in to_fix {
+        unsafe {
+            let _ = RegSetValueExW(hkey, PCWSTR(vn.as_ptr()), 0, REG_SZ, Some(clean_bytes));
+        }
+    }
+
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
 }
 
 /// Native Windows 11 modern folder picker dialog (`IFileOpenDialog` with `FOS_PICKFOLDERS`).

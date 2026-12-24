@@ -67,8 +67,8 @@ fn main() {
         &app_manifest_path,
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
-  <assemblyIdentity version="1.0.4.0" processorArchitecture="amd64" name="Zero.Viewer" type="win32"/>
-  <description>Zero (零) Image Viewer</description>
+  <assemblyIdentity version="1.0.5.0" processorArchitecture="amd64" name="Zero.Viewer" type="win32"/>
+  <description>Zero (零)</description>
   <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
     <application>
       <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
@@ -86,16 +86,17 @@ fn main() {
     )
     .expect("write Zero.manifest");
 
-    // 4. Compile Windows resource (.rc -> .res) and link into Zero.exe
+    // 4. Compile Windows resource (.rc -> .res) with explicit UTF-8 code page (65001) and link into Zero.exe
     let rc_path = out_dir.join("zero.rc");
     let res_path = out_dir.join("zero.res");
     fs::write(
         &rc_path,
-        r#"1 ICON "zero.ico"
+        r#"#pragma code_page(65001)
+1 ICON "zero.ico"
 1 24 "Zero.manifest"
 1 VERSIONINFO
-FILEVERSION 1,0,4,0
-PRODUCTVERSION 1,0,4,0
+FILEVERSION 1,0,5,0
+PRODUCTVERSION 1,0,5,0
 FILEOS 0x40004
 FILETYPE 0x1
 BEGIN
@@ -104,12 +105,12 @@ BEGIN
     BLOCK "040904B0"
     BEGIN
       VALUE "CompanyName", "Zero Open Source"
-      VALUE "FileDescription", "Zero (零) — Ultra-Fast Borderless Image Viewer"
-      VALUE "FileVersion", "1.0.4.0"
+      VALUE "FileDescription", "Zero (零)"
+      VALUE "FileVersion", "1.0.5.0"
       VALUE "InternalName", "Zero"
       VALUE "OriginalFilename", "Zero.exe"
       VALUE "ProductName", "Zero (零)"
-      VALUE "ProductVersion", "1.0.4.0"
+      VALUE "ProductVersion", "1.0.5.0"
     END
   END
   BLOCK "VarFileInfo"
@@ -123,7 +124,13 @@ END
 
     let status = Command::new(&rc)
         .current_dir(&out_dir)
-        .args(["/nologo", "/fo", res_path.to_str().unwrap(), rc_path.to_str().unwrap()])
+        .args([
+            "/nologo",
+            "/c65001",
+            "/fo",
+            res_path.to_str().unwrap(),
+            rc_path.to_str().unwrap(),
+        ])
         .status()
         .expect("invoke rc.exe");
     assert!(status.success(), "rc.exe failed");

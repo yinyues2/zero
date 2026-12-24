@@ -1,6 +1,10 @@
+use std::collections::HashMap;
+
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_POINT_2F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Brush, ID2D1RenderTarget, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_ROUNDED_RECT,
+    ID2D1Bitmap, ID2D1Brush, ID2D1RenderTarget, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
+    D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, IDWriteTextFormat, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_LIGHT,
@@ -45,6 +49,8 @@ pub enum OscHit {
     PlaylistHeader,
     PlaylistItem(usize),
     PlaylistScrollbar(f32),
+    ThumbDockBg,
+    ThumbDockItem(usize),
     BottomBarBg,
     WelcomeOpenFile,
     WelcomeOpenFolder,
@@ -82,6 +88,7 @@ pub struct OscViewData<'a> {
     pub img_w: u32,
     pub img_h: u32,
     pub zoom: f64,
+    pub library_id: u64,
     pub item_index: usize,
     pub item_count: usize,
     pub frame_index: usize,
@@ -92,6 +99,9 @@ pub struct OscViewData<'a> {
     pub hover_x: f32,
     pub playlist_names: &'a [String],
     pub playlist_scroll_pos: f32,
+    pub dock_scroll_pos: f32,
+    pub dock_mag_amt: f32,
+    pub dock_hover_u: f32,
 }
 
 impl<'a> OscViewData<'a> {
@@ -178,6 +188,27 @@ struct WelcomeLayout {
     hint_y: f32,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ThumbDockItemGeom {
+    idx: usize,
+    card: Rect4,
+    scale: f32,
+    dot_cx: f32,
+    dot_cy: f32,
+}
+
+struct ThumbDockLayout {
+    shelf: Rect4,
+    inner_clip: Rect4,
+    base_slot: f32,
+    min_scroll: f32,
+    max_scroll: f32,
+    cx: f32,
+    first_idx: usize,
+    last_idx: usize,
+    items: Vec<ThumbDockItemGeom>,
+}
+
 struct OscLayout {
     s: f32,
     m: OscMetrics,
@@ -191,6 +222,7 @@ struct OscLayout {
     top_title_rect: Option<Rect4>,
     top_right: Option<Rect4>,
     top_btns: Vec<(OscHit, Rect4)>,
+    thumb_dock: Option<ThumbDockLayout>,
     bot: Option<Rect4>,
     bot_has_scrub: bool,
     scrub_l: f32,
@@ -326,7 +358,143 @@ impl OscLayout {
             }
         }
 
-        // ========== 4-TIER RESPONSIVE BOTTOM DOCK (Image View ONLY, hidden on Welcome & Micro!) ==========
+        // ========== SEPARATED macOS DOCK THUMBNAIL BAR (Multi-image folders / archives) ==========
+        let mut thumb_dock: Option<ThumbDockLayout> = None;
+        if data.has_image && data.item_count > 1 && dw >= 280.0 && dh >= 215.0 {
+            let full_dock = dh >= 300.0 && dw >= 420.0;
+            let base_thumb = if full_dock { (42.0 * s).round() } else { (34.0 * s).round() };
+            let gap = if full_dock { (6.0 * s).round() } else { (5.0 * s).round() };
+            let base_slot = base_thumb + gap;
+            let peak_mag = if full_dock { 0.68f32 } else { 0.46f32 };
+            let shelf_h = if full_dock { (54.0 * s).round() } else { (45.0 * s).round() };
+            let inset_b = (10.0 * s).round();
+            let shelf_b = vb - inset_b + bot_dy;
+            let shelf_t = shelf_b - shelf_h;
+            let cx = (vl + vr) * 0.5;
+            let max_shelf_w = (vw - 20.0 * s).min(780.0 * s).max(base_slot + 20.0 * s);
+            let pad_x = (10.0 * s).round();
+            let max_inner_w = (max_shelf_w - pad_x * 2.0).max(base_slot);
+
+            let n = data.item_count;
+            let nf = n as f32;
+            let half_cap = (max_inner_w / base_slot) * 0.5;
+            let (min_scroll, max_scroll) = if nf * base_slot <= max_inner_w {
+                let mid = nf * 0.5;
+                (mid, mid)
+            } else {
+                let lo = half_cap;
+                let hi = (nf - half_cap).max(lo);
+                (lo, hi)
+            };
+            let scroll = data.dock_scroll_pos.clamp(min_scroll, max_scroll);
+            let mag = data.dock_mag_amt.clamp(0.0, 1.0);
+            let hover_u = data.dock_hover_u.clamp(0.0, nf);
+
+            let first_idx = ((scroll - half_cap - 4.0).floor() as isize).max(0) as usize;
+            let last_idx = ((scroll + half_cap + 4.0).ceil() as usize).min(n - 1);
+            let count = last_idx.saturating_sub(first_idx) + 1;
+
+            let mut scales = Vec::with_capacity(count);
+            let mut widths = Vec::with_capacity(count);
+            let radius_u = 2.65f32;
+            for i in first_idx..=last_idx {
+                let d = ((i as f32 + 0.5) - hover_u).abs();
+                let sc = if mag > 0.002 && d < radius_u {
+                    let c = (std::f32::consts::FRAC_PI_2 * d / radius_u).cos();
+                    1.0 + peak_mag * mag * c * c
+                } else {
+                    1.0
+                };
+                scales.push(sc);
+                widths.push(base_slot * sc);
+            }
+
+            let mut slot_l = vec![0.0f32; count];
+            let mut slot_r = vec![0.0f32; count];
+            if mag <= 0.002 {
+                for (k, i) in (first_idx..=last_idx).enumerate() {
+                    let l = cx + (i as f32 - scroll) * base_slot;
+                    slot_l[k] = l;
+                    slot_r[k] = l + base_slot;
+                }
+            } else {
+                let anchor_u = hover_u.clamp(first_idx as f32, (last_idx + 1) as f32 - 1e-4);
+                let anchor_idx = (anchor_u.floor() as usize).clamp(first_idx, last_idx);
+                let ak = anchor_idx - first_idx;
+                let frac = (anchor_u - anchor_idx as f32).clamp(0.0, 1.0);
+                let anchor_x = cx + (anchor_u - scroll) * base_slot;
+                slot_l[ak] = anchor_x - frac * widths[ak];
+                slot_r[ak] = anchor_x + (1.0 - frac) * widths[ak];
+                for k in (ak + 1)..count {
+                    slot_l[k] = slot_r[k - 1];
+                    slot_r[k] = slot_l[k] + widths[k];
+                }
+                for k in (0..ak).rev() {
+                    slot_r[k] = slot_l[k + 1];
+                    slot_l[k] = slot_r[k] - widths[k];
+                }
+            }
+
+            let content_l = slot_l.first().copied().unwrap_or(cx - base_slot * 0.5);
+            let content_r = slot_r.last().copied().unwrap_or(cx + base_slot * 0.5);
+            let shelf_min_l = (cx - max_shelf_w * 0.5).max(vl + 10.0 * s);
+            let shelf_max_r = (cx + max_shelf_w * 0.5).min(vr - 10.0 * s);
+            let shelf_l = (content_l - pad_x).clamp(shelf_min_l, cx - base_slot * 0.5);
+            let shelf_r = (content_r + pad_x).clamp(cx + base_slot * 0.5, shelf_max_r);
+            let shelf = Rect4 {
+                l: shelf_l,
+                t: shelf_t,
+                r: shelf_r,
+                b: shelf_b,
+            };
+            let inner_clip = Rect4 {
+                l: shelf.l + 4.0 * s,
+                t: vt,
+                r: shelf.r - 4.0 * s,
+                b: shelf.b + 4.0 * s,
+            };
+
+            let baseline_y = shelf_b - 7.5 * s;
+            let dot_cy = shelf_b - 3.6 * s;
+            let mut items = Vec::with_capacity(count);
+            for (k, i) in (first_idx..=last_idx).enumerate() {
+                let sc = scales[k];
+                let sz = base_thumb * sc;
+                let scx = (slot_l[k] + slot_r[k]) * 0.5;
+                let lift = 3.5 * s * (sc - 1.0);
+                let cb = baseline_y - lift;
+                let ct = cb - sz;
+                let card = Rect4 {
+                    l: scx - sz * 0.5,
+                    t: ct,
+                    r: scx + sz * 0.5,
+                    b: cb,
+                };
+                if card.r >= inner_clip.l - 4.0 * s && card.l <= inner_clip.r + 4.0 * s {
+                    items.push(ThumbDockItemGeom {
+                        idx: i,
+                        card,
+                        scale: sc,
+                        dot_cx: scx,
+                        dot_cy,
+                    });
+                }
+            }
+
+            thumb_dock = Some(ThumbDockLayout {
+                shelf,
+                inner_clip,
+                base_slot,
+                min_scroll,
+                max_scroll,
+                cx,
+                first_idx,
+                last_idx,
+                items,
+            });
+        }
+
+        // ========== SEPARATED FLOATING BOTTOM CONTROL CAPSULE (Slim Single-Row; Scrub ONLY for Animated GIF/APNG/WebP!) ==========
         let mut bot = None;
         let mut bot_has_scrub = false;
         let mut scrub_l = 0.0;
@@ -337,10 +505,21 @@ impl OscLayout {
         if data.has_image && dw >= 210.0 && dh >= 175.0 {
             let inset = if dw >= 520.0 { (14.0 * s).round() } else { (10.0 * s).round() };
             let cx = (vl + vr) * 0.5;
+            let bot_bottom = if let Some(ref td) = thumb_dock {
+                let clear = if dh >= 300.0 && dw >= 420.0 {
+                    (58.0 * s).round()
+                } else {
+                    (40.0 * s).round()
+                };
+                td.shelf.t - clear
+            } else {
+                vb - inset + bot_dy
+            };
+            let anim_scrub = data.is_animated && data.frame_count > 1 && dw >= 340.0 && dh >= 230.0;
             if dw < 340.0 || dh < 230.0 {
-                // Tier 1 Compact Bottom: single-row essential buttons, NO scrub track, zero collision!
+                // Tier 1 Compact Bottom: single-row essential buttons
                 bot_has_scrub = false;
-                let bot_h = (38.0 * s).round();
+                let bot_h = (34.0 * s).round();
                 let bw = (32.0 * s).round();
                 let mut items: Vec<(OscHit, f32)> = Vec::with_capacity(5);
                 if data.is_animated {
@@ -355,80 +534,88 @@ impl OscLayout {
                 let dock_w = (total_btn_w + pad_x * 2.0).min(vw - inset * 2.0);
                 let b = Rect4 {
                     l: (cx - dock_w * 0.5).round(),
-                    t: vb - inset - bot_h + bot_dy,
+                    t: bot_bottom - bot_h,
                     r: (cx + dock_w * 0.5).round(),
-                    b: vb - inset + bot_dy,
+                    b: bot_bottom,
                 };
-                bot = Some(b);
-                let mut lx = b.l + ((b.w() - total_btn_w) * 0.5).max(4.0 * s);
-                for (hit, w_i) in items {
-                    if lx + w_i <= b.r - 2.0 * s {
-                        bot_btns.push((hit, Rect4 { l: lx, t: b.t, r: lx + w_i, b: b.b }));
+                if b.t > vt + m.top_h + 6.0 * s {
+                    bot = Some(b);
+                    let mut lx = b.l + ((b.w() - total_btn_w) * 0.5).max(4.0 * s);
+                    for (hit, w_i) in items {
+                        if lx + w_i <= b.r - 2.0 * s {
+                            bot_btns.push((hit, Rect4 { l: lx, t: b.t, r: lx + w_i, b: b.b }));
+                        }
+                        lx += w_i;
                     }
-                    lx += w_i;
                 }
             } else {
                 // Tier 2 (Medium: 340..520dp) & Tier 3 (Full: >=520dp)
-                bot_has_scrub = true;
+                bot_has_scrub = anim_scrub;
                 let tier3 = dw >= 520.0;
-                let bot_h = (52.0 * s).round();
-                let dock_w = (vw - inset * 2.0).min(640.0 * s);
+                let bot_h = if bot_has_scrub {
+                    (50.0 * s).round()
+                } else {
+                    (36.0 * s).round()
+                };
+                let dock_w = (vw - inset * 2.0).min(580.0 * s);
                 let b = Rect4 {
                     l: (cx - dock_w * 0.5).round(),
-                    t: vb - inset - bot_h + bot_dy,
+                    t: bot_bottom - bot_h,
                     r: (cx + dock_w * 0.5).round(),
-                    b: vb - inset + bot_dy,
+                    b: bot_bottom,
                 };
-                bot = Some(b);
-                let sc_pad = (20.0 * s).round();
-                scrub_l = b.l + sc_pad;
-                scrub_r = (b.r - sc_pad).max(scrub_l + 1.0);
+                if b.t > vt + m.top_h + 6.0 * s {
+                    bot = Some(b);
+                    let sc_pad = (20.0 * s).round();
+                    scrub_l = b.l + sc_pad;
+                    scrub_r = (b.r - sc_pad).max(scrub_l + 1.0);
 
-                let row_t = b.t + m.scrub_h;
-                let row_b = b.b;
-                let lbtn_w = if tier3 { (34.0 * s).round() } else { (32.0 * s).round() };
-                let rbtn_w = if tier3 { (32.0 * s).round() } else { (30.0 * s).round() };
-                let mut lx = b.l + (12.0 * s).round();
-                let mut rx = b.r - (12.0 * s).round();
+                    let row_t = if bot_has_scrub { b.t + m.scrub_h } else { b.t };
+                    let row_b = b.b;
+                    let lbtn_w = if tier3 { (32.0 * s).round() } else { (30.0 * s).round() };
+                    let rbtn_w = if tier3 { (30.0 * s).round() } else { (28.0 * s).round() };
+                    let mut lx = b.l + (12.0 * s).round();
+                    let mut rx = b.r - (12.0 * s).round();
 
-                if data.is_animated {
-                    bot_btns.push((OscHit::BtnPlayPause, Rect4 { l: lx, t: row_t, r: lx + lbtn_w, b: row_b }));
-                    lx += lbtn_w;
-                }
-                for hit in [OscHit::BtnPrev, OscHit::BtnNext, OscHit::BtnOpen] {
-                    bot_btns.push((hit, Rect4 { l: lx, t: row_t, r: lx + lbtn_w, b: row_b }));
-                    lx += lbtn_w;
-                }
-
-                let right_hits: &[(OscHit, f32)] = if tier3 {
-                    &[
-                        (OscHit::BtnPlaylist, rbtn_w),
-                        (OscHit::BtnPreferences, rbtn_w),
-                        (OscHit::BtnOsd, rbtn_w),
-                        (OscHit::BtnRotateCw, rbtn_w),
-                        (OscHit::BtnActual100, (64.0 * s).round()),
-                    ]
-                } else {
-                    &[
-                        (OscHit::BtnPlaylist, rbtn_w),
-                        (OscHit::BtnPreferences, rbtn_w),
-                        (OscHit::BtnRotateCw, rbtn_w),
-                        (OscHit::BtnActual100, (60.0 * s).round()),
-                    ]
-                };
-                for &(hit, rw_i) in right_hits {
-                    if rx - rw_i >= lx + 8.0 * s {
-                        rx -= rw_i;
-                        bot_btns.push((hit, Rect4 { l: rx, t: row_t, r: rx + rw_i, b: row_b }));
+                    if data.is_animated {
+                        bot_btns.push((OscHit::BtnPlayPause, Rect4 { l: lx, t: row_t, r: lx + lbtn_w, b: row_b }));
+                        lx += lbtn_w;
                     }
-                }
-                if rx - lx >= 106.0 * s {
-                    bot_info_rect = Some(Rect4 {
-                        l: lx + 8.0 * s,
-                        t: row_t,
-                        r: rx - 8.0 * s,
-                        b: row_b,
-                    });
+                    for hit in [OscHit::BtnPrev, OscHit::BtnNext, OscHit::BtnOpen] {
+                        bot_btns.push((hit, Rect4 { l: lx, t: row_t, r: lx + lbtn_w, b: row_b }));
+                        lx += lbtn_w;
+                    }
+
+                    let right_hits: &[(OscHit, f32)] = if tier3 {
+                        &[
+                            (OscHit::BtnPlaylist, rbtn_w),
+                            (OscHit::BtnPreferences, rbtn_w),
+                            (OscHit::BtnOsd, rbtn_w),
+                            (OscHit::BtnRotateCw, rbtn_w),
+                            (OscHit::BtnActual100, (64.0 * s).round()),
+                        ]
+                    } else {
+                        &[
+                            (OscHit::BtnPlaylist, rbtn_w),
+                            (OscHit::BtnPreferences, rbtn_w),
+                            (OscHit::BtnRotateCw, rbtn_w),
+                            (OscHit::BtnActual100, (60.0 * s).round()),
+                        ]
+                    };
+                    for &(hit, rw_i) in right_hits {
+                        if rx - rw_i >= lx + 8.0 * s {
+                            rx -= rw_i;
+                            bot_btns.push((hit, Rect4 { l: rx, t: row_t, r: rx + rw_i, b: row_b }));
+                        }
+                    }
+                    if rx - lx >= 106.0 * s {
+                        bot_info_rect = Some(Rect4 {
+                            l: lx + 8.0 * s,
+                            t: row_t,
+                            r: rx - 8.0 * s,
+                            b: row_b,
+                        });
+                    }
                 }
             }
         }
@@ -436,10 +623,15 @@ impl OscLayout {
         // ========== F6 FLOATING PLAYLIST DRAWER (permanent safe clearance from top & bottom bars!) ==========
         let playlist = if data.playlist_anim > 0.005 && vw >= m.playlist_w + 80.0 * s {
             let inset = (14.0 * s).round();
+            let bot_clearance = if thumb_dock.is_some() {
+                (76.0 * s).round()
+            } else {
+                (52.0 * s).round()
+            };
             let (pl_t, pl_b) = if vh >= 250.0 * s {
                 (
                     vt + inset + m.top_h + 10.0 * s,
-                    vb - inset - (52.0 * s).round() - 10.0 * s,
+                    vb - inset - bot_clearance - 10.0 * s,
                 )
             } else {
                 (vt + inset + m.top_h + 6.0 * s, vb - inset)
@@ -506,6 +698,7 @@ impl OscLayout {
             top_title_rect,
             top_right,
             top_btns,
+            thumb_dock,
             bot,
             bot_has_scrub,
             scrub_l,
@@ -521,6 +714,54 @@ impl OscLayout {
 pub fn scrub_track_bounds(data: &OscViewData<'_>) -> (f32, f32) {
     let lay = OscLayout::compute(data);
     (lay.scrub_l, lay.scrub_r)
+}
+
+/// Returns `(shelf_l, shelf_t, shelf_r, shelf_b, base_slot, min_scroll, max_scroll)` when macOS Thumbnail Dock is active.
+pub fn dock_metrics(data: &OscViewData<'_>) -> Option<(f32, f32, f32, f32, f32, f32, f32)> {
+    let lay = OscLayout::compute(data);
+    let td = lay.thumb_dock?;
+    Some((
+        td.shelf.l,
+        td.shelf.t,
+        td.shelf.r,
+        td.shelf.b,
+        td.base_slot,
+        td.min_scroll,
+        td.max_scroll,
+    ))
+}
+
+/// Compute continuous item coordinate `u` under client X for smooth macOS Dock cosine-bell magnification.
+pub fn dock_u_at_x(data: &OscViewData<'_>, x: f32) -> f32 {
+    let lay = OscLayout::compute(data);
+    let Some(td) = lay.thumb_dock else {
+        return data.item_index as f32 + 0.5;
+    };
+    let scroll = data.dock_scroll_pos.clamp(td.min_scroll, td.max_scroll);
+    (scroll + (x - td.cx) / td.base_slot.max(1.0)).clamp(0.0, data.item_count as f32)
+}
+
+/// Visible index span `[first, last]` (with small lookahead) for GPU thumbnail bitmap upload.
+pub fn dock_visible_index_range(data: &OscViewData<'_>) -> Option<(usize, usize)> {
+    let lay = OscLayout::compute(data);
+    let td = lay.thumb_dock?;
+    Some((td.first_idx, td.last_idx))
+}
+
+/// Returns `true` when `(x, y)` lies inside the macOS Thumbnail Dock interactive magnification band.
+pub fn is_in_thumb_dock_hover_band(data: &OscViewData<'_>, x: f32, y: f32) -> bool {
+    if data.bot_alpha < 0.05 {
+        return false;
+    }
+    let lay = OscLayout::compute(data);
+    let Some(td) = lay.thumb_dock else {
+        return false;
+    };
+    let top_guard = td.shelf.t - 28.0 * lay.s * data.dock_mag_amt.clamp(0.0, 1.0) - 6.0 * lay.s;
+    x >= td.shelf.l - 6.0 * lay.s
+        && x <= td.shelf.r + 6.0 * lay.s
+        && y >= top_guard
+        && y <= td.shelf.b + 8.0 * lay.s
 }
 
 /// Returns `(track_top, track_bottom, max_scroll_rows)` for interactive playlist scrollbar dragging.
@@ -704,6 +945,30 @@ pub fn collect_glass_quads(data: &OscViewData<'_>, osd_rect: Option<[f32; 4]>) -
 
     let ba = data.bot_alpha.clamp(0.0, 1.0);
     if ba > 0.004 {
+        if let Some(ref td) = lay.thumb_dock {
+            quads.push(mk_sheet(
+                td.shelf.l,
+                td.shelf.t,
+                td.shelf.w(),
+                td.shelf.h(),
+                16.0 * s,
+                ba,
+            ));
+            if let OscHit::ThumbDockItem(hidx) = data.hover_hit {
+                if let Some(it) = td.items.iter().find(|it| it.idx == hidx) {
+                    if let Some((tip_r, _)) = compute_thumb_dock_tip(&lay, data, it) {
+                        quads.push(mk_sheet(
+                            tip_r.l,
+                            tip_r.t,
+                            tip_r.w(),
+                            tip_r.h(),
+                            tip_r.h() * 0.5,
+                            ba,
+                        ));
+                    }
+                }
+            }
+        }
         if let Some(bot) = lay.bot {
             quads.push(mk_pill(bot, ba));
             if lay.bot_has_scrub {
@@ -725,6 +990,35 @@ pub fn collect_glass_quads(data: &OscViewData<'_>, osd_rect: Option<[f32; 4]>) -
     }
 
     quads
+}
+
+fn compute_thumb_dock_tip(
+    lay: &OscLayout,
+    data: &OscViewData<'_>,
+    it: &ThumbDockItemGeom,
+) -> Option<(Rect4, String)> {
+    let s = lay.s;
+    let name = data.playlist_names.get(it.idx).map(|n| n.as_str()).unwrap_or("");
+    let tip_text = format!("{} / {}  {}", it.idx + 1, data.item_count.max(1), name);
+    let max_w = ((lay.vr - lay.vl) - 24.0 * s).max(96.0 * s).min(380.0 * s);
+    let tip_w = ((tip_text.chars().count() as f32) * 7.3 * s + 24.0 * s).clamp(96.0 * s, max_w);
+    let tip_h = (26.0 * s).round();
+    let cx = (it.card.l + it.card.r) * 0.5;
+    let tx = (cx - tip_w * 0.5)
+        .clamp(lay.vl + 12.0 * s, (lay.vr - tip_w - 12.0 * s).max(lay.vl + 12.0 * s));
+    let ty = it.card.t - tip_h - 8.0 * s;
+    if ty <= lay.vt + 4.0 * s {
+        return None;
+    }
+    Some((
+        Rect4 {
+            l: tx,
+            t: ty,
+            r: tx + tip_w,
+            b: ty + tip_h,
+        },
+        tip_text,
+    ))
 }
 
 fn format_scrub_tip(data: &OscViewData<'_>, t: f32) -> Option<String> {
@@ -862,8 +1156,20 @@ pub fn hit_test(data: &OscViewData<'_>, x: f32, y: f32) -> OscHit {
         }
     }
 
-    // 4. Bottom Floating Dock (ONLY interactive when bot_alpha > 0.05!)
+    // 4. Bottom macOS Thumbnail Dock & Separated Control Capsule (ONLY interactive when bot_alpha > 0.05!)
     if data.bot_alpha > 0.05 {
+        if let Some(ref td) = lay.thumb_dock {
+            if x >= td.inner_clip.l && x <= td.inner_clip.r {
+                for it in td.items.iter().rev() {
+                    if it.card.contains(x, y) {
+                        return OscHit::ThumbDockItem(it.idx);
+                    }
+                }
+            }
+            if td.shelf.contains(x, y) {
+                return OscHit::ThumbDockBg;
+            }
+        }
         if let Some(bot) = lay.bot {
             if bot.contains(x, y) {
                 if lay.bot_has_scrub && y < bot.t + lay.m.scrub_h {
@@ -947,8 +1253,14 @@ unsafe fn draw_rect_s(
 }
 
 /// Draw crisp Direct2D UI for both `LightCard` (adaptive Light/Dark floating card + custom studio accent)
-/// and `LiquidGlass` (adaptive bright/dark optical glass), with independent Top/Bottom frosted gray media bars.
-pub unsafe fn draw_osc(rt: &ID2D1RenderTarget, fonts: &OscFonts, data: &OscViewData<'_>) {
+/// and `LiquidGlass` (adaptive bright/dark optical glass), with independent Top/Bottom frosted gray media bars
+/// and a separated macOS Dock-style thumbnail bar.
+pub unsafe fn draw_osc(
+    rt: &ID2D1RenderTarget,
+    fonts: &OscFonts,
+    data: &OscViewData<'_>,
+    thumb_bitmaps: Option<&HashMap<(u64, usize), ID2D1Bitmap>>,
+) {
     let lay = OscLayout::compute(data);
     let s = lay.s;
     let is_glass = data.ui_theme == UiTheme::LiquidGlass;
@@ -1368,9 +1680,168 @@ pub unsafe fn draw_osc(rt: &ID2D1RenderTarget, fonts: &OscFonts, data: &OscViewD
         }
     }
 
-    // ========== 3. INDEPENDENT FLOATING BOTTOM DOCK (Image View ONLY) ==========
+    // ========== 3. SEPARATED macOS DOCK THUMBNAIL BAR & BOTTOM CONTROL CAPSULE ==========
     let ba = data.bot_alpha.clamp(0.0, 1.0);
     if ba > 0.004 {
+        if let Some(ref td) = lay.thumb_dock {
+            if let (
+                Ok(text_br),
+                Ok(muted_br),
+                Ok(tile_bg),
+                Ok(tile_bd),
+                Ok(active_ring),
+                Ok(dot_br),
+                Ok(shelf_rim),
+            ) = (
+                rt.CreateSolidColorBrush(&c(248, 250, 252, 0.98 * ba), None),
+                rt.CreateSolidColorBrush(&c(226, 232, 240, 0.72 * ba), None),
+                rt.CreateSolidColorBrush(&c(24, 28, 38, 0.82 * ba), None),
+                rt.CreateSolidColorBrush(&c(255, 255, 255, 0.24 * ba), None),
+                rt.CreateSolidColorBrush(&cf(ar, ag, ab, 0.96 * ba), None),
+                rt.CreateSolidColorBrush(&c(248, 250, 252, 0.96 * ba), None),
+                rt.CreateSolidColorBrush(&c(255, 255, 255, 0.16 * ba), None),
+            ) {
+                // Crisp subtle specular rim around the macOS Dock glass shelf
+                rt.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: td.shelf.d2d(),
+                        radiusX: 16.0 * s,
+                        radiusY: 16.0 * s,
+                    },
+                    &shelf_rim,
+                    1.0,
+                    None,
+                );
+
+                // Clip horizontally to shelf edges while keeping top open for upward macOS magnification!
+                rt.PushAxisAlignedClip(&td.inner_clip.d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+                // Sort drawing order by ascending scale so the largest hovered thumbnail always draws on top!
+                let mut draw_order: Vec<usize> = (0..td.items.len()).collect();
+                draw_order.sort_by(|&a, &b| {
+                    td.items[a]
+                        .scale
+                        .partial_cmp(&td.items[b].scale)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+
+                for k in draw_order {
+                    let it = td.items[k];
+                    let is_active = it.idx == data.item_index;
+                    let is_hovered = data.hover_hit == OscHit::ThumbDockItem(it.idx);
+                    let is_pressed = data.pressed_hit == OscHit::ThumbDockItem(it.idx);
+                    let card = if is_pressed {
+                        it.card.scale_centered(0.93, 0.93)
+                    } else {
+                        it.card
+                    };
+                    let rad = (card.w() * 0.175).clamp(5.0 * s, 14.0 * s);
+
+                    // Soft elevated contact shadow beneath magnified cards
+                    let lift_t = ((it.scale - 1.0) / 0.68).clamp(0.0, 1.0);
+                    if lift_t > 0.04 || is_active {
+                        let sh_alpha = (0.16 + 0.24 * lift_t) * ba;
+                        if let Ok(sh_br) = rt.CreateSolidColorBrush(&c(0, 0, 0, sh_alpha), None) {
+                            let sh_r = rect(
+                                card.l + 1.0 * s,
+                                card.t + (2.5 + 3.0 * lift_t) * s,
+                                card.r + 1.0 * s,
+                                card.b + (3.0 + 3.5 * lift_t) * s,
+                            );
+                            rt.FillRoundedRectangle(
+                                &D2D1_ROUNDED_RECT { rect: sh_r, radiusX: rad, radiusY: rad },
+                                &sh_br,
+                            );
+                        }
+                    }
+
+                    // Draw pre-baked rounded squircle ID2D1Bitmap or sleek numbered glass placeholder while loading
+                    let bmp_opt = thumb_bitmaps.and_then(|m| m.get(&(data.library_id, it.idx)));
+                    if let Some(bmp) = bmp_opt {
+                        rt.DrawBitmap(
+                            bmp,
+                            Some(&card.d2d()),
+                            ba,
+                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                            None,
+                        );
+                    } else {
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT { rect: card.d2d(), radiusX: rad, radiusY: rad },
+                            &tile_bg,
+                        );
+                        let num_str = format!("{}", it.idx + 1);
+                        draw_glass_text(
+                            rt,
+                            &num_str,
+                            &fonts.ui_11_center,
+                            &card.d2d(),
+                            &muted_br,
+                            0.30 * ba,
+                            s,
+                        );
+                    }
+
+                    // Crisp specular border or glowing active highlight border
+                    if is_active {
+                        rt.DrawRoundedRectangle(
+                            &D2D1_ROUNDED_RECT { rect: card.d2d(), radiusX: rad, radiusY: rad },
+                            &active_ring,
+                            (1.8 * s).max(1.5),
+                            None,
+                        );
+                    } else if is_hovered {
+                        if let Ok(hv_bd) = rt.CreateSolidColorBrush(&c(255, 255, 255, 0.65 * ba), None) {
+                            rt.DrawRoundedRectangle(
+                                &D2D1_ROUNDED_RECT { rect: card.d2d(), radiusX: rad, radiusY: rad },
+                                &hv_bd,
+                                (1.35 * s).max(1.2),
+                                None,
+                            );
+                        }
+                    } else {
+                        rt.DrawRoundedRectangle(
+                            &D2D1_ROUNDED_RECT { rect: card.d2d(), radiusX: rad, radiusY: rad },
+                            &tile_bd,
+                            1.0,
+                            None,
+                        );
+                    }
+
+                    // Classic macOS Dock active indicator dot centered beneath active image
+                    if is_active {
+                        rt.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: pt(it.dot_cx, it.dot_cy),
+                                radiusX: 2.2 * s,
+                                radiusY: 2.2 * s,
+                            },
+                            &dot_br,
+                        );
+                    }
+                }
+
+                rt.PopAxisAlignedClip();
+
+                // Floating macOS Dock label pill above the hovered magnified thumbnail
+                if let OscHit::ThumbDockItem(hidx) = data.hover_hit {
+                    if let Some(it) = td.items.iter().find(|it| it.idx == hidx) {
+                        if let Some((tip_r, tip_text)) = compute_thumb_dock_tip(&lay, data, it) {
+                            draw_glass_text(
+                                rt,
+                                &tip_text,
+                                &fonts.ui_11_center,
+                                &rect(tip_r.l + 8.0 * s, tip_r.t, tip_r.r - 8.0 * s, tip_r.b),
+                                &text_br,
+                                0.48 * ba,
+                                s,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
         if let Some(bot) = lay.bot {
             let Ok(text_br) = rt.CreateSolidColorBrush(&c(248, 250, 252, 0.98 * ba), None) else { return; };
             let Ok(muted_br) = rt.CreateSolidColorBrush(&c(241, 245, 249, 0.80 * ba), None) else { return; };

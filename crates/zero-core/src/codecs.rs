@@ -1,5 +1,6 @@
 use std::io::Cursor;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 use image::codecs::gif::GifDecoder;
@@ -37,6 +38,15 @@ pub struct DecodedImage {
     pub exif: ExifSummary,
     pub source_bytes: usize,
     pub decode_ms: f64,
+    /// Original vector source bytes for `.svg` / `.svgz` so zoomed views re-rasterize razor-sharp on demand.
+    pub vector_svg_data: Option<Arc<Vec<u8>>>,
+}
+
+/// Pure in-memory premultiplied BGRA8 squircle thumbnail ready for zero-copy Direct2D bitmap upload.
+#[derive(Debug, Clone)]
+pub struct DecodedThumb {
+    pub size: u32,
+    pub bgra_premul: Vec<u8>,
 }
 
 impl DecodedImage {
@@ -291,6 +301,57 @@ fn decode_svg(bytes: &[u8], target_max_edge: Option<u32>) -> Result<DecodedImage
         exif: ExifSummary::default(),
         source_bytes: 0,
         decode_ms: 0.0,
+        vector_svg_data: Some(Arc::new(bytes.to_vec())),
+    })
+}
+
+/// Dynamically re-rasterize an SVG/SVGZ vector sub-region `[u0, v0, u1, v1]` (normalized `0..1` in
+/// unrotated document space) at exact physical pixel size `(out_w, out_h)` for infinite-sharpness zoom.
+pub fn rasterize_svg_region(
+    svg_bytes: &[u8],
+    unrotated_norm_rect: [f64; 4],
+    out_w: u32,
+    out_h: u32,
+) -> Result<DecodedFrame, String> {
+    let ow = out_w.clamp(1, 4096);
+    let oh = out_h.clamp(1, 4096);
+    let u0 = unrotated_norm_rect[0].clamp(0.0, 0.9999);
+    let v0 = unrotated_norm_rect[1].clamp(0.0, 0.9999);
+    let u1 = unrotated_norm_rect[2].clamp(u0 + 1e-4, 1.0);
+    let v1 = unrotated_norm_rect[3].clamp(v0 + 1e-4, 1.0);
+
+    let opt = resvg::usvg::Options::default();
+    let tree = resvg::usvg::Tree::from_data(svg_bytes, &opt)
+        .map_err(|e| format!("SVG 矢量重采样解析失败: {e}"))?;
+    let size = tree.size();
+    let tree_w = size.width().max(1.0) as f64;
+    let tree_h = size.height().max(1.0) as f64;
+
+    let sx = (ow as f64 / ((u1 - u0) * tree_w)) as f32;
+    let sy = (oh as f64 / ((v1 - v0) * tree_h)) as f32;
+    let tx = -(u0 * tree_w * sx as f64) as f32;
+    let ty = -(v0 * tree_h * sy as f64) as f32;
+
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(ow, oh)
+        .ok_or_else(|| "SVG 矢量重采样画布分配失败".to_string())?;
+    let xf = resvg::tiny_skia::Transform::from_scale(sx, sy).post_translate(tx, ty);
+    resvg::render(&tree, xf, &mut pixmap.as_mut());
+
+    let mut rgba = pixmap.take();
+    for px in rgba.chunks_exact_mut(4) {
+        let a = px[3] as u32;
+        if a > 0 && a < 255 {
+            px[0] = ((px[0] as u32 * 255 + a / 2) / a).min(255) as u8;
+            px[1] = ((px[1] as u32 * 255 + a / 2) / a).min(255) as u8;
+            px[2] = ((px[2] as u32 * 255 + a / 2) / a).min(255) as u8;
+        }
+    }
+
+    Ok(DecodedFrame {
+        width: ow,
+        height: oh,
+        rgba,
+        delay_ms: 0,
     })
 }
 
@@ -363,6 +424,7 @@ fn decode_jxl(bytes: &[u8], opts: DecodeOptions) -> Result<DecodedImage, String>
         exif: ExifSummary::default(),
         source_bytes: 0,
         decode_ms: 0.0,
+        vector_svg_data: None,
     })
 }
 
@@ -420,6 +482,7 @@ fn decode_gif(bytes: &[u8]) -> Result<DecodedImage, String> {
         exif: ExifSummary::default(),
         source_bytes: 0,
         decode_ms: 0.0,
+        vector_svg_data: None,
     })
 }
 
@@ -530,6 +593,7 @@ fn decode_png_or_apng(bytes: &[u8], opts: DecodeOptions) -> Result<DecodedImage,
                     exif: ExifSummary::default(),
                     source_bytes: 0,
                     decode_ms: 0.0,
+                    vector_svg_data: None,
                 });
             }
         }
@@ -571,6 +635,7 @@ fn decode_png_or_apng(bytes: &[u8], opts: DecodeOptions) -> Result<DecodedImage,
         exif,
         source_bytes: 0,
         decode_ms: 0.0,
+        vector_svg_data: None,
     })
 }
 
@@ -745,6 +810,7 @@ fn decode_webp(bytes: &[u8], opts: DecodeOptions) -> Result<DecodedImage, String
                 exif: ExifSummary::default(),
                 source_bytes: 0,
                 decode_ms: 0.0,
+                vector_svg_data: None,
             });
         }
     }
@@ -786,6 +852,7 @@ fn decode_webp(bytes: &[u8], opts: DecodeOptions) -> Result<DecodedImage, String
         exif,
         source_bytes: 0,
         decode_ms: 0.0,
+        vector_svg_data: None,
     })
 }
 
@@ -988,6 +1055,7 @@ fn decode_psd(bytes: &[u8]) -> Result<DecodedImage, String> {
         exif: ExifSummary::default(),
         source_bytes: 0,
         decode_ms: 0.0,
+        vector_svg_data: None,
     })
 }
 
@@ -1038,6 +1106,10 @@ fn decode_raw_embedded_preview(bytes: &[u8], ext: &str, opts: DecodeOptions) -> 
 
     let jpeg_bytes = best_slice?;
     let mut decoded = decode_via_image_crate(jpeg_bytes, "jpg", opts).ok()?;
+    // Skip tiny IFD1 thumbnails (e.g. 160x120 in RAF/ORF) so full-resolution WIC RAW decoder runs instead!
+    if decoded.width.max(decoded.height) < 480 {
+        return None;
+    }
     let raw_exif = extract_exif(bytes);
     if opts.enable_exif_orient && raw_exif.orientation != 1 && decoded.exif.orientation == 1 {
         let f = &mut decoded.frames[0];
@@ -1148,6 +1220,7 @@ fn decode_via_image_crate(bytes: &[u8], ext: &str, opts: DecodeOptions) -> Resul
         exif,
         source_bytes: 0,
         decode_ms: 0.0,
+        vector_svg_data: None,
     })
 }
 
@@ -1281,6 +1354,7 @@ fn decode_dds_uncompressed(bytes: &[u8]) -> Result<DecodedImage, String> {
         exif: ExifSummary::default(),
         source_bytes: 0,
         decode_ms: 0.0,
+        vector_svg_data: None,
     })
 }
 
@@ -1378,6 +1452,327 @@ fn decode_via_wic_memstream(bytes: &[u8], ext: &str, opts: DecodeOptions) -> Res
             exif,
             source_bytes: 0,
             decode_ms: 0.0,
+            vector_svg_data: None,
         })
+    }
+}
+
+/// Fast pure-in-memory squircle thumbnail decoder (zero file locks, zero disk cache).
+pub fn decode_thumbnail_file_unlocked(
+    path: &Path,
+    thumb_size: u32,
+    opts: DecodeOptions,
+) -> Result<DecodedThumb, String> {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    if let Some(ref e) = ext {
+        if is_supported_archive_ext(e) {
+            let arc = MemoryArchive::open_unlocked(path)
+                .map_err(|err| format!("读取压缩包缩略图失败: {err}"))?;
+            if arc.is_empty() {
+                return Err("压缩包无图片".into());
+            }
+            let (entry_name, entry_bytes) = arc
+                .read_entry(0)
+                .map_err(|err| format!("解压缩略图封面失败: {err}"))?;
+            let entry_ext = Path::new(&entry_name).extension().and_then(|s| s.to_str());
+            return decode_thumbnail_bytes(&entry_bytes, entry_ext, thumb_size, opts);
+        }
+    }
+    let bytes = read_bytes_unlocked(path).map_err(|e| format!("读取缩略图文件失败: {e}"))?;
+    decode_thumbnail_bytes(&bytes, ext.as_deref(), thumb_size, opts)
+}
+
+/// Fast pure-in-memory squircle thumbnail builder from raw image bytes.
+pub fn decode_thumbnail_bytes(
+    bytes: &[u8],
+    ext_hint: Option<&str>,
+    thumb_size: u32,
+    opts: DecodeOptions,
+) -> Result<DecodedThumb, String> {
+    let sz = thumb_size.clamp(48, 256);
+    let ext = ext_hint.map(|s| s.to_ascii_lowercase());
+    let ext_ref = ext.as_deref().unwrap_or("");
+
+    // Fast path 1: SVG / SVGZ directly at thumbnail size (~0.4ms)
+    if ext_ref == "svg" || ext_ref == "svgz" || looks_like_svg(bytes) {
+        if let Ok(img) = decode_svg(bytes, Some(sz * 2)) {
+            if let Some(f) = img.frames.first() {
+                return Ok(build_squircle_thumb(&f.rgba, f.width, f.height, sz, true));
+            }
+        }
+    }
+
+    // Fast path 2: GIF first frame only (avoids decoding 100+ frames!)
+    if ext_ref == "gif" || (bytes.len() >= 6 && (&bytes[..6] == b"GIF89a" || &bytes[..6] == b"GIF87a")) {
+        if let Ok(dec) = GifDecoder::new(Cursor::new(bytes)) {
+            if let Some(Ok(first)) = dec.into_frames().next() {
+                let buf = first.into_buffer();
+                let (w, h) = buf.dimensions();
+                return Ok(build_squircle_thumb(&buf.into_raw(), w, h, sz, false));
+            }
+        }
+    }
+
+    // Fast path 3: Camera RAW fast embedded JPEG thumbnail (even 160x120 IFD1 preview -> < 0.3ms!)
+    if matches!(
+        ext_ref,
+        "cr2" | "cr3" | "nef" | "arw" | "dng" | "raf" | "orf" | "rw2" | "pef" | "srw"
+    ) {
+        if let Some(img) = decode_raw_fast_thumb_preview(bytes, opts) {
+            if let Some(f) = img.frames.first() {
+                return Ok(build_squircle_thumb(&f.rgba, f.width, f.height, sz, false));
+            }
+        }
+    }
+
+    let img = decode_bytes_with_opts(bytes, ext_hint, Some(sz * 2), opts)?;
+    let f = img.frames.first().ok_or_else(|| "无有效帧".to_string())?;
+    Ok(build_squircle_thumb(&f.rgba, f.width, f.height, sz, false))
+}
+
+/// Fast RAW embedded JPEG scanner accepting small >= 2KB previews (like 160x120) for instant thumbnails.
+fn decode_raw_fast_thumb_preview(bytes: &[u8], opts: DecodeOptions) -> Option<DecodedImage> {
+    let mut best_small: Option<&[u8]> = None;
+    let mut i = 0usize;
+    while i + 4 < bytes.len() {
+        if bytes[i] == 0xFF && bytes[i + 1] == 0xD8 && bytes[i + 2] == 0xFF {
+            if let Some(end_rel) = find_jpeg_eoi(&bytes[i..]) {
+                if end_rel >= 2048 {
+                    let cand = &bytes[i..i + end_rel];
+                    // Prefer compact preview between 2KB..220KB for ultra-fast decode; fallback to smallest >= 2KB
+                    let take = match best_small {
+                        None => true,
+                        Some(prev) => {
+                            let prev_ideal = prev.len() >= 12_000 && prev.len() <= 220_000;
+                            let cand_ideal = cand.len() >= 12_000 && cand.len() <= 220_000;
+                            (cand_ideal && !prev_ideal)
+                                || (cand_ideal == prev_ideal && cand.len() < prev.len())
+                        }
+                    };
+                    if take {
+                        best_small = Some(cand);
+                    }
+                    i += end_rel;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let jpeg_bytes = best_small?;
+    let mut decoded = decode_via_image_crate(jpeg_bytes, "jpg", opts).ok()?;
+    let raw_exif = extract_exif(bytes);
+    if opts.enable_exif_orient && raw_exif.orientation != 1 && decoded.exif.orientation == 1 {
+        let f = &mut decoded.frames[0];
+        let (rot, nw, nh) = apply_orientation(
+            std::mem::take(&mut f.rgba),
+            f.width,
+            f.height,
+            raw_exif.orientation,
+        );
+        f.rgba = rot;
+        f.width = nw;
+        f.height = nh;
+        decoded.width = nw;
+        decoded.height = nh;
+    }
+    Some(decoded)
+}
+
+/// High-quality area-sampled `size × size` premultiplied BGRA8 squircle thumbnail with SDF anti-aliased corners.
+fn build_squircle_thumb(
+    rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    size: u32,
+    force_fit: bool,
+) -> DecodedThumb {
+    let sw = src_w.max(1) as f32;
+    let sh = src_h.max(1) as f32;
+    let s = size.max(16);
+    let sf = s as f32;
+
+    // Detect transparency (sample sparse grid) or extreme aspect ratio (ultra-long strips / banners)
+    let mut has_alpha = force_fit;
+    if !has_alpha && rgba.len() >= (src_w as usize * src_h as usize * 4) {
+        let step_y = (src_h / 16).max(1);
+        let step_x = (src_w / 16).max(1);
+        'alpha_scan: for y in (0..src_h).step_by(step_y as usize) {
+            for x in (0..src_w).step_by(step_x as usize) {
+                let idx = ((y * src_w + x) as usize) * 4;
+                if rgba[idx + 3] < 245 {
+                    has_alpha = true;
+                    break 'alpha_scan;
+                }
+            }
+        }
+    }
+    let aspect = sw / sh;
+    let use_fit = has_alpha || !(0.42..=2.35).contains(&aspect);
+
+    let mut out = vec![0u8; (s as usize) * (s as usize) * 4];
+    let rad = (sf * 0.175).clamp(6.0, 26.0);
+    let half = sf * 0.5;
+    let inner_half = half - rad;
+
+    // Destination image rect inside `[0..s, 0..s]`
+    let (dst_x0, dst_y0, dst_w, dst_h, crop_x0, crop_y0, crop_w, crop_h) = if use_fit {
+        let pad = sf * 0.08;
+        let avail = (sf - pad * 2.0).max(4.0);
+        let scale = (avail / sw).min(avail / sh);
+        let dw = (sw * scale).max(2.0);
+        let dh = (sh * scale).max(2.0);
+        let dx0 = (sf - dw) * 0.5;
+        let dy0 = (sf - dh) * 0.5;
+        (dx0, dy0, dw, dh, 0.0f32, 0.0f32, sw, sh)
+    } else if aspect > 1.0 {
+        let cw = sh;
+        let cx0 = (sw - cw) * 0.5;
+        (0.0f32, 0.0f32, sf, sf, cx0, 0.0f32, cw, sh)
+    } else {
+        let ch = sw;
+        let cy0 = (sh - ch) * 0.5;
+        (0.0f32, 0.0f32, sf, sf, 0.0f32, cy0, sw, ch)
+    };
+
+    let tile_bg_r = 24.0f32;
+    let tile_bg_g = 28.0f32;
+    let tile_bg_b = 38.0f32;
+    let tile_bg_a = 0.88f32;
+
+    for dy in 0..s {
+        let py = dy as f32 + 0.5;
+        let ry = (py - half).abs() - inner_half;
+        for dx in 0..s {
+            let px = dx as f32 + 0.5;
+            let rx = (px - half).abs() - inner_half;
+            let qx = rx.max(0.0);
+            let qy = ry.max(0.0);
+            let sdf = (qx * qx + qy * qy).sqrt() + rx.max(ry).min(0.0) - rad;
+            let corner_cov = (0.5 - sdf).clamp(0.0, 1.0);
+            if corner_cov <= 0.001 {
+                continue;
+            }
+
+            let (mut r, mut g, mut b, mut a) = if use_fit {
+                (tile_bg_r, tile_bg_g, tile_bg_b, tile_bg_a)
+            } else {
+                (0.0f32, 0.0f32, 0.0f32, 1.0f32)
+            };
+
+            if px >= dst_x0 && px <= dst_x0 + dst_w && py >= dst_y0 && py <= dst_y0 + dst_h {
+                let u0 = ((px - 0.5 - dst_x0) / dst_w).clamp(0.0, 1.0);
+                let u1 = ((px + 0.5 - dst_x0) / dst_w).clamp(0.0, 1.0);
+                let v0 = ((py - 0.5 - dst_y0) / dst_h).clamp(0.0, 1.0);
+                let v1 = ((py + 0.5 - dst_y0) / dst_h).clamp(0.0, 1.0);
+
+                let sx0 = (crop_x0 + u0 * crop_w).floor().clamp(0.0, sw - 1.0) as u32;
+                let sx1 = (crop_x0 + u1 * crop_w).ceil().clamp(sx0 as f32 + 1.0, sw) as u32;
+                let sy0 = (crop_y0 + v0 * crop_h).floor().clamp(0.0, sh - 1.0) as u32;
+                let sy1 = (crop_y0 + v1 * crop_h).ceil().clamp(sy0 as f32 + 1.0, sh) as u32;
+
+                // Area-average up to 4x4 grid inside source footprint for crisp anti-aliased thumbnails
+                let step_x = ((sx1 - sx0) / 4).max(1);
+                let step_y = ((sy1 - sy0) / 4).max(1);
+                let mut sr = 0.0f32;
+                let mut sg = 0.0f32;
+                let mut sb = 0.0f32;
+                let mut sa = 0.0f32;
+                let mut cnt = 0.0f32;
+                let mut sy = sy0;
+                while sy < sy1 {
+                    let mut sx = sx0;
+                    while sx < sx1 {
+                        let si = ((sy * src_w + sx) as usize) * 4;
+                        if si + 4 <= rgba.len() {
+                            let pa = rgba[si + 3] as f32 / 255.0;
+                            sr += rgba[si] as f32 * pa;
+                            sg += rgba[si + 1] as f32 * pa;
+                            sb += rgba[si + 2] as f32 * pa;
+                            sa += pa;
+                            cnt += 1.0;
+                        }
+                        sx += step_x;
+                    }
+                    sy += step_y;
+                }
+                if cnt > 0.0 {
+                    let img_a = (sa / cnt).clamp(0.0, 1.0);
+                    let (img_r, img_g, img_b) = if sa > 1e-4 {
+                        (sr / sa, sg / sa, sb / sa)
+                    } else {
+                        (0.0, 0.0, 0.0)
+                    };
+                    if use_fit {
+                        let out_a = img_a + tile_bg_a * (1.0 - img_a);
+                        if out_a > 1e-4 {
+                            r = (img_r * img_a + tile_bg_r * tile_bg_a * (1.0 - img_a)) / out_a;
+                            g = (img_g * img_a + tile_bg_g * tile_bg_a * (1.0 - img_a)) / out_a;
+                            b = (img_b * img_a + tile_bg_b * tile_bg_a * (1.0 - img_a)) / out_a;
+                            a = out_a;
+                        }
+                    } else {
+                        r = img_r * img_a + tile_bg_r * (1.0 - img_a);
+                        g = img_g * img_a + tile_bg_g * (1.0 - img_a);
+                        b = img_b * img_a + tile_bg_b * (1.0 - img_a);
+                        a = 1.0;
+                    }
+                }
+            }
+
+            let final_a = (a * corner_cov).clamp(0.0, 1.0);
+            let di = ((dy * s + dx) as usize) * 4;
+            out[di] = (b * final_a + 0.5).clamp(0.0, 255.0) as u8;
+            out[di + 1] = (g * final_a + 0.5).clamp(0.0, 255.0) as u8;
+            out[di + 2] = (r * final_a + 0.5).clamp(0.0, 255.0) as u8;
+            out[di + 3] = (final_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        }
+    }
+
+    DecodedThumb {
+        size: s,
+        bgra_premul: out,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn svg_region_rasterizer_stays_razor_sharp_at_8x_zoom() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100">
+            <rect width="100" height="100" fill="#000000"/>
+            <line x1="0" y1="0" x2="100" y2="100" stroke="#ffffff" stroke-width="2"/>
+        </svg>"##;
+        let base = decode_bytes(svg, Some("svg"), None).expect("decode svg");
+        assert!(base.vector_svg_data.is_some());
+
+        // Render central 12.5% x 12.5% crop (equivalent to 8x magnification of 1024px) at 256x256
+        let patch = rasterize_svg_region(svg, [0.4375, 0.4375, 0.5625, 0.5625], 256, 256)
+            .expect("rasterize 8x patch");
+        assert_eq!(patch.width, 256);
+        assert_eq!(patch.height, 256);
+        // Diagonal center pixel (128,128) must be pure white, while off-diagonal (128,60) must be pure black
+        let diag = ((128 * 256 + 128) * 4) as usize;
+        let bg = ((60 * 256 + 128) * 4) as usize;
+        assert!(patch.rgba[diag] >= 245, "diagonal should be sharp white");
+        assert!(patch.rgba[bg] <= 10, "background should be pure black");
+    }
+
+    #[test]
+    fn squircle_thumbnail_has_transparent_outer_corners_and_opaque_center() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="#ff3366"/></svg>"##;
+        let thumb = decode_thumbnail_bytes(svg, Some("svg"), 112, DecodeOptions::default())
+            .expect("decode thumb");
+        assert_eq!(thumb.size, 112);
+        assert_eq!(thumb.bgra_premul.len(), 112 * 112 * 4);
+        assert_eq!(thumb.bgra_premul[3], 0, "top-left pixel outside rounded corner must be transparent");
+        let mid = ((56 * 112 + 56) * 4) as usize;
+        assert!(thumb.bgra_premul[mid + 3] >= 220, "center must be visible");
     }
 }

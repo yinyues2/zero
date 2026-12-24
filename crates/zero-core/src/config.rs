@@ -744,12 +744,35 @@ pub fn snap_window_rect(mut rc: WinRect, work: WinRect, mon: WinRect, snap_px: i
     rc
 }
 
-/// Center-anchored whole-window zoom without picture-frame borders:
+/// Decompose a desired screen-space image origin (`desired_img_origin`, where `img_pixel 0` sits
+/// on screen) into `(win_origin, pan)` for a window of length `win_len` displaying an image of
+/// scaled length `scaled_len`, keeping `win_origin` as close as possible to `preferred_win_origin`
+/// without clipping the image inside the window buffer.
+pub fn decompose_oversized_axis(
+    desired_img_origin: f64,
+    scaled_len: f64,
+    win_len: i32,
+    preferred_win_origin: i32,
+    min_win_origin: i32,
+    max_win_origin: i32,
+) -> (i32, f64) {
+    let max_pan = ((scaled_len - win_len as f64) * 0.5).max(0.0);
+    let lo = desired_img_origin;
+    let hi = desired_img_origin + 2.0 * max_pan;
+    let raw_win = (preferred_win_origin as f64).clamp(lo, hi).round() as i32;
+    let win_origin = raw_win.clamp(min_win_origin, max_win_origin.max(min_win_origin));
+    let pan = (desired_img_origin - win_origin as f64 + max_pan).clamp(-max_pan, max_pan);
+    (win_origin, pan)
+}
+
+/// Whole-window zoom without picture-frame borders:
 /// - Resizes the ENTIRE window to exact image aspect ratio `(iw * new_zoom, ih * new_zoom)` cleanly,
 ///   even beyond the monitor work area up to `MAX_WINDOW_ZOOM_DIM` (`4096px`), with ZERO black bars!
-/// - Keeps the window's desktop center `(win_cx, win_cy)` anchored in place so zooming in/out NEVER
-///   causes the window to drift sideways across the desktop when the cursor is off-center.
-/// - Beyond `MAX_WINDOW_ZOOM_DIM`, caps the window aspect-locked at 4096px and switches seamlessly to internal pan.
+/// - Keeps horizontal desktop center anchored for normal widths (`<= 4096px`) so zooming with cursor
+///   on left/right never causes sideways desktop drift.
+/// - For tall / zoomed images exceeding monitor work height (`sh_f > work_h`, e.g. `960x9600` long
+///   screenshots), anchors the exact vertical pixel under the cursor and decomposes `(new_top, new_pan_y)`
+///   via `decompose_oversized_axis` so the top (`0px`) and bottom (`ih`) never get clipped off-screen!
 /// Returns `(new_window_rect, clamped_new_zoom, new_pan_x, new_pan_y)`.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_window_zoom_rect(
@@ -788,38 +811,71 @@ pub fn compute_window_zoom_rect(
     let max_dim = MAX_WINDOW_ZOOM_DIM as f64;
 
     // Independent per-axis MAX_WINDOW_ZOOM_DIM cap: keeps full readable width on ultra-long images
-    // (e.g. 1080x12000 at 100% -> 1080x4096 instead of shrinking width) with zero black bars!
+    // (e.g. 960x9600 at 100% -> 960x4096 instead of shrinking width) with zero black bars!
     let new_w = sw_f.round().clamp(1.0, max_dim) as i32;
     let new_h = sh_f.round().clamp(1.0, max_dim) as i32;
-    let capped = sw_f > max_dim || sh_f > max_dim;
 
-    // Anchor window desktop center so zooming with cursor on left/right NEVER drifts the window sideways!
-    let win_cx = (old_win.left + old_win.right) as f64 * 0.5;
-    let win_cy = (old_win.top + old_win.bottom) as f64 * 0.5;
     let min_vis_x = 80.min(new_w).min(work_w);
     let min_vis_y = 60.min(new_h).min(work_h);
-    let new_left = ((win_cx - new_w as f64 * 0.5).round() as i32)
-        .clamp(work.left - new_w + min_vis_x, work.right - min_vis_x);
-    let new_top = ((win_cy - new_h as f64 * 0.5).round() as i32)
-        .clamp(work.top - new_h + min_vis_y, work.bottom - min_vis_y);
+    let min_win_x = work.left - new_w + min_vis_x;
+    let max_win_x = (work.right - min_vis_x).max(min_win_x);
+    let min_win_y = work.top - new_h + min_vis_y;
+    let max_win_y = (work.bottom - min_vis_y).max(min_win_y);
 
-    let (new_pan_x, new_pan_y) = if !capped {
-        (0.0, 0.0)
+    let old_w = old_win.width() as f64;
+    let old_h = old_win.height() as f64;
+    let old_img_left = old_win.left as f64 + (old_w - iw * old_zoom) * 0.5 + old_pan_x;
+    let old_img_top = old_win.top as f64 + (old_h - ih * old_zoom) * 0.5 + old_pan_y;
+    let old_img_bot = old_img_top + ih * old_zoom;
+
+    // Horizontal X: keep desktop center anchored for <= 4096px; decompose cursor anchor when > 4096px
+    let (new_left, new_pan_x) = if sw_f <= max_dim {
+        let win_cx = (old_win.left + old_win.right) as f64 * 0.5;
+        let nl = ((win_cx - new_w as f64 * 0.5).round() as i32).clamp(min_win_x, max_win_x);
+        (nl, 0.0)
     } else {
-        let old_w = old_win.width() as f64;
-        let old_h = old_win.height() as f64;
         let cx_cur = (cursor_screen_x as f64).clamp(old_win.left as f64, old_win.right as f64);
-        let cy_cur = (cursor_screen_y as f64).clamp(old_win.top as f64, old_win.bottom as f64);
-        let old_ox = (old_w - iw * old_zoom) * 0.5 + old_pan_x;
-        let old_oy = (old_h - ih * old_zoom) * 0.5 + old_pan_y;
-        let u = ((cx_cur - old_win.left as f64) - old_ox) / old_zoom.max(1e-6);
-        let v = ((cy_cur - old_win.top as f64) - old_oy) / old_zoom.max(1e-6);
+        let u = ((cx_cur - old_img_left) / old_zoom.max(1e-6)).clamp(0.0, iw);
+        let desired_img_left = cx_cur - u * new_zoom;
+        let pref_left = work.left + (work_w - new_w) / 2;
+        decompose_oversized_axis(
+            desired_img_left,
+            sw_f,
+            new_w,
+            pref_left,
+            min_win_x,
+            max_win_x,
+        )
+    };
 
-        let max_px = ((sw_f - new_w as f64) * 0.5).max(0.0);
-        let max_py = ((sh_f - new_h as f64) * 0.5).max(0.0);
-        let ideal_px = (cx_cur - new_left as f64) - (new_w as f64 - sw_f) * 0.5 - u * new_zoom;
-        let ideal_py = (cy_cur - new_top as f64) - (new_h as f64 - sh_f) * 0.5 - v * new_zoom;
-        (ideal_px.clamp(-max_px, max_px), ideal_py.clamp(-max_py, max_py))
+    // Vertical Y: anchor desktop center when <= work_h; cursor-anchor + top-preserving decomposition when > work_h
+    let (new_top, new_pan_y) = if sh_f <= work_h as f64 {
+        let win_cy = (old_win.top + old_win.bottom) as f64 * 0.5;
+        let nt = ((win_cy - new_h as f64 * 0.5).round() as i32).clamp(min_win_y, max_win_y);
+        (nt, 0.0)
+    } else {
+        let cy_cur = (cursor_screen_y as f64).clamp(
+            old_win.top.max(work.top) as f64,
+            old_win.bottom.min(work.bottom) as f64,
+        );
+        let v = ((cy_cur - old_img_top) / old_zoom.max(1e-6)).clamp(0.0, ih);
+        let mut desired_img_top = cy_cur - v * new_zoom;
+        let was_within_or_filling = (ih * old_zoom <= work_h as f64 + 4.0)
+            || (old_img_top <= work.top as f64 + 4.0 && old_img_bot >= work.bottom as f64 - 4.0);
+        if was_within_or_filling {
+            let min_top = work.bottom as f64 - sh_f;
+            let max_top = work.top as f64;
+            desired_img_top = desired_img_top.clamp(min_top, max_top);
+        }
+        let pref_top = work.top + (work_h - new_h) / 2;
+        decompose_oversized_axis(
+            desired_img_top,
+            sh_f,
+            new_h,
+            pref_top,
+            min_win_y,
+            max_win_y,
+        )
     };
 
     (
@@ -923,4 +979,60 @@ pub fn compute_restored_window_pos(
         cx.clamp(vis_min_x, vis_max_x),
         cy.clamp(vis_min_y, vis_max_y),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_image_zoom_preserves_top_center_and_bottom_without_clipping() {
+        let work = WinRect {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1392,
+        };
+        let (fw, fh, fit_z) = compute_autofit_window_size(960, 9600, 2560, 1392);
+        let init_x = (2560 - fw) / 2;
+        let old_win = WinRect {
+            left: init_x,
+            top: 0,
+            right: init_x + fw,
+            bottom: fh,
+        };
+
+        // 1. Zoom to 100% with cursor at very top (y = 0) -> top pixel v=0 must sit at screen y = 0!
+        let (rc_top, z_top, _, py_top) =
+            compute_window_zoom_rect(960, 9600, fit_z, 1.0, old_win, 0.0, 0.0, 1280, 0, work);
+        assert_eq!(rc_top.width(), 960);
+        assert_eq!(rc_top.height(), MAX_WINDOW_ZOOM_DIM);
+        let max_py = (9600.0 * z_top - rc_top.height() as f64) * 0.5;
+        let img_top_screen = rc_top.top as f64 + (py_top - max_py);
+        assert!(
+            img_top_screen.abs() <= 1.0,
+            "top of 960x9600 must stay at y=0, got {img_top_screen} (rc.top={}, py={py_top})",
+            rc_top.top
+        );
+
+        // 2. Zoom to 100% with cursor at vertical center (y = 696) -> v=4800 stays at y = 696!
+        let (rc_mid, z_mid, _, py_mid) =
+            compute_window_zoom_rect(960, 9600, fit_z, 1.0, old_win, 0.0, 0.0, 1280, 696, work);
+        let max_py_mid = (9600.0 * z_mid - rc_mid.height() as f64) * 0.5;
+        let v_mid_screen = rc_mid.top as f64 + (py_mid - max_py_mid) + 4800.0 * z_mid;
+        assert!(
+            (v_mid_screen - 696.0).abs() <= 2.0,
+            "center pixel should stay near 696, got {v_mid_screen}"
+        );
+
+        // 3. Zoom to 100% with cursor at bottom (y = 1392) -> v=9600 stays at y = 1392!
+        let (rc_bot, z_bot, _, py_bot) =
+            compute_window_zoom_rect(960, 9600, fit_z, 1.0, old_win, 0.0, 0.0, 1280, 1392, work);
+        let max_py_bot = (9600.0 * z_bot - rc_bot.height() as f64) * 0.5;
+        let img_bot_screen = rc_bot.top as f64 + (py_bot - max_py_bot) + 9600.0 * z_bot;
+        assert!(
+            (img_bot_screen - 1392.0).abs() <= 2.0,
+            "bottom pixel should stay near 1392, got {img_bot_screen}"
+        );
+    }
 }

@@ -1,12 +1,14 @@
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WPARAM};
+use windows::Win32::Foundation::{
+    COLORREF, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY,
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
@@ -38,27 +40,28 @@ use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
     GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, IsIconic, KillTimer, LoadCursorW,
-    LoadIconW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostQuitMessage, RegisterClassExW,
-    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
-    ShowWindow, TranslateMessage, CS_DBLCLKS, GWL_EXSTYLE, GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT,
-    HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST,
-    HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MINMAXINFO, MSG, MWMO_INPUTAVAILABLE, PM_NOREMOVE, PM_REMOVE,
-    QS_ALLINPUT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOREDRAW,
-    SWP_NOSIZE, SWP_NOZORDER, SW_MINIMIZE, SW_SHOW, SW_SHOWNOACTIVATE, WINDOWPLACEMENT,
-    WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT,
-    WMSZ_TOPRIGHT, WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_DROPFILES, WM_ENTERSIZEMOVE,
-    WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVING, WM_NCCALCSIZE,
-    WM_NCHITTEST, WM_RBUTTONUP, WM_SIZE, WM_SIZING, WM_TIMER, WM_XBUTTONUP, WNDCLASSEXW,
-    WS_EX_ACCEPTFILES, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_MINIMIZEBOX, WS_POPUP,
-    WS_SYSMENU,
+    LoadIconW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, RemovePropW, SetLayeredWindowAttributes, SetPropW, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, CS_DBLCLKS,
+    GWL_EXSTYLE, GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT,
+    HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MINMAXINFO,
+    MSG, MWMO_INPUTAVAILABLE, PM_NOREMOVE, PM_REMOVE, QS_ALLINPUT, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER,
+    SW_MINIMIZE, SW_SHOW, SW_SHOWNOACTIVATE, WINDOWPLACEMENT, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT,
+    WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WM_ACTIVATE,
+    WM_CLOSE, WM_DESTROY, WM_DROPFILES, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE,
+    WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVING, WM_NCCALCSIZE, WM_NCHITTEST, WM_RBUTTONUP, WM_SIZE,
+    WM_SIZING, WM_TIMER, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_ACCEPTFILES, WS_EX_LAYERED,
+    WS_EX_NOREDIRECTIONBITMAP, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
 };
 
 use zero_core::{
     compute_autofit_window_size, compute_restored_window_pos, compute_window_zoom_rect,
-    dynamic_wallpaper_index, normalize_window_rect_for_memory, resolve_accent_rgb_f32,
-    snap_window_rect, Action, AutoHideMode, BackdropStyle, DecodeOptions, DecodedImage, SortOrder,
-    UiTheme, WinRect, ZeroConfig, CARD_BG_PRESETS, DYNAMIC_WALLPAPERS, MAX_WINDOW_ZOOM_DIM,
+    decompose_oversized_axis, dynamic_wallpaper_index, normalize_window_rect_for_memory,
+    rasterize_svg_region, resolve_accent_rgb_f32, snap_window_rect, Action, AutoHideMode,
+    BackdropStyle, DecodeOptions, DecodedFrame, DecodedImage, SortOrder, UiTheme, WinRect,
+    ZeroConfig, CARD_BG_PRESETS, DYNAMIC_WALLPAPERS, MAX_WINDOW_ZOOM_DIM,
 };
 
 use crate::glass::{Spring1D, TactileSpring};
@@ -78,8 +81,9 @@ use crate::menu::{
     CMD_TOGGLE_PLAYLIST, CMD_ZOOM_FIT,
 };
 use crate::osc::{
-    hit_test as osc_hit_test, playlist_scrollbar_metrics, scrub_track_bounds, ImageHudData, OscHit,
-    OscViewData,
+    dock_metrics, dock_u_at_x, dock_visible_index_range, hit_test as osc_hit_test,
+    is_in_thumb_dock_hover_band, playlist_scrollbar_metrics, scrub_track_bounds, ImageHudData,
+    OscHit, OscViewData,
 };
 use crate::prefs_window::{
     EmbeddedPrefs, PrefsOutcome, PrefsTab, PropGroup, StructuredProps, PREFS_PANEL_H,
@@ -89,6 +93,8 @@ use crate::renderer::{FrameStyle, Renderer};
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_CAPTURECHANGED: u32 = 0x0215;
+const WM_MOUSEHWHEEL: u32 = 0x020E;
+const WM_APP_ASYNC_READY: u32 = 0x8001;
 const MK_LBUTTON_MASK: usize = 0x0001;
 const TIMER_ANIM_ID: usize = 1;
 const TIMER_OSC_HIDE_ID: usize = 2;
@@ -186,12 +192,80 @@ fn compute_width_locked_scrub_rect(
     (new_x, new_y, win_w, win_h, fit_zoom)
 }
 
+/// Mark/unmark the Windows Shell `NonRudeHWND` property so Explorer's RudeAppbar fullscreen
+/// detector NEVER flashes or hides the bottom taskbar when a windowed borderless zoom expands
+/// across monitor edges (removed only during genuine fullscreen mode).
+unsafe fn set_window_non_rude(hwnd: HWND, non_rude: bool) {
+    let prop: Vec<u16> = "NonRudeHWND\0".encode_utf16().collect();
+    if non_rude {
+        let _ = SetPropW(hwnd, PCWSTR(prop.as_ptr()), HANDLE(1 as *mut _));
+    } else {
+        let _ = RemovePropW(hwnd, PCWSTR(prop.as_ptr()));
+    }
+}
+
+/// Map an oriented normalized sub-rectangle `[u0, v0, u1, v1]` back to unrotated SVG document
+/// normalized coordinates so `rasterize_svg_region` + `transform_rgba` align bit-for-bit.
+fn oriented_rect_to_unrotated(
+    r: [f64; 4],
+    rotation_quarters: u8,
+    flip_h: bool,
+    flip_v: bool,
+) -> [f64; 4] {
+    let mut u0 = r[0].clamp(0.0, 1.0);
+    let mut v0 = r[1].clamp(0.0, 1.0);
+    let mut u1 = r[2].clamp(0.0, 1.0);
+    let mut v1 = r[3].clamp(0.0, 1.0);
+    if flip_h {
+        let nu0 = 1.0 - u1;
+        let nu1 = 1.0 - u0;
+        u0 = nu0;
+        u1 = nu1;
+    }
+    if flip_v {
+        let nv0 = 1.0 - v1;
+        let nv1 = 1.0 - v0;
+        v0 = nv0;
+        v1 = nv1;
+    }
+    match rotation_quarters % 4 {
+        1 => [v0, 1.0 - u1, v1, 1.0 - u0],
+        2 => [1.0 - u1, 1.0 - v1, 1.0 - u0, 1.0 - v0],
+        3 => [1.0 - v1, u0, 1.0 - v0, u1],
+        _ => [u0, v0, u1, v1],
+    }
+}
+
+struct SvgPatchResult {
+    gen: u64,
+    img_ptr: usize,
+    rotation_quarters: u8,
+    flip_h: bool,
+    flip_v: bool,
+    raster_zoom: f64,
+    oriented_norm_rect: [f64; 4],
+    frame: DecodedFrame,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DockDragState {
+    start_cx: f32,
+    start_scroll: f32,
+    last_cx: f32,
+    last_t: Instant,
+    vel_est: f32,
+    moved: bool,
+    pressed_item: Option<usize>,
+}
+
 fn is_interactive_osc_button(hit: OscHit) -> bool {
     !matches!(
         hit,
         OscHit::None
             | OscHit::TopTitleDrag
             | OscHit::BottomBarBg
+            | OscHit::ThumbDockBg
+            | OscHit::ThumbDockItem(_)
             | OscHit::PlaylistHeader
             | OscHit::ScrubBar(_)
             | OscHit::PlaylistScrollbar(_)
@@ -223,9 +297,14 @@ struct ViewerApp {
     zoom_envelope_active: bool,
     zoom_envelope_origin: (i32, i32),
     win_zoom_center: (f64, f64),
+    target_win_zoom_center: (f64, f64),
     last_zoom_input_at: Option<Instant>,
     zoom_toast_pct: u32,
     zoom_toast_until: Option<Instant>,
+    svg_job_gen: Arc<AtomicU64>,
+    svg_ready_slot: Arc<Mutex<Option<SvgPatchResult>>>,
+    svg_last_req_zoom: f64,
+    svg_last_req_rect: [f64; 4],
     is_fullscreen: bool,
     is_maximized: bool,
     in_sizemove: bool,
@@ -247,6 +326,15 @@ struct ViewerApp {
     playlist_spring: Spring1D,
     osd_spring: Spring1D,
     playlist_scroll_spring: Spring1D,
+    dock_scroll_pos: f32,
+    dock_scroll_vel: f32,
+    dock_scroll_target: Option<f32>,
+    dock_last_wheel_at: Option<Instant>,
+    dock_wheel_boost: f32,
+    dock_mag_spring: Spring1D,
+    dock_hover_u: f32,
+    dock_drag: Option<DockDragState>,
+    dock_switch_anchor_bottom: Option<i32>,
     ambient_phase: f32,
     playlist_visible: bool,
     playlist_scroll: i32,
@@ -256,6 +344,7 @@ struct ViewerApp {
     hit_springs: Vec<(OscHit, TactileSpring)>,
     hit_spring_snapshot: Vec<(OscHit, f32, f32)>,
     hover_x: f32,
+    hover_y: f32,
     mouse_tracked: bool,
     scrubbing: bool,
     scrub_anchor: Option<ScrubAnchor>,
@@ -298,6 +387,7 @@ impl ViewerApp {
                     config.general.prefetch_neighbors,
                     d_opts,
                 )?;
+                lib.bind_thumb_notify(hwnd.0 as usize, WM_APP_ASYNC_READY);
                 let img = lib.load_current()?;
                 playlist_names = lib.all_display_names();
                 library = Some(lib);
@@ -378,6 +468,7 @@ impl ViewerApp {
 
         unsafe {
             let z_after = if always_on_top { HWND_TOPMOST } else { HWND_NOTOPMOST };
+            set_window_non_rude(hwnd, true);
             let _ = SetWindowPos(hwnd, z_after, x, y, win_w, win_h, SWP_NOACTIVATE | SWP_FRAMECHANGED);
             apply_shadowless_win11_style(hwnd);
         }
@@ -407,6 +498,12 @@ impl ViewerApp {
         let mut welcome_enter = Spring1D::new(if has_img || initial_prefs.is_some() { 1.0 } else { 0.0 });
         welcome_enter.target = 1.0;
 
+        let init_dock_scroll = library
+            .as_ref()
+            .map(|l| l.current_index() as f32 + 0.5)
+            .unwrap_or(0.5);
+        let init_center = (x as f64 + win_w as f64 * 0.5, y as f64 + win_h as f64 * 0.5);
+
         let mut app = Box::new(Self {
             hwnd,
             exe_dir,
@@ -431,10 +528,15 @@ impl ViewerApp {
             win_zoom_anim: false,
             zoom_envelope_active: false,
             zoom_envelope_origin: (x, y),
-            win_zoom_center: (x as f64 + win_w as f64 * 0.5, y as f64 + win_h as f64 * 0.5),
+            win_zoom_center: init_center,
+            target_win_zoom_center: init_center,
             last_zoom_input_at: None,
             zoom_toast_pct: 100,
             zoom_toast_until: None,
+            svg_job_gen: Arc::new(AtomicU64::new(0)),
+            svg_ready_slot: Arc::new(Mutex::new(None)),
+            svg_last_req_zoom: 0.0,
+            svg_last_req_rect: [0.0; 4],
             is_fullscreen: false,
             is_maximized: false,
             in_sizemove: false,
@@ -461,6 +563,15 @@ impl ViewerApp {
             playlist_spring: Spring1D::new(0.0),
             osd_spring: Spring1D::new(0.0),
             playlist_scroll_spring: Spring1D::new(0.0),
+            dock_scroll_pos: init_dock_scroll,
+            dock_scroll_vel: 0.0,
+            dock_scroll_target: None,
+            dock_last_wheel_at: None,
+            dock_wheel_boost: 1.0,
+            dock_mag_spring: Spring1D::new(0.0),
+            dock_hover_u: init_dock_scroll,
+            dock_drag: None,
+            dock_switch_anchor_bottom: None,
             ambient_phase: 0.4,
             playlist_visible: false,
             playlist_scroll: 0,
@@ -470,6 +581,7 @@ impl ViewerApp {
             hit_springs: Vec::new(),
             hit_spring_snapshot: Vec::new(),
             hover_x: 0.0,
+            hover_y: 0.0,
             mouse_tracked: false,
             scrubbing: false,
             scrub_anchor: None,
@@ -573,7 +685,7 @@ impl ViewerApp {
         Some((self.zoom_toast_pct, alpha))
     }
 
-    fn compute_tight_rect_for_zoom(&self, zoom: f64) -> (i32, i32, i32, i32) {
+    fn compute_tight_rect_at(&self, zoom: f64, center: (f64, f64)) -> (i32, i32, i32, i32) {
         let (iw, ih) = self.effective_image_dims();
         let sw_f = (iw.max(1) as f64 * zoom).max(1.0);
         let sh_f = (ih.max(1) as f64 * zoom).max(1.0);
@@ -583,7 +695,7 @@ impl ViewerApp {
         let work = get_window_monitor_work_rect(self.hwnd);
         let work_w = (work.right - work.left).max(128);
         let work_h = (work.bottom - work.top).max(128);
-        let (win_cx, win_cy) = self.win_zoom_center;
+        let (win_cx, win_cy) = center;
         let min_vis_x = 80.min(nw).min(work_w);
         let min_vis_y = 60.min(nh).min(work_h);
         let nx = ((win_cx - nw as f64 * 0.5).round() as i32)
@@ -591,6 +703,191 @@ impl ViewerApp {
         let ny = ((win_cy - nh as f64 * 0.5).round() as i32)
             .clamp(work.top - nh + min_vis_y, work.bottom - min_vis_y);
         (nx, ny, nw, nh)
+    }
+
+    fn compute_tight_rect_for_zoom(&self, zoom: f64) -> (i32, i32, i32, i32) {
+        self.compute_tight_rect_at(zoom, self.win_zoom_center)
+    }
+
+    fn reset_svg_patch_state(&mut self) {
+        self.svg_job_gen.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut slot) = self.svg_ready_slot.lock() {
+            *slot = None;
+        }
+        self.svg_last_req_zoom = 0.0;
+        self.svg_last_req_rect = [0.0; 4];
+        self.renderer.clear_vector_patch();
+    }
+
+    fn consume_ready_svg_patch(&mut self) -> bool {
+        let ready = self.svg_ready_slot.lock().ok().and_then(|mut s| s.take());
+        let Some(res) = ready else {
+            return false;
+        };
+        if res.img_ptr != self.current_img_ptr()
+            || res.rotation_quarters != self.rotation_quarters
+            || res.flip_h != self.flip_h
+            || res.flip_v != self.flip_v
+            || res.gen != self.svg_job_gen.load(Ordering::Relaxed)
+        {
+            return false;
+        }
+        if self.target_zoom <= 1.02 {
+            self.renderer.clear_vector_patch();
+            return false;
+        }
+        if self
+            .renderer
+            .upload_vector_patch(
+                &res.frame,
+                res.rotation_quarters,
+                res.flip_h,
+                res.flip_v,
+                res.raster_zoom,
+                res.oriented_norm_rect,
+            )
+            .is_ok()
+        {
+            self.needs_redraw = true;
+            return true;
+        }
+        false
+    }
+
+    /// Schedule background high-DPI vector re-rasterization for `.svg` / `.svgz` whenever zoomed > 105%.
+    fn maybe_schedule_svg_reraster(&mut self) {
+        let Some(ref img) = self.current_image else {
+            return;
+        };
+        let Some(ref svg_arc) = img.vector_svg_data else {
+            return;
+        };
+        let target_z = self.target_zoom;
+        if target_z <= 1.04 {
+            if self.renderer.vector_patch.is_some() || self.svg_last_req_zoom > 0.0 {
+                self.reset_svg_patch_state();
+            }
+            return;
+        }
+
+        let (iw, ih) = self.effective_image_dims();
+        let sw = (iw.max(1) as f64 * target_z).max(1.0);
+        let sh = (ih.max(1) as f64 * target_z).max(1.0);
+
+        const MAX_PATCH_EDGE: f64 = 3840.0;
+        let oriented_rect = if sw <= MAX_PATCH_EDGE && sh <= MAX_PATCH_EDGE {
+            [0.0, 0.0, 1.0, 1.0]
+        } else {
+            let (vp_w, vp_h, ox, oy) = if self.zoom_envelope_active {
+                let (_, _, nw, nh) =
+                    self.compute_tight_rect_at(target_z, self.target_win_zoom_center);
+                (
+                    nw as f64,
+                    nh as f64,
+                    (nw as f64 - sw) * 0.5 + self.target_pan_x,
+                    (nh as f64 - sh) * 0.5 + self.target_pan_y,
+                )
+            } else {
+                (
+                    self.client_w.max(1) as f64,
+                    self.client_h.max(1) as f64,
+                    (self.client_w as f64 - sw) * 0.5 + self.target_pan_x,
+                    (self.client_h as f64 - sh) * 0.5 + self.target_pan_y,
+                )
+            };
+            let vis_u0 = (-ox / sw).clamp(0.0, 1.0);
+            let vis_v0 = (-oy / sh).clamp(0.0, 1.0);
+            let vis_u1 = ((vp_w - ox) / sw).clamp(vis_u0 + 1e-4, 1.0);
+            let vis_v1 = ((vp_h - oy) / sh).clamp(vis_v0 + 1e-4, 1.0);
+
+            let max_du = (MAX_PATCH_EDGE / sw).min(1.0);
+            let max_dv = (MAX_PATCH_EDGE / sh).min(1.0);
+            let pad_u = ((vis_u1 - vis_u0) * 0.45).min((max_du - (vis_u1 - vis_u0)).max(0.0) * 0.5);
+            let pad_v = ((vis_v1 - vis_v0) * 0.45).min((max_dv - (vis_v1 - vis_v0)).max(0.0) * 0.5);
+            let mut u0 = (vis_u0 - pad_u).max(0.0);
+            let mut u1 = (vis_u1 + pad_u).min(1.0);
+            let mut v0 = (vis_v0 - pad_v).max(0.0);
+            let mut v1 = (vis_v1 + pad_v).min(1.0);
+            if u1 - u0 > max_du {
+                let mid = (u0 + u1) * 0.5;
+                u0 = (mid - max_du * 0.5).max(0.0);
+                u1 = (u0 + max_du).min(1.0);
+            }
+            if v1 - v0 > max_dv {
+                let mid = (v0 + v1) * 0.5;
+                v0 = (mid - max_dv * 0.5).max(0.0);
+                v1 = (v0 + max_dv).min(1.0);
+            }
+            [u0, v0, u1, v1]
+        };
+
+        let zoom_close = self.svg_last_req_zoom > 0.0
+            && (target_z / self.svg_last_req_zoom - 1.0).abs() < 0.04;
+        let rect_covered = zoom_close
+            && oriented_rect[0] >= self.svg_last_req_rect[0] - 0.02
+            && oriented_rect[1] >= self.svg_last_req_rect[1] - 0.02
+            && oriented_rect[2] <= self.svg_last_req_rect[2] + 0.02
+            && oriented_rect[3] <= self.svg_last_req_rect[3] + 0.02;
+        if rect_covered {
+            return;
+        }
+
+        self.svg_last_req_zoom = target_z;
+        self.svg_last_req_rect = oriented_rect;
+
+        let unrot_rect = oriented_rect_to_unrotated(
+            oriented_rect,
+            self.rotation_quarters,
+            self.flip_h,
+            self.flip_v,
+        );
+        let unrot_w = ((img.width as f64 * target_z) * (unrot_rect[2] - unrot_rect[0]))
+            .round()
+            .clamp(1.0, MAX_PATCH_EDGE) as u32;
+        let unrot_h = ((img.height as f64 * target_z) * (unrot_rect[3] - unrot_rect[1]))
+            .round()
+            .clamp(1.0, MAX_PATCH_EDGE) as u32;
+
+        let gen = self.svg_job_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let gen_ref = Arc::clone(&self.svg_job_gen);
+        let slot_ref = Arc::clone(&self.svg_ready_slot);
+        let svg_bytes = Arc::clone(svg_arc);
+        let img_ptr = self.current_img_ptr();
+        let rot = self.rotation_quarters;
+        let fh = self.flip_h;
+        let fv = self.flip_v;
+        let hwnd_val = self.hwnd.0 as usize;
+
+        std::thread::spawn(move || {
+            if gen_ref.load(Ordering::Relaxed) != gen {
+                return;
+            }
+            if let Ok(frame) = rasterize_svg_region(&svg_bytes, unrot_rect, unrot_w, unrot_h) {
+                if gen_ref.load(Ordering::Relaxed) != gen {
+                    return;
+                }
+                if let Ok(mut slot) = slot_ref.lock() {
+                    *slot = Some(SvgPatchResult {
+                        gen,
+                        img_ptr,
+                        rotation_quarters: rot,
+                        flip_h: fh,
+                        flip_v: fv,
+                        raster_zoom: target_z,
+                        oriented_norm_rect: oriented_rect,
+                        frame,
+                    });
+                }
+                unsafe {
+                    let _ = PostMessageW(
+                        HWND(hwnd_val as *mut _),
+                        WM_APP_ASYNC_READY,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+        });
     }
 
     fn schedule_zoom_settle_timer(&mut self) {
@@ -722,6 +1019,7 @@ impl ViewerApp {
         self.zoom = self.target_zoom;
         self.pan_x = self.target_pan_x;
         self.pan_y = self.target_pan_y;
+        self.win_zoom_center = self.target_win_zoom_center;
         if self.current_image.is_some() && !self.is_fullscreen && !self.is_maximized {
             let (nx, ny, nw, nh) = self.compute_tight_rect_for_zoom(self.zoom);
             if self.closing {
@@ -891,6 +1189,9 @@ impl ViewerApp {
             || self.prefs.as_ref().map(|p| p.is_animating()).unwrap_or(false)
             || self.top_osc_spring.is_active()
             || self.bot_osc_spring.is_active()
+            || self.dock_mag_spring.is_active()
+            || self.dock_scroll_vel.abs() > 0.04
+            || self.dock_scroll_target.is_some()
             || self.welcome_enter.is_active()
             || self.playlist_spring.is_active()
             || self.osd_spring.is_active()
@@ -922,7 +1223,8 @@ impl ViewerApp {
     }
 
     fn step_animations(&mut self, dt: f32) {
-        let dt = dt.clamp(0.001, 0.05);
+        // Support true uncapped high-Hz (up to 20,000 FPS) with frame-rate independent spring physics!
+        let dt = dt.clamp(0.00005, 0.05);
 
         // 1. Continuous smooth hardware-VSync dynamic wallpaper (zero start-stop decay stutter!)
         if self.is_dynamic_wallpaper_live() {
@@ -942,15 +1244,76 @@ impl ViewerApp {
             }
         }
 
-        // 4. Smooth damped springs for OSC & overlays
+        // 4. Smooth damped springs for OSC, macOS Thumbnail Dock & overlays
         self.welcome_enter.step(340.0, 26.0, dt, 0.0, 1.03);
         let (tk, td) = if self.top_osc_spring.target > 0.5 { (380.0, 27.0) } else { (340.0, 31.0) };
         self.top_osc_spring.step(tk, td, dt, 0.0, 1.03);
         let (bk, bd) = if self.bot_osc_spring.target > 0.5 { (380.0, 27.0) } else { (340.0, 31.0) };
         self.bot_osc_spring.step(bk, bd, dt, 0.0, 1.03);
+        let (mk, md) = if self.dock_mag_spring.target > 0.5 { (440.0, 30.0) } else { (320.0, 28.0) };
+        self.dock_mag_spring.step(mk, md, dt, 0.0, 1.0);
         self.playlist_spring.step(380.0, 27.0, dt, 0.0, 1.03);
         self.osd_spring.step(420.0, 28.0, dt, 0.0, 1.03);
         self.playlist_scroll_spring.step(360.0, 32.0, dt, 0.0, self.playlist_names.len() as f32);
+
+        // 4b. macOS Thumbnail Dock fast horizontal wheel inertia & auto-center glide
+        if self.current_image.is_some() && self.dock_drag.is_none() {
+            let mut dock_moved = false;
+            let bounds = {
+                let osc = self.make_osc_view();
+                dock_metrics(&osc).map(|(_, _, _, _, _, lo, hi)| (lo, hi))
+            };
+            if let Some((min_sc, max_sc)) = bounds {
+                if let Some(tgt) = self.dock_scroll_target {
+                    let clamped_tgt = tgt.clamp(min_sc, max_sc);
+                    let a = 1.0 - (-16.0 * dt).exp();
+                    self.dock_scroll_pos += (clamped_tgt - self.dock_scroll_pos) * a;
+                    dock_moved = true;
+                    if (clamped_tgt - self.dock_scroll_pos).abs() < 0.01 {
+                        self.dock_scroll_pos = clamped_tgt;
+                        self.dock_scroll_target = None;
+                    }
+                } else if self.dock_scroll_vel.abs() > 0.04 {
+                    self.dock_scroll_pos += self.dock_scroll_vel * dt;
+                    let decay = (-8.5 * dt).exp();
+                    self.dock_scroll_vel *= decay;
+                    if self.dock_scroll_pos < min_sc {
+                        self.dock_scroll_pos = min_sc;
+                        self.dock_scroll_vel = 0.0;
+                    } else if self.dock_scroll_pos > max_sc {
+                        self.dock_scroll_pos = max_sc;
+                        self.dock_scroll_vel = 0.0;
+                    }
+                    if self.dock_scroll_vel.abs() <= 0.04 {
+                        self.dock_scroll_vel = 0.0;
+                    }
+                    dock_moved = true;
+                } else {
+                    self.dock_scroll_pos = self.dock_scroll_pos.clamp(min_sc, max_sc);
+                }
+            } else {
+                self.dock_scroll_vel = 0.0;
+                self.dock_scroll_target = None;
+            }
+            if dock_moved {
+                if let Some(ref lib) = self.library {
+                    let focus = (self.dock_scroll_pos.floor().max(0.0) as usize)
+                        .min(lib.len().saturating_sub(1));
+                    lib.set_thumb_focus(focus);
+                }
+                if self.dock_mag_spring.val > 0.02 || self.dock_mag_spring.target > 0.5 {
+                    let (new_u, new_hit) = {
+                        let osc = self.make_osc_view();
+                        (
+                            dock_u_at_x(&osc, self.hover_x),
+                            osc_hit_test(&osc, self.hover_x, self.hover_y),
+                        )
+                    };
+                    self.dock_hover_u = new_u;
+                    self.hover_hit = new_hit;
+                }
+            }
+        }
 
         // 5. Per-button tactile hover/press elastic springs
         for (_, sp) in &mut self.hit_springs {
@@ -969,7 +1332,9 @@ impl ViewerApp {
                 let ln_cur = self.zoom.max(1e-4).ln();
                 let ln_tgt = self.target_zoom.max(1e-4).ln();
                 let a = 1.0 - (-22.0 * dt as f64).exp();
-                let settled = (ln_tgt - ln_cur).abs() < 8e-4;
+                let settled = (ln_tgt - ln_cur).abs() < 8e-4
+                    && (self.target_win_zoom_center.0 - self.win_zoom_center.0).abs() < 0.35
+                    && (self.target_win_zoom_center.1 - self.win_zoom_center.1).abs() < 0.35;
                 let next_z = if settled {
                     self.target_zoom
                 } else {
@@ -980,9 +1345,14 @@ impl ViewerApp {
                 if settled {
                     self.pan_x = self.target_pan_x;
                     self.pan_y = self.target_pan_y;
+                    self.win_zoom_center = self.target_win_zoom_center;
                 } else {
                     self.pan_x += (self.target_pan_x - self.pan_x) * a;
                     self.pan_y += (self.target_pan_y - self.pan_y) * a;
+                    self.win_zoom_center.0 +=
+                        (self.target_win_zoom_center.0 - self.win_zoom_center.0) * a;
+                    self.win_zoom_center.1 +=
+                        (self.target_win_zoom_center.1 - self.win_zoom_center.1) * a;
                 }
 
                 if self.zoom_envelope_active {
@@ -1099,16 +1469,29 @@ impl ViewerApp {
         self.pan_y = 0.0;
         self.target_pan_x = 0.0;
         self.target_pan_y = 0.0;
+        self.reset_svg_patch_state();
+
+        let keep_dock_scroll = self.dock_switch_anchor_bottom.is_some();
+        if let Some(ref lib) = self.library {
+            let cur_idx = lib.current_index();
+            lib.set_thumb_focus(cur_idx);
+            if !keep_dock_scroll {
+                self.dock_scroll_vel = 0.0;
+                self.dock_scroll_target = Some(cur_idx as f32 + 0.5);
+            }
+        }
 
         self.upload_current_frame();
         self.update_window_title();
         self.refit_window_to_image();
+        self.dock_switch_anchor_bottom = None;
         if was_blank {
             // Immediately clear welcome top bar unless cursor is genuinely inside the top hover zone!
             self.set_top_osc_visible(false);
             self.set_bot_osc_visible(false);
             self.top_osc_spring.snap(0.0);
             self.bot_osc_spring.snap(0.0);
+            self.dock_mag_spring.snap(0.0);
         }
         if !(self.scrubbing && self.scrub_anchor.is_some() && !self.is_fullscreen) {
             self.redraw();
@@ -1117,6 +1500,7 @@ impl ViewerApp {
     }
 
     fn upload_current_frame(&mut self) {
+        self.reset_svg_patch_state();
         if let Some(ref img) = self.current_image {
             if let Some(frame) = img.frames.get(self.current_frame_idx) {
                 let _ = self
@@ -1124,6 +1508,7 @@ impl ViewerApp {
                     .upload_frame(frame, self.rotation_quarters, self.flip_h, self.flip_v);
             }
         }
+        self.maybe_schedule_svg_reraster();
     }
 
     fn refit_window_to_image(&mut self) {
@@ -1267,7 +1652,11 @@ impl ViewerApp {
             ((cur.left + cur.right) / 2, (cur.top + cur.bottom) / 2)
         };
         let new_x = (cx - win_w / 2).clamp(work.left, (work.right - win_w).max(work.left));
-        let new_y = (cy - win_h / 2).clamp(work.top, (work.bottom - win_h).max(work.top));
+        let new_y = if let Some(anchor_b) = self.dock_switch_anchor_bottom {
+            (anchor_b - win_h).clamp(work.top, (work.bottom - win_h).max(work.top))
+        } else {
+            (cy - win_h / 2).clamp(work.top, (work.bottom - win_h).max(work.top))
+        };
 
         self.zoom = fit_zoom;
         self.target_zoom = fit_zoom;
@@ -1275,6 +1664,11 @@ impl ViewerApp {
         self.pan_y = 0.0;
         self.target_pan_x = 0.0;
         self.target_pan_y = 0.0;
+        self.win_zoom_center = (
+            new_x as f64 + win_w as f64 * 0.5,
+            new_y as f64 + win_h as f64 * 0.5,
+        );
+        self.target_win_zoom_center = self.win_zoom_center;
         self.client_w = win_w;
         self.client_h = win_h;
 
@@ -1291,7 +1685,19 @@ impl ViewerApp {
             let _ = GetWindowRect(self.hwnd, &mut wr);
         }
         let cx = (wr.left + wr.right) / 2;
-        let cy = (wr.top + wr.bottom) / 2;
+        let (iw, ih) = self.effective_image_dims();
+        let work = get_window_monitor_work_rect(self.hwnd);
+        let work_h = (work.bottom - work.top).max(128) as f64;
+        // For ultra-long vertical strips (e.g. 960x9600), zooming in via "原分辨率"/hotkey from autofit
+        // anchors at the very top edge (`0px`) so the top of the long image is immediately visible!
+        let cy = if ih >= iw.saturating_mul(2)
+            && desired_zoom > self.target_zoom
+            && (ih as f64 * self.target_zoom) <= work_h + 4.0
+        {
+            wr.top.max(work.top)
+        } else {
+            (wr.top + wr.bottom) / 2
+        };
         self.apply_zoom_at_screen_pt(desired_zoom, cx, cy);
     }
 
@@ -1328,27 +1734,39 @@ impl ViewerApp {
             unsafe {
                 let _ = GetWindowRect(self.hwnd, &mut wr);
             }
-            if !self.win_zoom_anim && !self.zoom_envelope_active {
-                self.win_zoom_center = (
+            let old_win = if !self.win_zoom_anim && !self.zoom_envelope_active {
+                let c = (
                     (wr.left + wr.right) as f64 * 0.5,
                     (wr.top + wr.bottom) as f64 * 0.5,
                 );
+                self.win_zoom_center = c;
+                self.target_win_zoom_center = c;
                 self.zoom_envelope_origin = (wr.left, wr.top);
-            }
-            let work = get_window_monitor_work_rect(self.hwnd);
-            let old_win = WinRect {
-                left: wr.left,
-                top: wr.top,
-                right: wr.right,
-                bottom: wr.bottom,
+                WinRect {
+                    left: wr.left,
+                    top: wr.top,
+                    right: wr.right,
+                    bottom: wr.bottom,
+                }
+            } else {
+                // Use the true previous tight quad rect (NEVER the inflated DComp envelope `wr`!)
+                let (ox, oy, ow, oh) =
+                    self.compute_tight_rect_at(self.target_zoom, self.target_win_zoom_center);
+                WinRect {
+                    left: ox,
+                    top: oy,
+                    right: ox + ow,
+                    bottom: oy + oh,
+                }
             };
+            let work = get_window_monitor_work_rect(self.hwnd);
             let work_r = WinRect {
                 left: work.left,
                 top: work.top,
                 right: work.right,
                 bottom: work.bottom,
             };
-            let (_, new_zoom, new_px, new_py) = compute_window_zoom_rect(
+            let (new_rc, new_zoom, new_px, new_py) = compute_window_zoom_rect(
                 iw,
                 ih,
                 self.target_zoom,
@@ -1365,11 +1783,22 @@ impl ViewerApp {
             self.target_zoom = new_zoom;
             self.target_pan_x = new_px;
             self.target_pan_y = new_py;
+            self.target_win_zoom_center = (
+                (new_rc.left + new_rc.right) as f64 * 0.5,
+                (new_rc.top + new_rc.bottom) as f64 * 0.5,
+            );
 
-            let (tx, ty, tw, th) = self.compute_tight_rect_for_zoom(new_zoom);
-            let same_zoom = (new_zoom - self.zoom).abs() <= 1e-4 && !self.zoom_envelope_active;
+            let tx = new_rc.left;
+            let ty = new_rc.top;
+            let tw = new_rc.width();
+            let th = new_rc.height();
+            let same_zoom = (new_zoom - self.zoom).abs() <= 1e-4
+                && (self.target_win_zoom_center.0 - self.win_zoom_center.0).abs() < 0.5
+                && (self.target_win_zoom_center.1 - self.win_zoom_center.1).abs() < 0.5
+                && !self.zoom_envelope_active;
             if same_zoom && tw == self.client_w && th == self.client_h {
                 self.win_zoom_anim = false;
+                self.maybe_schedule_svg_reraster();
                 self.needs_redraw = true;
                 return;
             }
@@ -1383,7 +1812,7 @@ impl ViewerApp {
                 let fits_inside_cur = tx >= cur_l && ty >= cur_t && (tx + tw) <= cur_r && (ty + th) <= cur_b;
 
                 if !fits_inside_cur {
-                    // Expand transparent DComp envelope ONCE to cover monitor work area + current/target quads (+ 1.6x headroom beyond work)!
+                    // Expand transparent DComp envelope ONCE to cover current/target quads, never crossing taskbar unnecessarily!
                     let (cur_ql, cur_qt, cur_qr, cur_qb) = if self.zoom_envelope_active {
                         let (qcx, qcy) = self.live_envelope_quad_center();
                         let cur_sw = ((iw.max(1) as f64 * self.zoom).max(1.0)).min(MAX_WINDOW_ZOOM_DIM as f64);
@@ -1402,8 +1831,8 @@ impl ViewerApp {
 
                     let work_w = (work.right - work.left).max(128);
                     let work_h = (work.bottom - work.top).max(128);
-                    let (cx, cy) = self.win_zoom_center;
-                    let headroom = if tw > work_w || th > work_h { 1.6 } else { 1.0 };
+                    let (cx, cy) = self.target_win_zoom_center;
+                    let headroom = if tw > work_w || th > work_h { 1.4 } else { 1.0 };
                     let hw = ((tw as f64 * headroom).round() as i32).min(MAX_WINDOW_ZOOM_DIM);
                     let hh = ((th as f64 * headroom).round() as i32).min(MAX_WINDOW_ZOOM_DIM);
                     let hl = (cx - hw as f64 * 0.5).floor() as i32;
@@ -1428,6 +1857,18 @@ impl ViewerApp {
                         opt_t = opt_t.min(work.top);
                         opt_b = opt_b.max(work.bottom);
                     }
+                    if req_l >= work.left {
+                        opt_l = opt_l.max(work.left);
+                    }
+                    if req_r <= work.right {
+                        opt_r = opt_r.min(work.right);
+                    }
+                    if req_t >= work.top {
+                        opt_t = opt_t.max(work.top);
+                    }
+                    if req_b <= work.bottom {
+                        opt_b = opt_b.min(work.bottom);
+                    }
                     if cur_r.max(opt_r) - cur_l.min(opt_l) <= MAX_WINDOW_ZOOM_DIM {
                         opt_l = opt_l.min(cur_l);
                         opt_r = opt_r.max(cur_r);
@@ -1446,9 +1887,11 @@ impl ViewerApp {
                     self.zoom_envelope_origin = (cur_l, cur_t);
                 }
                 self.win_zoom_anim = true;
+                self.maybe_schedule_svg_reraster();
                 self.needs_redraw = true;
             } else {
                 self.win_zoom_anim = true;
+                self.maybe_schedule_svg_reraster();
                 self.needs_redraw = true;
             }
         } else {
@@ -1475,6 +1918,7 @@ impl ViewerApp {
             self.target_pan_y = (client_y - cy) - ((client_y - cy) - self.target_pan_y) * ratio;
             self.target_zoom = new_zoom;
             self.clamp_target_pan();
+            self.maybe_schedule_svg_reraster();
             self.needs_redraw = true;
         }
     }
@@ -1584,6 +2028,9 @@ impl ViewerApp {
             self.is_maximized = false;
             self.client_w = mw;
             self.client_h = mh;
+            unsafe {
+                set_window_non_rude(self.hwnd, false);
+            }
             let z_after = if self.always_on_top { HWND_TOPMOST } else { HWND_NOTOPMOST };
             self.set_window_pos_guarded(Some(z_after), mon.left, mon.top, mw, mh, SWP_FRAMECHANGED);
             let _ = self.renderer.resize(mw as u32, mh as u32);
@@ -1596,10 +2043,15 @@ impl ViewerApp {
                 self.pan_y = 0.0;
                 self.target_pan_x = 0.0;
                 self.target_pan_y = 0.0;
+                self.maybe_schedule_svg_reraster();
             }
         } else {
             self.is_fullscreen = false;
+            unsafe {
+                set_window_non_rude(self.hwnd, true);
+            }
             self.restore_from_fs_or_max();
+            self.maybe_schedule_svg_reraster();
         }
         self.redraw();
     }
@@ -1968,8 +2420,9 @@ impl ViewerApp {
             Some(img) => (img.is_animated(), img.frames.len(), img.format_name.as_str()),
             None => (false, 0, ""),
         };
-        let (item_index, item_count, filename) = match &self.library {
+        let (library_id, item_index, item_count, filename) = match &self.library {
             Some(lib) => (
+                lib.library_id(),
                 lib.current_index(),
                 lib.len(),
                 self.playlist_names
@@ -1977,7 +2430,7 @@ impl ViewerApp {
                     .map(|s| s.as_str())
                     .unwrap_or("Zero"),
             ),
-            None => (0, 0, "Zero（零）"),
+            None => (0, 0, 0, "Zero（零）"),
         };
         OscViewData {
             vis_rect: self.visible_client_rect(),
@@ -2008,6 +2461,7 @@ impl ViewerApp {
             img_w,
             img_h,
             zoom: self.zoom,
+            library_id,
             item_index,
             item_count,
             frame_index: self.current_frame_idx,
@@ -2018,6 +2472,9 @@ impl ViewerApp {
             hover_x: self.hover_x,
             playlist_names: &self.playlist_names,
             playlist_scroll_pos: self.playlist_scroll_spring.val,
+            dock_scroll_pos: self.dock_scroll_pos,
+            dock_mag_amt: self.dock_mag_spring.val.clamp(0.0, 1.0),
+            dock_hover_u: self.dock_hover_u,
         }
     }
 
@@ -2029,6 +2486,9 @@ impl ViewerApp {
     fn set_bot_osc_visible(&mut self, vis: bool) {
         self.bot_osc_visible = vis;
         self.bot_osc_spring.target = if vis { 1.0 } else { 0.0 };
+        if !vis {
+            self.dock_mag_spring.target = 0.0;
+        }
     }
 
     fn update_osc_hover_zones(&mut self, cy: f32) -> bool {
@@ -2037,19 +2497,25 @@ impl ViewerApp {
         if self.current_image.is_none() {
             self.set_top_osc_visible(true);
             self.set_bot_osc_visible(false);
-        } else if self.scrubbing {
+        } else if self.scrubbing || self.dock_drag.is_some() {
             self.set_top_osc_visible(false);
             self.set_bot_osc_visible(true);
         } else {
             let [_, vt, _, vb] = self.visible_client_rect();
             let vh = (vb - vt).max(1.0);
             let s = self.dpi_scale();
+            let has_dock = self.library.as_ref().map(|l| l.len() > 1).unwrap_or(false);
             let top_zone = (52.0 * s).min(vh * 0.34);
-            let bot_zone = (74.0 * s).min(vh * 0.36);
+            let bot_entry = (82.0 * s).min(vh * 0.38);
+            let bot_stay = if has_dock {
+                (176.0 * s).min(vh * 0.56)
+            } else {
+                (82.0 * s).min(vh * 0.38)
+            };
+            let bot_zone = if self.bot_osc_visible { bot_stay } else { bot_entry };
             let (want_top, want_bot) = match self.config.general.auto_hide_osc {
                 AutoHideMode::EdgeOnly => {
-                    // Strictly mutually exclusive: moving to top shows ONLY top; bottom shows ONLY bottom; center hides both!
-                    let in_top = cy >= vt && cy <= vt + top_zone && (top_zone + bot_zone <= vh || cy < vt + vh * 0.5);
+                    let in_top = cy >= vt && cy <= vt + top_zone && (top_zone + bot_entry <= vh || cy < vt + vh * 0.5);
                     let in_bot = !in_top && cy <= vb && cy >= vb - bot_zone;
                     (in_top, in_bot)
                 }
@@ -2099,8 +2565,9 @@ impl ViewerApp {
             Some(img) => (img.is_animated(), img.frames.len(), img.format_name.as_str()),
             None => (false, 0, ""),
         };
-        let (item_index, item_count, filename) = match &self.library {
+        let (library_id, item_index, item_count, filename) = match &self.library {
             Some(lib) => (
+                lib.library_id(),
                 lib.current_index(),
                 lib.len(),
                 self.playlist_names
@@ -2108,7 +2575,7 @@ impl ViewerApp {
                     .map(|s| s.as_str())
                     .unwrap_or("Zero"),
             ),
-            None => (0, 0, "Zero（零）"),
+            None => (0, 0, 0, "Zero（零）"),
         };
         let osc = OscViewData {
             vis_rect,
@@ -2139,6 +2606,7 @@ impl ViewerApp {
             img_w,
             img_h,
             zoom: self.zoom,
+            library_id,
             item_index,
             item_count,
             frame_index: self.current_frame_idx,
@@ -2149,7 +2617,17 @@ impl ViewerApp {
             hover_x: self.hover_x,
             playlist_names: &self.playlist_names,
             playlist_scroll_pos: self.playlist_scroll_spring.val,
+            dock_scroll_pos: self.dock_scroll_pos,
+            dock_mag_amt: self.dock_mag_spring.val.clamp(0.0, 1.0),
+            dock_hover_u: self.dock_hover_u,
         };
+        if osc.bot_alpha > 0.004 && item_count > 1 {
+            if let (Some(ref lib), Some((f_idx, l_idx))) =
+                (&self.library, dock_visible_index_range(&osc))
+            {
+                self.renderer.sync_visible_thumb_bitmaps(lib, f_idx, l_idx);
+            }
+        }
         let corner_radius = if self.current_image.is_some() || self.is_fullscreen || self.is_maximized {
             0.0
         } else {
@@ -2327,10 +2805,17 @@ impl ViewerApp {
             self.config.general.prefetch_neighbors,
             d_opts,
         ) {
+            lib.bind_thumb_notify(self.hwnd.0 as usize, WM_APP_ASYNC_READY);
             if let Ok(img) = lib.load_current() {
+                let init_u = lib.current_index() as f32 + 0.5;
                 self.playlist_names = lib.all_display_names();
                 self.playlist_scroll = 0;
                 self.playlist_scroll_spring.snap(0.0);
+                self.dock_scroll_pos = init_u;
+                self.dock_scroll_vel = 0.0;
+                self.dock_scroll_target = None;
+                self.dock_hover_u = init_u;
+                self.dock_mag_spring.snap(0.0);
                 self.library = Some(lib);
                 self.apply_loaded_image(img);
             }
@@ -2343,6 +2828,8 @@ impl ViewerApp {
         self.win_zoom_anim = false;
         self.zoom_envelope_active = false;
         self.renderer.reset_dcomp_offset_and_commit();
+        self.reset_svg_patch_state();
+        self.renderer.clear_thumb_bitmaps();
         self.zoom_toast_until = None;
         self.prefs = None;
         self.pre_prefs_rect = None;
@@ -2351,6 +2838,10 @@ impl ViewerApp {
         self.playlist_names.clear();
         self.current_image = None;
         self.renderer.current_grid = None;
+        self.dock_scroll_vel = 0.0;
+        self.dock_scroll_target = None;
+        self.dock_mag_spring.snap(0.0);
+        self.dock_drag = None;
         self.set_top_osc_visible(true);
         self.top_osc_spring.snap(1.0);
         self.set_bot_osc_visible(false);
@@ -2873,8 +3364,26 @@ impl ViewerApp {
             OscHit::None
             | OscHit::TopTitleDrag
             | OscHit::BottomBarBg
+            | OscHit::ThumbDockBg
             | OscHit::PlaylistHeader
             | OscHit::PlaylistScrollbar(_) => false,
+            OscHit::ThumbDockItem(idx) => {
+                if let Some(ref mut lib) = self.library {
+                    if idx != lib.current_index() {
+                        if !self.is_fullscreen && !self.is_maximized {
+                            let mut wr = RECT::default();
+                            unsafe {
+                                let _ = GetWindowRect(self.hwnd, &mut wr);
+                            }
+                            self.dock_switch_anchor_bottom = Some(wr.bottom);
+                        }
+                        if let Ok(img) = lib.jump_to(idx) {
+                            self.apply_loaded_image(img);
+                        }
+                    }
+                }
+                true
+            }
             OscHit::BtnClosePlaylist => {
                 self.playlist_visible = false;
                 self.playlist_spring.target = 0.0;
@@ -3109,15 +3618,13 @@ pub fn run_viewer_with_opts(
         let app_ptr = Box::into_raw(app);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, app_ptr as isize);
 
-        // Low-latency Waitable VSync loop:
-        // - Uses DXGI frame-latency waitable handle with MsgWaitForMultipleObjectsEx so mouse clicks/drags
-        //   preempt VBlank waits in < 0.05 ms instead of blocking inside Present(1)!
-        // - Locks smoothly to 60/120/144/165Hz monitor VBlank when animating or dynamic wallpaper live
-        // - Blocks in GetMessageW (0.00% CPU & 0.00% GPU) whenever idle or minimized!
+        // High-refresh uncapped animation loop:
+        // - During active UI / macOS Dock / zoom motion (`has_fast_motion()`): runs 100% UNCAPPED
+        //   (`sync_interval = 0`, zero VBlank sleep, zero frame cap) with microsecond `dt` precision!
+        // - During passive welcome dynamic wallpaper only: paces gently via DXGI waitable handle.
+        // - Whenever static / idle / minimized: blocks in `GetMessageW` at 0.00% CPU & 0.00% GPU!
         let mut msg = MSG::default();
         let mut last_tick = Instant::now();
-        let mut last_present = Instant::now();
-        let mut fast_present_streak: u8 = 0;
         let mut running = true;
         while running {
             {
@@ -3133,9 +3640,13 @@ pub fn run_viewer_with_opts(
                 }
             }
 
-            let animate = {
+            let (animate, fast_motion) = {
                 let cur_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ViewerApp;
-                !cur_ptr.is_null() && (*cur_ptr).is_animating() && !IsIconic(hwnd).as_bool()
+                if !cur_ptr.is_null() && !IsIconic(hwnd).as_bool() {
+                    ((*cur_ptr).is_animating(), (*cur_ptr).has_fast_motion())
+                } else {
+                    (false, false)
+                }
             };
 
             if animate {
@@ -3151,65 +3662,68 @@ pub fn run_viewer_with_opts(
                     break;
                 }
 
-                let wait_h = {
+                if fast_motion {
+                    // Uncapped ultra-smooth mode (macOS Dock magnification, inertia scroll, zoom, springs)
                     let cur_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ViewerApp;
                     if !cur_ptr.is_null() && (*cur_ptr).is_animating() && !IsIconic(hwnd).as_bool() {
-                        (*cur_ptr).renderer.frame_wait_handle()
-                    } else {
-                        None
+                        let now = Instant::now();
+                        let dt = now.duration_since(last_tick).as_secs_f32().clamp(0.00005, 0.05);
+                        last_tick = now;
+                        (*cur_ptr).needs_redraw = false;
+                        (*cur_ptr).step_animations(dt);
+                        (*cur_ptr).redraw_with_sync_waitable(0, true);
                     }
-                };
-                let mut wait_consumed = false;
-                if let Some(wh) = wait_h {
-                    let handles = [wh];
-                    let res = MsgWaitForMultipleObjectsEx(
-                        Some(&handles),
-                        20,
-                        QS_ALLINPUT,
-                        MWMO_INPUTAVAILABLE,
-                    );
-                    if res == WAIT_OBJECT_0 {
-                        wait_consumed = true;
-                    }
-                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                        if msg.message == windows::Win32::UI::WindowsAndMessaging::WM_QUIT {
-                            running = false;
+                } else {
+                    // Passive idle dynamic wallpaper: smooth hardware VSync wait without blocking input
+                    let wait_h = {
+                        let cur_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ViewerApp;
+                        if !cur_ptr.is_null() && (*cur_ptr).is_animating() && !IsIconic(hwnd).as_bool() {
+                            (*cur_ptr).renderer.frame_wait_handle()
+                        } else {
+                            None
+                        }
+                    };
+                    let mut wait_consumed = false;
+                    if let Some(wh) = wait_h {
+                        let handles = [wh];
+                        let res = MsgWaitForMultipleObjectsEx(
+                            Some(&handles),
+                            16,
+                            QS_ALLINPUT,
+                            MWMO_INPUTAVAILABLE,
+                        );
+                        if res == WAIT_OBJECT_0 {
+                            wait_consumed = true;
+                        }
+                        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                            if msg.message == windows::Win32::UI::WindowsAndMessaging::WM_QUIT {
+                                running = false;
+                                break;
+                            }
+                            let _ = TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
+                        }
+                        if !running {
                             break;
                         }
-                        let _ = TranslateMessage(&msg);
-                        DispatchMessageW(&msg);
-                    }
-                    if !running {
-                        break;
-                    }
-                    if !wait_consumed && res.0 == WAIT_OBJECT_0.0 + 1 {
-                        if WaitForSingleObject(wh, 0) == WAIT_OBJECT_0 {
-                            wait_consumed = true;
-                        } else {
-                            // Input arrived mid-VBlank while next frame isn't ready yet — keep draining without over-presenting!
-                            continue;
-                        }
-                    }
-                }
-
-                let cur_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ViewerApp;
-                if !cur_ptr.is_null() && (*cur_ptr).is_animating() && !IsIconic(hwnd).as_bool() {
-                    let now = Instant::now();
-                    let dt = now.duration_since(last_tick).as_secs_f32().clamp(0.001, 0.05);
-                    last_tick = now;
-                    (*cur_ptr).needs_redraw = false;
-                    (*cur_ptr).step_animations(dt);
-                    (*cur_ptr).redraw_with_sync_waitable(1, wait_consumed);
-                    if wait_consumed {
-                        if last_present.elapsed().as_micros() < 1500 {
-                            fast_present_streak = fast_present_streak.saturating_add(1);
-                            if fast_present_streak >= 4 {
-                                std::thread::sleep(Duration::from_millis(12));
+                        if !wait_consumed && res.0 == WAIT_OBJECT_0.0 + 1 {
+                            if WaitForSingleObject(wh, 0) == WAIT_OBJECT_0 {
+                                wait_consumed = true;
+                            } else {
+                                continue;
                             }
-                        } else {
-                            fast_present_streak = 0;
                         }
-                        last_present = Instant::now();
+                    }
+
+                    let cur_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ViewerApp;
+                    if !cur_ptr.is_null() && (*cur_ptr).is_animating() && !IsIconic(hwnd).as_bool() {
+                        let now = Instant::now();
+                        let dt = now.duration_since(last_tick).as_secs_f32().clamp(0.00005, 0.05);
+                        last_tick = now;
+                        (*cur_ptr).needs_redraw = false;
+                        (*cur_ptr).step_animations(dt);
+                        let si = if (*cur_ptr).has_fast_motion() { 0 } else { 1 };
+                        (*cur_ptr).redraw_with_sync_waitable(si, wait_consumed || si == 0);
                     }
                 }
             } else {
@@ -3219,8 +3733,6 @@ pub fn run_viewer_with_opts(
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
                 last_tick = Instant::now();
-                last_present = Instant::now();
-                fast_present_streak = 0;
             }
         }
 
@@ -3493,6 +4005,31 @@ unsafe extern "system" fn wnd_proc(
                     return LRESULT(0);
                 }
 
+                if matches!(hit, OscHit::ThumbDockItem(_) | OscHit::ThumbDockBg) {
+                    let pressed_item = match hit {
+                        OscHit::ThumbDockItem(idx) => Some(idx),
+                        _ => None,
+                    };
+                    app.drag.mode = DragMode::None;
+                    app.dock_scroll_vel = 0.0;
+                    app.dock_scroll_target = None;
+                    app.dock_drag = Some(DockDragState {
+                        start_cx: cx,
+                        start_scroll: app.dock_scroll_pos,
+                        last_cx: cx,
+                        last_t: Instant::now(),
+                        vel_est: 0.0,
+                        moved: false,
+                        pressed_item,
+                    });
+                    if let Some(idx) = pressed_item {
+                        app.pressed_hit = OscHit::ThumbDockItem(idx);
+                    }
+                    SetCapture(hwnd);
+                    app.needs_redraw = true;
+                    return LRESULT(0);
+                }
+
                 if let OscHit::PlaylistScrollbar(t) = hit {
                     app.playlist_dragging_scroll = true;
                     SetCapture(hwnd);
@@ -3545,6 +4082,7 @@ unsafe extern "system" fn wnd_proc(
                 let cx = (lparam.0 & 0xFFFF) as i16 as f32;
                 let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
                 app.hover_x = cx;
+                app.hover_y = cy;
 
                 if !app.mouse_tracked {
                     let mut tme = TRACKMOUSEEVENT {
@@ -3605,27 +4143,69 @@ unsafe extern "system" fn wnd_proc(
                         app.clamp_pan();
                         app.target_pan_x = app.pan_x;
                         app.target_pan_y = app.pan_y;
+                        app.maybe_schedule_svg_reraster();
                         app.needs_redraw = true;
                     } else if app.drag.mode == DragMode::WindowDrag {
                         // Unified overflow-pan + unrestricted window translation:
-                        // - Images <= 4096px: max_px = max_py = 0 -> 100% direct window move (top edge freely crosses above monitor top!)
-                        // - Ultra-long/giant images > 4096px: pans internal buffer first, then seamlessly moves the 4096px window
-                        //   so the bottom-most pixels of any long image can always be pulled into view!
-                        let (max_px, max_py) = if app.current_image.is_some() && app.prefs.is_none() {
+                        // - Normal images <= 4096px: max_px = max_py = 0 -> 100% direct window move!
+                        // - Ultra-long/giant images > 4096px: decomposes total screen-space image origin into
+                        //   `(win_origin, pan)` via `decompose_oversized_axis` so top/bottom NEVER clip inside an offset window!
+                        let (sw_f, sh_f, max_px, max_py) = if app.current_image.is_some() && app.prefs.is_none() {
                             let (iw, ih) = app.effective_image_dims();
+                            let sw = iw as f64 * app.zoom;
+                            let sh = ih as f64 * app.zoom;
                             (
-                                ((iw as f64 * app.zoom - app.client_w as f64) * 0.5).max(0.0),
-                                ((ih as f64 * app.zoom - app.client_h as f64) * 0.5).max(0.0),
+                                sw,
+                                sh,
+                                ((sw - app.client_w as f64) * 0.5).max(0.0),
+                                ((sh - app.client_h as f64) * 0.5).max(0.0),
                             )
                         } else {
-                            (0.0, 0.0)
+                            (app.client_w as f64, app.client_h as f64, 0.0, 0.0)
                         };
-                        let unclamped_px = app.drag.start_pan_x + dx as f64;
-                        let unclamped_py = app.drag.start_pan_y + dy as f64;
-                        let new_px = unclamped_px.clamp(-max_px, max_px);
-                        let new_py = unclamped_py.clamp(-max_py, max_py);
-                        let rem_dx = (unclamped_px - new_px).round() as i32;
-                        let rem_dy = (unclamped_py - new_py).round() as i32;
+
+                        let work = get_monitor_work_rect_for_pt(sp.x, sp.y);
+                        let mon = get_monitor_full_rect_for_pt(sp.x, sp.y);
+                        let mon_w = (mon.right - mon.left).max(128);
+                        let span_h = (work.bottom - mon.top).max(128);
+                        let min_vx = 80.min(app.client_w).min(mon_w);
+                        let min_vy = 60.min(app.client_h).min(span_h);
+                        let min_win_x = mon.left - app.client_w + min_vx;
+                        let max_win_x = (mon.right - min_vx).max(min_win_x);
+                        let min_win_y = mon.top - app.client_h + min_vy;
+                        let max_win_y = (work.bottom - min_vy).max(min_win_y);
+
+                        let (raw_left, new_px) = if max_px > 0.5 {
+                            let desired_img_l =
+                                app.drag.start_win_x as f64 + (app.drag.start_pan_x - max_px) + dx as f64;
+                            let pref_x = work.left + ((work.right - work.left) - app.client_w) / 2;
+                            decompose_oversized_axis(
+                                desired_img_l,
+                                sw_f,
+                                app.client_w,
+                                pref_x,
+                                min_win_x,
+                                max_win_x,
+                            )
+                        } else {
+                            (app.drag.start_win_x + dx, 0.0)
+                        };
+
+                        let (raw_top, new_py) = if max_py > 0.5 {
+                            let desired_img_t =
+                                app.drag.start_win_y as f64 + (app.drag.start_pan_y - max_py) + dy as f64;
+                            let pref_y = work.top + ((work.bottom - work.top) - app.client_h) / 2;
+                            decompose_oversized_axis(
+                                desired_img_t,
+                                sh_f,
+                                app.client_h,
+                                pref_y,
+                                min_win_y,
+                                max_win_y,
+                            )
+                        } else {
+                            (app.drag.start_win_y + dy, 0.0)
+                        };
 
                         let pan_changed = (new_px - app.pan_x).abs() > 0.05 || (new_py - app.pan_y).abs() > 0.05;
                         if pan_changed {
@@ -3633,19 +4213,19 @@ unsafe extern "system" fn wnd_proc(
                             app.pan_y = new_py;
                             app.target_pan_x = new_px;
                             app.target_pan_y = new_py;
+                            app.maybe_schedule_svg_reraster();
                         }
 
-                        let raw_left = app.drag.start_win_x + rem_dx;
-                        let raw_top = app.drag.start_win_y + rem_dy;
-                        let work = get_monitor_work_rect_for_pt(sp.x, sp.y);
-                        let mon = get_monitor_full_rect_for_pt(sp.x, sp.y);
                         let mut target_rc = WinRect {
                             left: raw_left,
                             top: raw_top,
                             right: raw_left + app.client_w,
                             bottom: raw_top + app.client_h,
                         };
-                        if (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) == 0 {
+                        if max_px <= 0.5
+                            && max_py <= 0.5
+                            && (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) == 0
+                        {
                             let snap = (8.0 * app.dpi_scale()).round() as i32;
                             target_rc = snap_window_rect(
                                 target_rc,
@@ -3654,12 +4234,8 @@ unsafe extern "system" fn wnd_proc(
                                 snap,
                             );
                         }
-                        let mon_w = (mon.right - mon.left).max(128);
-                        let span_h = (work.bottom - mon.top).max(128);
-                        let min_vx = 80.min(app.client_w).min(mon_w);
-                        let min_vy = 60.min(app.client_h).min(span_h);
-                        let final_x = target_rc.left.clamp(mon.left - app.client_w + min_vx, mon.right - min_vx);
-                        let final_y = target_rc.top.clamp(mon.top - app.client_h + min_vy, work.bottom - min_vy);
+                        let final_x = target_rc.left.clamp(min_win_x, max_win_x);
+                        let final_y = target_rc.top.clamp(min_win_y, max_win_y);
 
                         let mut cur_wr = RECT::default();
                         let _ = GetWindowRect(hwnd, &mut cur_wr);
@@ -3760,13 +4336,69 @@ unsafe extern "system" fn wnd_proc(
                     return LRESULT(0);
                 }
 
+                if let Some(mut dd) = app.dock_drag {
+                    if (wparam.0 & MK_LBUTTON_MASK) == 0 {
+                        app.dock_drag = None;
+                        app.pressed_hit = OscHit::None;
+                        let _ = ReleaseCapture();
+                        return LRESULT(0);
+                    }
+                    let s = app.dpi_scale();
+                    if !dd.moved && (cx - dd.start_cx).abs() >= 6.0 * s {
+                        dd.moved = true;
+                        app.pressed_hit = OscHit::None;
+                    }
+                    if dd.moved {
+                        let metrics = {
+                            let osc = app.make_osc_view();
+                            dock_metrics(&osc)
+                        };
+                        if let Some((_, _, _, _, base_slot, min_sc, max_sc)) = metrics {
+                            let now = Instant::now();
+                            let dt = now.duration_since(dd.last_t).as_secs_f32().max(0.001);
+                            let step_u = -(cx - dd.last_cx) / base_slot.max(1.0);
+                            dd.vel_est = dd.vel_est * 0.45 + (step_u / dt) * 0.55;
+                            dd.last_cx = cx;
+                            dd.last_t = now;
+                            app.dock_scroll_pos = (dd.start_scroll - (cx - dd.start_cx) / base_slot.max(1.0))
+                                .clamp(min_sc, max_sc);
+                            if let Some(ref lib) = app.library {
+                                let focus = (app.dock_scroll_pos.floor().max(0.0) as usize)
+                                    .min(lib.len().saturating_sub(1));
+                                lib.set_thumb_focus(focus);
+                            }
+                            let (new_u, new_hit) = {
+                                let osc = app.make_osc_view();
+                                (dock_u_at_x(&osc, cx), osc_hit_test(&osc, cx, cy))
+                            };
+                            app.dock_hover_u = new_u;
+                            app.hover_hit = new_hit;
+                            app.needs_redraw = true;
+                        }
+                    }
+                    app.dock_drag = Some(dd);
+                    return LRESULT(0);
+                }
+
                 // Independent Top / Bottom hover-zone update (strictly mutually exclusive in EdgeOnly!)
                 let osc_vis_changed = app.update_osc_hover_zones(cy);
-                let new_hit = {
+                let (in_dock_band, new_hover_u, new_hit) = {
                     let osc = app.make_osc_view();
-                    osc_hit_test(&osc, cx, cy)
+                    let in_band = is_in_thumb_dock_hover_band(&osc, cx, cy);
+                    let hu = if in_band {
+                        dock_u_at_x(&osc, cx)
+                    } else {
+                        app.dock_hover_u
+                    };
+                    (in_band, hu, osc_hit_test(&osc, cx, cy))
                 };
-                let hit_changed = new_hit != app.hover_hit || matches!(new_hit, OscHit::ScrubBar(_));
+                let prev_mag_tgt = app.dock_mag_spring.target;
+                app.dock_mag_spring.target = if in_dock_band { 1.0 } else { 0.0 };
+                let mag_changed = (app.dock_mag_spring.target - prev_mag_tgt).abs() > 0.1
+                    || (in_dock_band && (new_hover_u - app.dock_hover_u).abs() > 1e-4);
+                app.dock_hover_u = new_hover_u;
+                let hit_changed = new_hit != app.hover_hit
+                    || matches!(new_hit, OscHit::ScrubBar(_) | OscHit::ThumbDockItem(_));
                 app.hover_hit = new_hit;
                 if hit_changed {
                     app.sync_hit_spring_targets();
@@ -3774,7 +4406,7 @@ unsafe extern "system" fn wnd_proc(
                 if app.top_osc_visible || app.bot_osc_visible {
                     app.reset_osc_hide_timer();
                 }
-                if osc_vis_changed || hit_changed {
+                if osc_vis_changed || hit_changed || mag_changed {
                     app.needs_redraw = true;
                 }
             }
@@ -3790,8 +4422,9 @@ unsafe extern "system" fn wnd_proc(
                     return LRESULT(0);
                 }
                 app.hover_hit = OscHit::None;
+                app.dock_mag_spring.target = 0.0;
                 app.sync_hit_spring_targets();
-                if app.current_image.is_some() && !app.scrubbing {
+                if app.current_image.is_some() && !app.scrubbing && app.dock_drag.is_none() {
                     app.set_top_osc_visible(false);
                     app.set_bot_osc_visible(false);
                     let _ = KillTimer(hwnd, TIMER_OSC_HIDE_ID);
@@ -3821,6 +4454,19 @@ unsafe extern "system" fn wnd_proc(
                         let _ = ReleaseCapture();
                     }
                     app.handle_prefs_outcome(outcome);
+                    return LRESULT(0);
+                }
+                if let Some(dd) = app.dock_drag.take() {
+                    app.pressed_hit = OscHit::None;
+                    let _ = ReleaseCapture();
+                    if dd.moved {
+                        if dd.last_t.elapsed() < Duration::from_millis(90) {
+                            app.dock_scroll_vel = dd.vel_est.clamp(-95.0, 95.0);
+                        }
+                        app.needs_redraw = true;
+                    } else if let Some(idx) = dd.pressed_item {
+                        app.handle_osc_click(OscHit::ThumbDockItem(idx));
+                    }
                     return LRESULT(0);
                 }
                 if app.scrubbing {
@@ -4030,6 +4676,39 @@ unsafe extern "system" fn wnd_proc(
                     }
                 }
 
+                // Fast horizontal inertia scrolling when mouse wheel is over the macOS Thumbnail Dock!
+                if app.current_image.is_some() && app.bot_osc_spring.val > 0.05 {
+                    let over_dock = {
+                        let osc = app.make_osc_view();
+                        is_in_thumb_dock_hover_band(&osc, cx, cy)
+                            || matches!(
+                                osc_hit_test(&osc, cx, cy),
+                                OscHit::ThumbDockItem(_) | OscHit::ThumbDockBg
+                            )
+                    };
+                    if over_dock {
+                        let now = Instant::now();
+                        let boost = if let Some(prev) = app.dock_last_wheel_at {
+                            if now.duration_since(prev) < Duration::from_millis(160) {
+                                (app.dock_wheel_boost + 0.48).min(3.5)
+                            } else {
+                                1.0
+                            }
+                        } else {
+                            1.0
+                        };
+                        app.dock_last_wheel_at = Some(now);
+                        app.dock_wheel_boost = boost;
+                        app.dock_scroll_target = None;
+                        let notches = (delta as f32) / 120.0;
+                        app.dock_scroll_vel =
+                            (app.dock_scroll_vel - notches * 16.0 * boost).clamp(-120.0, 120.0);
+                        app.dock_mag_spring.target = 1.0;
+                        app.needs_redraw = true;
+                        return LRESULT(0);
+                    }
+                }
+
                 let act = if delta > 0 {
                     app.config.mouse.wheel_up
                 } else {
@@ -4041,6 +4720,43 @@ unsafe extern "system" fn wnd_proc(
                     Action::ZoomIn => app.zoom_by_factor_at_screen_pt(step.powf(notches), sx, sy),
                     Action::ZoomOut => app.zoom_by_factor_at_screen_pt(step.powf(-notches), sx, sy),
                     other => app.perform_action(other),
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_MOUSEHWHEEL => {
+            if !ptr.is_null() {
+                let app = &mut *ptr;
+                if app.prefs.is_none() && app.current_image.is_some() && app.bot_osc_spring.val > 0.05 {
+                    let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+                    let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+                    let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                    let mut wr = RECT::default();
+                    let _ = GetWindowRect(hwnd, &mut wr);
+                    let cx = (sx - wr.left) as f32;
+                    let cy = (sy - wr.top) as f32;
+                    let over_dock = {
+                        let osc = app.make_osc_view();
+                        is_in_thumb_dock_hover_band(&osc, cx, cy)
+                    };
+                    if over_dock {
+                        app.dock_scroll_target = None;
+                        let notches = (delta as f32) / 120.0;
+                        app.dock_scroll_vel =
+                            (app.dock_scroll_vel + notches * 16.0).clamp(-120.0, 120.0);
+                        app.needs_redraw = true;
+                        return LRESULT(0);
+                    }
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_APP_ASYNC_READY => {
+            if !ptr.is_null() {
+                let app = &mut *ptr;
+                let _ = app.consume_ready_svg_patch();
+                if app.bot_osc_spring.val > 0.004 || app.needs_redraw {
+                    app.needs_redraw = true;
                 }
             }
             return LRESULT(0);
@@ -4126,6 +4842,7 @@ unsafe extern "system" fn wnd_proc(
             if !ptr.is_null() {
                 let app = &mut *ptr;
                 app.drag.mode = DragMode::None;
+                app.dock_drag = None;
                 if app.scrubbing {
                     app.finish_scrub();
                 }
@@ -4143,6 +4860,7 @@ unsafe extern "system" fn wnd_proc(
             return LRESULT(0);
         }
         WM_DESTROY => {
+            set_window_non_rude(hwnd, false);
             if !ptr.is_null() {
                 PostQuitMessage(0);
             }

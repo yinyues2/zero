@@ -1,12 +1,12 @@
 # Zero（零）
 
 <p align="center">
-  <strong>Windows 11 原生极速无边框图片查看器（v1.0.4）</strong><br/>
-  Rust + DirectComposition + Direct3D 11 · 原片直出 · 零后台 · 零文件占用 · 双主题液态玻璃光学引擎
+  <strong>Windows 11 原生极速无边框图片查看器（v1.0.5）</strong><br/>
+  Rust + DirectComposition + Direct3D 11 · 原片直出 · 零后台 · 零文件占用 · 分离式 macOS Dock 缩略图栏 · 双主题液态玻璃光学引擎
 </p>
 
 <p align="center">
-  <a href="https://github.com/yinyues2/zero/releases/latest">⬇️ 下载 v1.0.4 便携版</a> ·
+  <a href="https://github.com/yinyues2/zero/releases/latest">⬇️ 下载 v1.0.5 便携版</a> ·
   <a href="./LICENSE">📄 MIT License</a>
 </p>
 
@@ -14,7 +14,7 @@
 
 ## 快速上手
 
-1. 前往 [Releases](https://github.com/yinyues2/zero/releases/latest) 下载 `Zero-v1.0.4-win11-x64.zip`（便携绿色版，无需安装，不写后台服务）。
+1. 前往 [Releases](https://github.com/yinyues2/zero/releases/latest) 下载 `Zero-v1.0.5-win11-x64.zip`（便携绿色版，无需安装，不写后台服务）。
 2. 解压至任意目录，直接运行 `Zero.exe` 或将图片拖入窗口即可查看。
 3. 如需接入右键菜单「在 Zero 中打开」或设为默认看图程序，按 `F5` 打开内置「设置 → 关联」一键开关（仅当前用户 `HKCU`，无需管理员权限，关闭即零残留清理）。
 
@@ -25,11 +25,11 @@
   - 启动瞬间脱离所在目录句柄；图片、壁纸与内置鸿蒙字体均按 `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE` 毫秒级读入内存后**立即关闭文件句柄**（禁用 `mmap`）。**即使图片正在查看中，也可直接删除、重命名或移动图片及其所在文件夹，绝不提示“文件被占用”**。
   - 中键单击或 `Esc` 关闭后立刻释放全部内存与显存退出（实测退出 `~17 ms`，常规运行内存 `~45 MB`，静置 CPU/GPU `0.00%`）。
 - **无边框精简交互 · 双阶段原子无闪屏缩放**
-  - **DirectComposition 双阶段原子换链缩放**：首次放大超界一次性展开透明信封覆盖当前显示器工作区，整段连续滚轮放大/缩小零窗口重绘与零换链；展开与 480ms 停滚收口均采用后台新建三缓冲 `Flip-Discard` 交换链 + `IDCompositionVisual` 坐标对齐 + `DwmFlush()` 锁存，彻底消除缩放闪屏、抖动与重影，并在画面正中柔和浮现当前倍率（`%`）。
-  - **零顿挫无顶边限制自由拖拽 & 可等待低延迟 VSync**：采用高频合并直驱拖拽与统一超屏溢出平移解算，**顶部不再受系统标题栏限制**，长图放大后可顺滑向上拖出屏幕顶部完整查看底部细节，彻底消除 `DragDetect` 起手顿挫；搭配 `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT` + `MsgWaitForMultipleObjectsEx` 可抢占消息循环，输入响应 `< 0.05 ms`；屏幕边缘 `8px` 磁吸贴边（按住 `Shift` 临时跳过）。
-  - **顶/底边缘独立感应控制栏 & 稳态进度条拖动**：打开图片默认 100% 纯净无遮挡；移至顶部仅显顶栏，移至底部仅显底栏；拖动底栏进度条切图时自动锁定窗口宽度与底边锚点，跨不同尺寸图片预览零抽搐；拖出屏幕绝不挤压菜单；极小窗口 4 档分级裁剪按钮。
+  - **DirectComposition 双阶段原子换链缩放 & 零任务栏闪烁**：首次放大超界一次性展开透明信封覆盖当前显示器工作区，整段连续滚轮放大/缩小零窗口重绘与零换链；窗口模式通过 `NonRudeHWND` 属性避免 Windows 11 任务栏在缩放跨界时误判全屏闪烁；展开与 480ms 停滚收口均采用后台新建三缓冲 `Flip-Discard` 交换链 + `IDCompositionVisual` 坐标对齐 + `DwmFlush()` 锁存，彻底消除缩放闪屏、抖动与重影，并在画面正中柔和浮现当前倍率（`%`）。
+  - **动态交互不限帧率 & 静置零开销**：UI 弹簧、macOS Dock 缩放波与滚轮惯性滑动期间全帧率无上限丝滑渲染（移除人工帧率限制与阻塞等待），动画收口后立即回落 `GetMessageW` 阻塞（实测静置 `0.00%` CPU/GPU）；超长图（如 `960×9600`）放大时按光标与顶边精准锚定不丢顶部细节，搭配自由拖拽与 `8px` 边缘磁吸贴边（按住 `Shift` 临时跳过）。
+  - **顶/底边缘独立感应控制栏 & 分离式 macOS Dock 缩略图应用栏**：打开图片默认 100% 纯净无遮挡；移至顶部仅显顶栏，移至底部呈现分离式简洁控制胶囊与 **macOS Dock 风格悬浮缩略图栏**——支持余弦钟形曲线平滑放大、邻居动态推开无重叠、鼠标滚轮高速惯性滑动、拖拽甩动与点击秒切；全部缩略图在后台线程纯内存无锁异步解码，**零磁盘缓存、零文件句柄占用**；多帧 GIF/APNG/WebP 保留独立帧进度条；极小窗口 4 档分级裁剪按钮。
   - **按场景圆角 & 真透明画布**：空白欢迎页采用 `10px` 抗锯齿圆角，打开图片自动切换 `0px` 纯直角；PNG / WebP / SVG / ICO 等透明图默认真透明画布直透桌面且不穿透点击。
-  - **直出 100% 原片**：D3D11 Flip-Model + 预编译 Mitchell-Netravali 4×4 HLSL，不做模糊首屏，不叠加滤镜，不做编辑功能，支持 ICC 广色域、EXIF 自动旋转与 `>8192px` 巨图 GPU 自动分块。
+  - **直出 100% 原片 & SVG 矢量无限清晰缩放**：D3D11 Flip-Model + 预编译 Mitchell-Netravali 4×4 HLSL，不做模糊首屏，不叠加滤镜，不做编辑功能；`.svg` / `.svgz` 矢量图放大时后台按视口实时重栅格化，任意倍率均保持锐利边缘；支持 ICC 广色域、完整 EXIF 自动旋转（含奥林巴斯 `.orf` / 松下 `.rw2`）与 `>8192px` 巨图 GPU 自动分块。
 - **双主题视觉体系 · 16 款 HLSL 动态壁纸 · 可调通透液态玻璃**
   - **鸿蒙开源字体便携排版**：随包携带 `HarmonyOS Sans SC`（`fonts\`），经 DirectWrite 内存无锁加载。
   - **清爽卡片（默认）**：内置 6 款背景 + 自定义无留白 `cover` 壁纸 + 8 款专业配色与自定义取色器（WCAG 自动对比度适配）。

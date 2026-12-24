@@ -1,16 +1,18 @@
+use std::collections::HashMap;
 use std::mem::size_of;
-use std::time::{Duration, Instant};
 
 use windows::core::Interface;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
+    D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory1, ID2D1RenderTarget,
-    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
-    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_ROUNDED_RECT,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory1,
+    ID2D1RenderTarget, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE,
+    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
@@ -43,10 +45,11 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1, IDXGISwapChain2,
+    IDXGIDevice, IDXGIFactory2, IDXGIFactory5, IDXGISurface, IDXGISwapChain1, IDXGISwapChain2,
+    DXGI_FEATURE_PRESENT_ALLOW_TEARING, DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING,
     DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
-    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_DISCARD,
-    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+    DXGI_SWAP_EFFECT_DISCARD, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::System::Threading::WaitForSingleObject;
 
@@ -113,6 +116,14 @@ pub struct TileGrid {
     pub tiles: Vec<GpuTile>,
 }
 
+/// Dynamically re-rasterized vector GPU patch for `.svg` / `.svgz` infinite-sharpness zoom.
+pub struct VectorGpuPatch {
+    pub raster_zoom: f64,
+    /// Oriented normalized image sub-rectangle `[u0, v0, u1, v1]` in `[0.0 .. 1.0]`.
+    pub norm_rect: [f64; 4],
+    pub tile: GpuTile,
+}
+
 /// Keeps the previously displayed DirectComposition swapchain and waitable handle alive
 /// until DWM finishes latching the replacement swapchain via `DwmFlush()`.
 pub struct StagedOldSwapChain {
@@ -138,6 +149,7 @@ pub struct Renderer {
     dxgi_factory: Option<IDXGIFactory2>,
     swap_chain: Option<IDXGISwapChain1>,
     swap_chain_flags: u32,
+    allow_tearing: bool,
     frame_wait_handle: Option<HANDLE>,
     rtv: Option<ID3D11RenderTargetView>,
     dcomp_device: Option<IDCompositionDevice>,
@@ -155,10 +167,13 @@ pub struct Renderer {
     d2d_target_bmp: Option<ID2D1Bitmap1>,
     dwrite_factory: Option<IDWriteFactory>,
     cached_osc_fonts: Option<OscFonts>,
+    thumb_lib_id: u64,
+    thumb_bitmaps: HashMap<(u64, usize), ID2D1Bitmap>,
     glass: GlassPipeline,
     width: u32,
     height: u32,
     pub current_grid: Option<TileGrid>,
+    pub vector_patch: Option<VectorGpuPatch>,
 }
 
 impl Drop for Renderer {
@@ -310,6 +325,7 @@ impl Renderer {
                 dxgi_factory: None,
                 swap_chain: None,
                 swap_chain_flags: 0,
+                allow_tearing: false,
                 frame_wait_handle: None,
                 rtv: None,
                 dcomp_device: None,
@@ -327,10 +343,13 @@ impl Renderer {
                 d2d_target_bmp: None,
                 dwrite_factory,
                 cached_osc_fonts: None,
+                thumb_lib_id: 0,
+                thumb_bitmaps: HashMap::new(),
                 glass,
                 width: 1,
                 height: 1,
                 current_grid: None,
+                vector_patch: None,
             })
         }
     }
@@ -448,27 +467,63 @@ impl Renderer {
                     Flags: 0,
                 };
                 let waitable_flag = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32;
+                let mut tearing_supported = false;
+                if let Ok(f5) = factory.cast::<IDXGIFactory5>() {
+                    let mut allow: i32 = 0;
+                    if f5
+                        .CheckFeatureSupport(
+                            DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                            &mut allow as *mut _ as *mut _,
+                            size_of::<i32>() as u32,
+                        )
+                        .is_ok()
+                        && allow != 0
+                    {
+                        tearing_supported = true;
+                    }
+                }
+                let tearing_flag = if tearing_supported {
+                    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32
+                } else {
+                    0
+                };
                 let mut desc_waitable = desc;
-                desc_waitable.Flags = waitable_flag;
+                desc_waitable.Flags = waitable_flag | tearing_flag;
                 let mut used_flags = 0u32;
 
                 let swap_chain = match factory.CreateSwapChainForHwnd(&self.device, hwnd, &desc_waitable, None, None) {
                     Ok(sc) => {
-                        used_flags = waitable_flag;
+                        used_flags = waitable_flag | tearing_flag;
+                        self.allow_tearing = tearing_supported;
                         sc
                     }
-                    Err(_) => match factory.CreateSwapChainForHwnd(&self.device, hwnd, &desc, None, None) {
-                        Ok(sc) => sc,
-                        Err(_) => {
-                            let mut legacy = desc;
-                            legacy.BufferCount = 2;
-                            legacy.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
-                            legacy.AlphaMode = windows::Win32::Graphics::Dxgi::Common::DXGI_ALPHA_MODE_UNSPECIFIED;
-                            factory
-                                .CreateSwapChainForHwnd(&self.device, hwnd, &legacy, None, None)
-                                .map_err(|e| format!("CreateSwapChainForHwnd(Legacy) 失败: {e}"))?
+                    Err(_) => {
+                        let mut desc_w_only = desc;
+                        desc_w_only.Flags = waitable_flag;
+                        match factory.CreateSwapChainForHwnd(&self.device, hwnd, &desc_w_only, None, None) {
+                            Ok(sc) => {
+                                used_flags = waitable_flag;
+                                self.allow_tearing = false;
+                                sc
+                            }
+                            Err(_) => match factory.CreateSwapChainForHwnd(&self.device, hwnd, &desc, None, None) {
+                                Ok(sc) => {
+                                    self.allow_tearing = false;
+                                    sc
+                                }
+                                Err(_) => {
+                                    let mut legacy = desc;
+                                    legacy.BufferCount = 2;
+                                    legacy.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+                                    legacy.AlphaMode = windows::Win32::Graphics::Dxgi::Common::DXGI_ALPHA_MODE_UNSPECIFIED;
+                                    self.allow_tearing = false;
+                                    factory
+                                        .CreateSwapChainForHwnd(&self.device, hwnd, &legacy, None, None)
+                                        .map_err(|e| format!("CreateSwapChainForHwnd(Legacy) 失败: {e}"))?
+                                }
+                            },
                         }
-                    },
+                    }
                 };
                 self.swap_chain = Some(swap_chain);
                 self.swap_chain_flags = used_flags;
@@ -671,7 +726,108 @@ impl Renderer {
         let src = rgba_owned.as_deref().unwrap_or(&frame.rgba);
         let grid = self.build_tile_grid(src, img_w, img_h)?;
         self.current_grid = Some(grid);
+        self.vector_patch = None;
         Ok(())
+    }
+
+    /// Upload a dynamically re-rasterized vector patch for `.svg` / `.svgz` zoom sharpness.
+    pub fn upload_vector_patch(
+        &mut self,
+        frame: &DecodedFrame,
+        rotation_quarters: u8,
+        flip_h: bool,
+        flip_v: bool,
+        raster_zoom: f64,
+        oriented_norm_rect: [f64; 4],
+    ) -> Result<(), String> {
+        let (rgba_owned, img_w, img_h) = if rotation_quarters % 4 == 0 && !flip_h && !flip_v {
+            (None, frame.width, frame.height)
+        } else {
+            let (rot, nw, nh) = transform_rgba(
+                &frame.rgba,
+                frame.width,
+                frame.height,
+                rotation_quarters % 4,
+                flip_h,
+                flip_v,
+            );
+            (Some(rot), nw, nh)
+        };
+        let src = rgba_owned.as_deref().unwrap_or(&frame.rgba);
+        let tile = self.create_tile_texture(src, img_w, img_h, 0, 0, img_w, img_h, false)?;
+        self.vector_patch = Some(VectorGpuPatch {
+            raster_zoom,
+            norm_rect: oriented_norm_rect,
+            tile,
+        });
+        Ok(())
+    }
+
+    pub fn clear_vector_patch(&mut self) {
+        self.vector_patch = None;
+    }
+
+    pub fn clear_thumb_bitmaps(&mut self) {
+        self.thumb_bitmaps.clear();
+        self.thumb_lib_id = 0;
+    }
+
+    /// Upload newly decoded in-memory squircle thumbnails for visible Dock range onto Direct2D GPU bitmaps.
+    pub fn sync_visible_thumb_bitmaps(
+        &mut self,
+        lib: &crate::loader::ImageLibrary,
+        first_idx: usize,
+        last_idx: usize,
+    ) {
+        let lib_id = lib.library_id();
+        if self.thumb_lib_id != lib_id {
+            self.thumb_bitmaps.clear();
+            self.thumb_lib_id = lib_id;
+        }
+        let Some(ref dc) = self.d2d_ctx else {
+            return;
+        };
+        if self.thumb_bitmaps.len() > 384 {
+            let center = (first_idx + last_idx) / 2;
+            let mut keys: Vec<(u64, usize)> = self.thumb_bitmaps.keys().copied().collect();
+            keys.sort_by_key(|&(_, idx)| std::cmp::Reverse(idx.abs_diff(center)));
+            for k in keys.into_iter().take(64) {
+                self.thumb_bitmaps.remove(&k);
+            }
+        }
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+            ..Default::default()
+        };
+        for idx in first_idx..=last_idx {
+            if self.thumb_bitmaps.contains_key(&(lib_id, idx)) {
+                continue;
+            }
+            if let Some(thumb) = lib.get_thumb(idx) {
+                let sz = thumb.size;
+                let pitch = sz * 4;
+                if thumb.bgra_premul.len() >= (pitch as usize) * (sz as usize) {
+                    unsafe {
+                        if let Ok(bmp1) = dc.CreateBitmap(
+                            D2D_SIZE_U { width: sz, height: sz },
+                            Some(thumb.bgra_premul.as_ptr() as *const _),
+                            pitch,
+                            &props,
+                        ) {
+                            if let Ok(bmp) = bmp1.cast::<ID2D1Bitmap>() {
+                                self.thumb_bitmaps.insert((lib_id, idx), bmp);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub fn build_tile_grid(&self, rgba: &[u8], img_w: u32, img_h: u32) -> Result<TileGrid, String> {
@@ -965,22 +1121,22 @@ impl Renderer {
                 self.apply_corner_mask(&rtv, style.corner_radius_px, style.window_opacity);
             }
             unsafe {
-                if !style.wait_consumed {
+                if style.sync_interval > 0 && !style.wait_consumed {
                     if let Some(h) = self.frame_wait_handle {
                         let _ = WaitForSingleObject(h, 8);
                     }
                 }
-                let t0 = Instant::now();
-                let _ = sc.Present(
-                    style.sync_interval,
-                    windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0),
-                );
+                let present_flags = if style.sync_interval == 0
+                    && self.allow_tearing
+                    && self.dcomp_device.is_none()
+                {
+                    DXGI_PRESENT_ALLOW_TEARING
+                } else {
+                    DXGI_PRESENT(0)
+                };
+                let _ = sc.Present(style.sync_interval, present_flags);
                 if let Some(ref dcomp) = self.dcomp_device {
                     let _ = dcomp.Commit();
-                }
-                if !style.wait_consumed && style.sync_interval > 0 && t0.elapsed().as_micros() < 1500 {
-                    // Occlusion/RDP guard: prevent CPU spin when blocking DWM VSync returns immediately
-                    std::thread::sleep(Duration::from_millis(12));
                 }
             }
         }
@@ -1128,51 +1284,111 @@ impl Renderer {
                 origin_y = origin_y.round();
             }
 
-            for tile in &grid.tiles {
-                let (qx, qy, qw, qh) = if tight_fit_single {
-                    (0.0, 0.0, vp_w as f64, vp_h as f64)
-                } else {
-                    (
-                        origin_x + tile.x as f64 * zoom,
-                        origin_y + tile.y as f64 * zoom,
-                        tile.w as f64 * zoom,
-                        tile.h as f64 * zoom,
-                    )
-                };
+            let full_patch_cover = zoom > 1.02
+                && self
+                    .vector_patch
+                    .as_ref()
+                    .map(|p| {
+                        p.norm_rect[0] <= 1e-4
+                            && p.norm_rect[1] <= 1e-4
+                            && p.norm_rect[2] >= 1.0 - 1e-4
+                            && p.norm_rect[3] >= 1.0 - 1e-4
+                    })
+                    .unwrap_or(false);
 
-                if qx + qw < 0.0 || qy + qh < 0.0 || qx > vp_w as f64 || qy > vp_h as f64 {
-                    continue;
+            if !full_patch_cover {
+                for tile in &grid.tiles {
+                    let (qx, qy, qw, qh) = if tight_fit_single {
+                        (0.0, 0.0, vp_w as f64, vp_h as f64)
+                    } else {
+                        (
+                            origin_x + tile.x as f64 * zoom,
+                            origin_y + tile.y as f64 * zoom,
+                            tile.w as f64 * zoom,
+                            tile.h as f64 * zoom,
+                        )
+                    };
+
+                    if qx + qw < 0.0 || qy + qh < 0.0 || qx > vp_w as f64 || qy > vp_h as f64 {
+                        continue;
+                    }
+
+                    let cb_data = ViewCB {
+                        viewport_size: [vp_w as f32, vp_h as f32, 0.0, 0.0],
+                        quad_rect: [qx as f32, qy as f32, qw as f32, qh as f32],
+                        uv_rect: [tile.u0, tile.v0, tile.u1, tile.v1],
+                        tex_params: [
+                            tile.tex_w as f32,
+                            tile.tex_h as f32,
+                            zoom as f32,
+                            if exact_1to1 { 1.0 } else { 0.0 },
+                        ],
+                        bg_color: bg_rgba_mode,
+                    };
+
+                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                    if self
+                        .context
+                        .Map(&self.cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
+                        .is_ok()
+                    {
+                        std::ptr::copy_nonoverlapping(
+                            &cb_data as *const ViewCB as *const u8,
+                            mapped.pData as *mut u8,
+                            size_of::<ViewCB>(),
+                        );
+                        self.context.Unmap(&self.cb, 0);
+                    }
+
+                    self.context.PSSetShaderResources(0, Some(&[Some(tile.srv.clone())]));
+                    self.context.Draw(4, 0);
                 }
+            }
 
-                let cb_data = ViewCB {
-                    viewport_size: [vp_w as f32, vp_h as f32, 0.0, 0.0],
-                    quad_rect: [qx as f32, qy as f32, qw as f32, qh as f32],
-                    uv_rect: [tile.u0, tile.v0, tile.u1, tile.v1],
-                    tex_params: [
-                        tile.tex_w as f32,
-                        tile.tex_h as f32,
-                        zoom as f32,
-                        if exact_1to1 { 1.0 } else { 0.0 },
-                    ],
-                    bg_color: bg_rgba_mode,
-                };
-
-                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                if self
-                    .context
-                    .Map(&self.cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
-                    .is_ok()
-                {
-                    std::ptr::copy_nonoverlapping(
-                        &cb_data as *const ViewCB as *const u8,
-                        mapped.pData as *mut u8,
-                        size_of::<ViewCB>(),
-                    );
-                    self.context.Unmap(&self.cb, 0);
+            // Overlay dynamically re-rasterized high-DPI vector SVG patch for razor-sharp zoom
+            if zoom > 1.02 {
+                if let Some(ref patch) = self.vector_patch {
+                    let mut pqx = origin_x + patch.norm_rect[0] * scaled_w;
+                    let mut pqy = origin_y + patch.norm_rect[1] * scaled_h;
+                    let pqw = (patch.norm_rect[2] - patch.norm_rect[0]) * scaled_w;
+                    let pqh = (patch.norm_rect[3] - patch.norm_rect[1]) * scaled_h;
+                    if pqx + pqw >= 0.0 && pqy + pqh >= 0.0 && pqx <= vp_w as f64 && pqy <= vp_h as f64 {
+                        let patch_scale = (zoom / patch.raster_zoom.max(1e-4)) as f32;
+                        let patch_1to1 = (patch_scale - 1.0).abs() < 2e-3 && quad_center_override.is_none();
+                        if patch_1to1 {
+                            pqx = pqx.round();
+                            pqy = pqy.round();
+                        }
+                        let cb_data = ViewCB {
+                            viewport_size: [vp_w as f32, vp_h as f32, 0.0, 0.0],
+                            quad_rect: [pqx as f32, pqy as f32, pqw as f32, pqh as f32],
+                            uv_rect: [patch.tile.u0, patch.tile.v0, patch.tile.u1, patch.tile.v1],
+                            tex_params: [
+                                patch.tile.tex_w as f32,
+                                patch.tile.tex_h as f32,
+                                patch_scale,
+                                if patch_1to1 { 1.0 } else { 0.0 },
+                            ],
+                            bg_color: bg_rgba_mode,
+                        };
+                        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                        if self
+                            .context
+                            .Map(&self.cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
+                            .is_ok()
+                        {
+                            std::ptr::copy_nonoverlapping(
+                                &cb_data as *const ViewCB as *const u8,
+                                mapped.pData as *mut u8,
+                                size_of::<ViewCB>(),
+                            );
+                            self.context.Unmap(&self.cb, 0);
+                        }
+                        self.context
+                            .PSSetShaderResources(0, Some(&[Some(patch.tile.srv.clone())]));
+                        self.context.Draw(4, 0);
+                    }
                 }
-
-                self.context.PSSetShaderResources(0, Some(&[Some(tile.srv.clone())]));
-                self.context.Draw(4, 0);
             }
 
             // Unbind SRV/RTV cleanly
@@ -1234,6 +1450,7 @@ impl Renderer {
             }
             let cached_fonts = &self.cached_osc_fonts;
             let dwrite_ref = self.dwrite_factory.as_ref();
+            let thumb_bitmaps_ref = &self.thumb_bitmaps;
 
             let mut draw_content = |rt: &ID2D1RenderTarget| {
                 if let Some(ref mut p) = prefs {
@@ -1358,7 +1575,7 @@ impl Renderer {
                 }
 
                 if let (Some(osc_data), Some(ref fonts)) = (osc, cached_fonts) {
-                    draw_osc(rt, fonts, osc_data);
+                    draw_osc(rt, fonts, osc_data, Some(thumb_bitmaps_ref));
                 }
 
                 // Centered Zoom Percentage Toast Pill (brief fade overlay during zoom)

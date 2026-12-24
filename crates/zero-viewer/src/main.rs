@@ -76,6 +76,8 @@ fn main() {
 
     // 2. IMMEDIATELY detach working directory so Explorer NEVER reports "folder in use"
     detach_working_directory();
+    // Self-heal any stale mojibake Windows Shell MuiCache entry for Zero.exe
+    integration::heal_shell_mui_cache_for_current_exe();
 
     if let Some(dest) = export_cfg_path {
         let exe_dir = integration::get_current_exe_dir();
