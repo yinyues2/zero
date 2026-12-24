@@ -24,7 +24,7 @@ use zero_core::{parse_hex_color, ACCENT_PRESETS, SUPPORTED_IMAGE_EXTS};
 /// Dedicated COM CLSID for `ZeroThumb.dll` (`IThumbnailProvider` + `IInitializeWithStream`).
 pub const ZERO_THUMB_CLSID: &str = "{8F4E29C1-5B73-4D6A-9E18-3A2C7B0F5D41}";
 const SHELLEX_THUMB_IID: &str = "{e357fccd-a995-4576-b01f-234630154e96}";
-const SHELL_THUMB_REV: &str = "1.0.8";
+const SHELL_THUMB_REV: &str = "1.0.9";
 
 /// `ZeroThumb.dll` embedded at release build time so `dist\` remains a single-EXE portable package.
 const EMBEDDED_THUMB_DLL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ZeroThumb.dll"));

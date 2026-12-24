@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::mem::size_of;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::core::Interface;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
@@ -45,8 +46,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIDevice, IDXGIFactory2, IDXGIFactory5, IDXGISurface, IDXGISwapChain1, IDXGISwapChain2,
-    DXGI_FEATURE_PRESENT_ALLOW_TEARING, DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING,
+    IDXGIDevice, IDXGIDevice1, IDXGIFactory2, IDXGIFactory5, IDXGISurface, IDXGISwapChain1,
+    IDXGISwapChain2, DXGI_FEATURE_PRESENT_ALLOW_TEARING, DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING,
     DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
     DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
     DXGI_SWAP_EFFECT_DISCARD, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
@@ -55,10 +56,10 @@ use windows::Win32::System::Threading::WaitForSingleObject;
 
 use zero_core::{DecodedFrame, ThemeTone, UiTheme};
 
-use crate::glass::{draw_glass_text, GlassPipeline, GlassQuad};
+use crate::glass::{draw_glass_text, GlassPipeline, GlassQuad, SceneBackdropKey};
 use crate::osc::{
-    collect_glass_quads, draw_osc, hud_safe_bounds, top_safe_offset, ImageHudData, OscFonts,
-    OscViewData,
+    collect_glass_quads_with_layout, draw_osc_with_layout, hud_safe_bounds_with_layout,
+    top_safe_offset_with_layout, ImageHudData, OscFonts, OscLayout, OscViewData,
 };
 use crate::prefs_window::EmbeddedPrefs;
 
@@ -92,6 +93,8 @@ const CORNER_MASK_PS_CSO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/corn
 const SINGLE_TEX_MAX: u32 = 8192;
 const TILE_SIZE: u32 = 4096;
 
+static NEXT_RESOURCE_ID: AtomicU64 = AtomicU64::new(1);
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct ViewCB {
@@ -100,6 +103,7 @@ struct ViewCB {
     uv_rect: [f32; 4],
     tex_params: [f32; 4],
     bg_color: [f32; 4],
+    uv_clamp: [f32; 4],
 }
 
 pub struct GpuTile {
@@ -113,11 +117,13 @@ pub struct GpuTile {
     pub v0: f32,
     pub u1: f32,
     pub v1: f32,
+    pub has_alpha: bool,
     pub _tex: ID3D11Texture2D,
     pub srv: ID3D11ShaderResourceView,
 }
 
 pub struct TileGrid {
+    pub grid_id: u64,
     pub img_w: u32,
     pub img_h: u32,
     pub tiles: Vec<GpuTile>,
@@ -125,6 +131,7 @@ pub struct TileGrid {
 
 /// Dynamically re-rasterized vector GPU patch for `.svg` / `.svgz` infinite-sharpness zoom.
 pub struct VectorGpuPatch {
+    pub patch_id: u64,
     pub raster_zoom: f64,
     /// Oriented normalized image sub-rectangle `[u0, v0, u1, v1]` in `[0.0 .. 1.0]`.
     pub norm_rect: [f64; 4],
@@ -175,7 +182,7 @@ pub struct Renderer {
     dwrite_factory: Option<IDWriteFactory>,
     cached_osc_fonts: Option<OscFonts>,
     thumb_lib_id: u64,
-    thumb_bitmaps: HashMap<(u64, usize), ID2D1Bitmap>,
+    thumb_bitmaps: HashMap<(u64, usize), (ID2D1Bitmap, f32)>,
     glass: GlassPipeline,
     width: u32,
     height: u32,
@@ -380,7 +387,9 @@ impl Renderer {
                 Quality: 0,
             },
             BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-            BufferCount: 3,
+            // FLIP_DISCARD + BufferCount=2 minimizes VRAM and avoids FLIP_SEQUENTIAL backbuffer-preservation copies,
+            // while hardware VBlank pacing is strictly locked 1:1 via DwmFlush + high-res waitable timer!
+            BufferCount: 2,
             Scaling: DXGI_SCALING_STRETCH,
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
             AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
@@ -420,6 +429,9 @@ impl Renderer {
                 .device
                 .cast()
                 .map_err(|e| format!("获取 IDXGIDevice 失败: {e}"))?;
+            if let Ok(dev1) = dxgi_device.cast::<IDXGIDevice1>() {
+                let _ = dev1.SetMaximumFrameLatency(1);
+            }
             let adapter = dxgi_device
                 .GetAdapter()
                 .map_err(|e| format!("获取 IDXGIAdapter 失败: {e}"))?;
@@ -467,7 +479,7 @@ impl Renderer {
                         Quality: 0,
                     },
                     BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                    BufferCount: 3,
+                    BufferCount: 2,
                     Scaling: DXGI_SCALING_STRETCH,
                     SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                     AlphaMode: DXGI_ALPHA_MODE_IGNORE,
@@ -697,7 +709,7 @@ impl Renderer {
             self.rtv = None;
             if let Some(ref sc) = self.swap_chain {
                 sc.ResizeBuffers(
-                    3,
+                    2,
                     w,
                     h,
                     DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -761,8 +773,9 @@ impl Renderer {
             (Some(rot), nw, nh)
         };
         let src = rgba_owned.as_deref().unwrap_or(&frame.rgba);
-        let tile = self.create_tile_texture(src, img_w, img_h, 0, 0, img_w, img_h, false)?;
+        let tile = self.create_tile_texture(src, img_w, img_h, 0, 0, img_w, img_h, false, false)?;
         self.vector_patch = Some(VectorGpuPatch {
+            patch_id: NEXT_RESOURCE_ID.fetch_add(1, Ordering::Relaxed),
             raster_zoom,
             norm_rect: oriented_norm_rect,
             tile,
@@ -815,12 +828,9 @@ impl Renderer {
             ..Default::default()
         };
         for idx in first_idx..=last_idx {
-            if let Some(bmp) = self.thumb_bitmaps.get(&(lib_id, idx)) {
+            if let Some(&(_, aspect)) = self.thumb_bitmaps.get(&(lib_id, idx)) {
                 if let Some(slot) = thumb_aspects.get_mut(idx) {
-                    let sz = unsafe { bmp.GetPixelSize() };
-                    if sz.width > 0 && sz.height > 0 {
-                        *slot = sz.width as f32 / sz.height as f32;
-                    }
+                    *slot = aspect;
                 }
                 continue;
             }
@@ -829,8 +839,9 @@ impl Renderer {
                 let h = thumb.height;
                 let pitch = w * 4;
                 if w > 0 && h > 0 && thumb.bgra_premul.len() >= (pitch as usize) * (h as usize) {
+                    let aspect = w as f32 / h as f32;
                     if let Some(slot) = thumb_aspects.get_mut(idx) {
-                        *slot = w as f32 / h as f32;
+                        *slot = aspect;
                     }
                     unsafe {
                         if let Ok(bmp1) = dc.CreateBitmap(
@@ -840,7 +851,7 @@ impl Renderer {
                             &props,
                         ) {
                             if let Ok(bmp) = bmp1.cast::<ID2D1Bitmap>() {
-                                self.thumb_bitmaps.insert((lib_id, idx), bmp);
+                                self.thumb_bitmaps.insert((lib_id, idx), (bmp, aspect));
                             }
                         }
                     }
@@ -854,8 +865,9 @@ impl Renderer {
             return Err("空图片尺寸".into());
         }
         if img_w <= SINGLE_TEX_MAX && img_h <= SINGLE_TEX_MAX {
-            let tile = self.create_tile_texture(rgba, img_w, img_h, 0, 0, img_w, img_h, false)?;
+            let tile = self.create_tile_texture(rgba, img_w, img_h, 0, 0, img_w, img_h, false, true)?;
             return Ok(TileGrid {
+                grid_id: NEXT_RESOURCE_ID.fetch_add(1, Ordering::Relaxed),
                 img_w,
                 img_h,
                 tiles: vec![tile],
@@ -869,7 +881,7 @@ impl Renderer {
             let mut x = 0u32;
             while x < img_w {
                 let tw = TILE_SIZE.min(img_w - x);
-                let tile = self.create_tile_texture(rgba, img_w, img_h, x, y, tw, th, true)?;
+                let tile = self.create_tile_texture(rgba, img_w, img_h, x, y, tw, th, true, true)?;
                 tiles.push(tile);
                 x += tw;
             }
@@ -877,6 +889,7 @@ impl Renderer {
         }
 
         Ok(TileGrid {
+            grid_id: NEXT_RESOURCE_ID.fetch_add(1, Ordering::Relaxed),
             img_w,
             img_h,
             tiles,
@@ -894,6 +907,7 @@ impl Renderer {
         tw: u32,
         th: u32,
         pad_edges: bool,
+        with_mips: bool,
     ) -> Result<GpuTile, String> {
         let (pad_l, pad_t, pad_r, pad_b) = if pad_edges { (1u32, 1u32, 1u32, 1u32) } else { (0, 0, 0, 0) };
         let tex_w = tw + pad_l + pad_r;
@@ -923,12 +937,13 @@ impl Renderer {
         };
 
         let upload_slice = if tile_buf.is_empty() { full_rgba } else { &tile_buf };
+        let has_alpha = upload_slice.chunks_exact(4).any(|p| p[3] != 255);
 
         unsafe {
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: tex_w,
                 Height: tex_h,
-                MipLevels: 0, // Full hardware mipmap chain
+                MipLevels: if with_mips { 0 } else { 1 },
                 ArraySize: 1,
                 Format: DXGI_FORMAT_R8G8B8A8_UNORM,
                 SampleDesc: DXGI_SAMPLE_DESC {
@@ -936,9 +951,17 @@ impl Renderer {
                     Quality: 0,
                 },
                 Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+                BindFlags: if with_mips {
+                    (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32
+                } else {
+                    D3D11_BIND_SHADER_RESOURCE.0 as u32
+                },
                 CPUAccessFlags: 0,
-                MiscFlags: D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32,
+                MiscFlags: if with_mips {
+                    D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32
+                } else {
+                    0
+                },
             };
 
             let mut tex = None;
@@ -962,7 +985,7 @@ impl Renderer {
                 Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
                     Texture2D: D3D11_TEX2D_SRV {
                         MostDetailedMip: 0,
-                        MipLevels: u32::MAX,
+                        MipLevels: if with_mips { u32::MAX } else { 1 },
                     },
                 },
             };
@@ -971,7 +994,9 @@ impl Renderer {
                 .CreateShaderResourceView(&tex, Some(&srv_desc), Some(&mut srv))
                 .map_err(|e| format!("CreateShaderResourceView 失败: {e}"))?;
             let srv = srv.ok_or("SRV 为空")?;
-            self.context.GenerateMips(&srv);
+            if with_mips {
+                self.context.GenerateMips(&srv);
+            }
 
             let u0 = pad_l as f32 / tex_w as f32;
             let v0 = pad_t as f32 / tex_h as f32;
@@ -989,6 +1014,7 @@ impl Renderer {
                 v0,
                 u1,
                 v1,
+                has_alpha,
                 _tex: tex,
                 srv,
             })
@@ -1016,12 +1042,13 @@ impl Renderer {
         let dpr = osc.map(|o| o.dpi_scale.clamp(1.0, 2.5)).unwrap_or(1.0);
         let has_image = self.current_grid.is_some();
 
+        let osc_layout = osc.map(OscLayout::compute);
         let osd_anim = osc.map(|o| o.osd_anim).unwrap_or(1.0);
         let osd_rect = if prefs.is_some() {
             None
         } else {
             hud.filter(|_| osd_anim > 0.005)
-                .and_then(|h| self.compute_hud_rect(h, osc))
+                .and_then(|h| self.compute_hud_rect(h, osc, osc_layout.as_ref()))
         };
 
         let glass_quads = if let Some(ref mut p) = prefs {
@@ -1034,14 +1061,15 @@ impl Renderer {
                 has_image,
             )
         } else {
-            match osc {
-                Some(o) => collect_glass_quads(o, osd_rect),
-                None => Vec::new(),
+            match (osc, osc_layout.as_ref()) {
+                (Some(o), Some(lay)) => collect_glass_quads_with_layout(lay, o, osd_rect),
+                _ => Vec::new(),
             }
         };
 
         if !has_image && !is_glass {
             // LightCard Blank Welcome / Embedded Prefs: feather-light direct studio / custom cover wallpaper
+            self.glass.set_cached_scene_key(None);
             self.glass.render_tg_wallpaper(
                 &self.device,
                 &self.context,
@@ -1053,23 +1081,50 @@ impl Renderer {
                 style.card_bg_preset,
             );
         } else if (!has_image && is_glass) || !glass_quads.is_empty() {
-            // Frosted blur / optical Liquid Glass pass
+            // Frosted blur / optical Liquid Glass pass with stationary backdrop mip-pyramid caching!
             self.glass.ensure_targets(&self.device, self.width, self.height)?;
-            if let Some(sc_rtv) = self.glass.scene_rtv().cloned() {
-                if has_image {
-                    self.render_into_rtv(
-                        &sc_rtv,
-                        self.width,
-                        self.height,
-                        zoom,
-                        pan_x,
-                        pan_y,
-                        bg_rgba_mode,
-                        style.quad_center_override,
-                        style.is_stage_mode,
-                        style.is_zoom_animating,
-                    );
-                } else {
+            if has_image {
+                let key = SceneBackdropKey {
+                    grid_id: self.current_grid.as_ref().map(|g| g.grid_id).unwrap_or(0),
+                    patch_id: self.vector_patch.as_ref().map(|p| p.patch_id).unwrap_or(0),
+                    width: self.width,
+                    height: self.height,
+                    zoom_bits: zoom.to_bits(),
+                    pan_x_bits: pan_x.to_bits(),
+                    pan_y_bits: pan_y.to_bits(),
+                    qcx_bits: style.quad_center_override.map(|p| p.0.to_bits()).unwrap_or(0),
+                    qcy_bits: style.quad_center_override.map(|p| p.1.to_bits()).unwrap_or(0),
+                    has_qcenter: style.quad_center_override.is_some(),
+                    bg_bits: [
+                        bg_rgba_mode[0].to_bits(),
+                        bg_rgba_mode[1].to_bits(),
+                        bg_rgba_mode[2].to_bits(),
+                        bg_rgba_mode[3].to_bits(),
+                    ],
+                    is_stage_mode: style.is_stage_mode,
+                    is_zoom_animating: style.is_zoom_animating,
+                };
+                if self.glass.cached_scene_key() != Some(key) {
+                    if let Some(sc_rtv) = self.glass.scene_rtv().cloned() {
+                        self.render_into_rtv(
+                            &sc_rtv,
+                            self.width,
+                            self.height,
+                            zoom,
+                            pan_x,
+                            pan_y,
+                            bg_rgba_mode,
+                            style.quad_center_override,
+                            style.is_stage_mode,
+                            style.is_zoom_animating,
+                        );
+                    }
+                    self.glass.generate_mips(&self.context);
+                    self.glass.set_cached_scene_key(Some(key));
+                }
+            } else {
+                self.glass.set_cached_scene_key(None);
+                if let Some(sc_rtv) = self.glass.scene_rtv().cloned() {
                     self.glass.render_glass_backdrop(
                         &self.device,
                         &self.context,
@@ -1082,8 +1137,8 @@ impl Renderer {
                         style.wallpaper_path,
                     );
                 }
+                self.glass.generate_mips(&self.context);
             }
-            self.glass.generate_mips(&self.context);
             if let Some(ref sc) = self.swap_chain {
                 unsafe {
                     if let Ok(bb) = sc.GetBuffer::<ID3D11Texture2D>(0) {
@@ -1134,6 +1189,7 @@ impl Renderer {
                     hud,
                     osd_rect,
                     osc,
+                    osc_layout.as_ref(),
                     style,
                     prefs.as_deref_mut(),
                 );
@@ -1144,12 +1200,17 @@ impl Renderer {
                 self.apply_corner_mask(&rtv, style.corner_radius_px, style.window_opacity);
             }
             unsafe {
-                if style.sync_interval > 0 && !style.wait_consumed {
+                let eff_sync = if self.dcomp_device.is_some() || self.frame_wait_handle.is_some() {
+                    style.sync_interval.max(1)
+                } else {
+                    style.sync_interval
+                };
+                if eff_sync > 0 && !style.wait_consumed && self.dcomp_device.is_none() {
                     if let Some(h) = self.frame_wait_handle {
-                        let _ = WaitForSingleObject(h, 8);
+                        let _ = WaitForSingleObject(h, 16);
                     }
                 }
-                let present_flags = if style.sync_interval == 0
+                let present_flags = if eff_sync == 0
                     && self.allow_tearing
                     && self.dcomp_device.is_none()
                 {
@@ -1157,10 +1218,9 @@ impl Renderer {
                 } else {
                     DXGI_PRESENT(0)
                 };
-                let hr = sc.Present(style.sync_interval, present_flags);
-                if let Some(ref dcomp) = self.dcomp_device {
-                    let _ = dcomp.Commit();
-                }
+                // Per Microsoft DirectComposition specification, once `SetContent(&swap_chain)` is committed,
+                // `IDXGISwapChain1::Present()` directly updates DWM without redundant per-frame `dcomp.Commit()` syscalls!
+                let hr = sc.Present(eff_sync, present_flags);
                 if hr.0 == DXGI_STATUS_OCCLUDED_HR {
                     std::thread::sleep(std::time::Duration::from_millis(4));
                 }
@@ -1200,6 +1260,7 @@ impl Renderer {
                 uv_rect: [0.0, 0.0, 1.0, 1.0],
                 tex_params: [0.0; 4],
                 bg_color: [0.0; 4],
+                uv_clamp: [0.0, 0.0, 1.0, 1.0],
             };
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             if self
@@ -1220,13 +1281,21 @@ impl Renderer {
         }
     }
 
-    fn compute_hud_rect(&self, hud: &ImageHudData, osc: Option<&OscViewData<'_>>) -> Option<[f32; 4]> {
+    fn compute_hud_rect(
+        &self,
+        hud: &ImageHudData,
+        osc: Option<&OscViewData<'_>>,
+        osc_layout: Option<&OscLayout>,
+    ) -> Option<[f32; 4]> {
         let s = osc.map(|o| o.dpi_scale.clamp(1.0, 2.5)).unwrap_or(1.0);
-        let [sl, st, sr, sb] = if let Some(o) = osc {
-            hud_safe_bounds(o)?
+        let [sl, st, sr, sb] = if let (Some(o), Some(lay)) = (osc, osc_layout) {
+            hud_safe_bounds_with_layout(lay, o)?
         } else {
             let l = 14.0 * s;
-            let t = osc.map(top_safe_offset).unwrap_or(14.0 * s);
+            let t = match (osc, osc_layout) {
+                (Some(o), Some(lay)) => top_safe_offset_with_layout(lay, o),
+                _ => 14.0 * s,
+            };
             let r = (self.width as f32 - 14.0 * s).max(l + 160.0 * s);
             let b = (self.height as f32 - 14.0 * s).max(t + 68.0 * s);
             [l, t, r, b]
@@ -1271,33 +1340,11 @@ impl Renderer {
             } else {
                 [bg_rgba_mode[0], bg_rgba_mode[1], bg_rgba_mode[2], 1.0f32]
             };
-            self.context.ClearRenderTargetView(rtv, &clear);
 
             let Some(ref grid) = self.current_grid else {
+                self.context.ClearRenderTargetView(rtv, &clear);
                 return;
             };
-
-            let vp = D3D11_VIEWPORT {
-                TopLeftX: 0.0,
-                TopLeftY: 0.0,
-                Width: vp_w as f32,
-                Height: vp_h as f32,
-                MinDepth: 0.0,
-                MaxDepth: 1.0,
-            };
-            self.context.OMSetBlendState(None, None, 0xFFFF_FFFF);
-            self.context.RSSetViewports(Some(&[vp]));
-            self.context.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
-            self.context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-            self.context.IASetInputLayout(None);
-            self.context.VSSetShader(&self.vs, None);
-            self.context.PSSetShader(&self.ps, None);
-            self.context.VSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
-            self.context.PSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
-            self.context.PSSetSamplers(
-                0,
-                Some(&[Some(self.samp_point.clone()), Some(self.samp_linear.clone())]),
-            );
 
             let scaled_w = grid.img_w as f64 * zoom;
             let scaled_h = grid.img_h as f64 * zoom;
@@ -1320,6 +1367,41 @@ impl Renderer {
                 origin_x = origin_x.round();
                 origin_y = origin_y.round();
             }
+
+            // Lossless clear skip: when a single opaque image covers 100% of [0, 0, vp_w, vp_h],
+            // every pixel is overwritten by opaque output, saving full-screen RT clear bandwidth!
+            let skip_clear = grid.tiles.len() == 1
+                && !grid.tiles[0].has_alpha
+                && (tight_fit_single
+                    || (origin_x <= 0.0
+                        && origin_y <= 0.0
+                        && origin_x + scaled_w >= vp_w as f64
+                        && origin_y + scaled_h >= vp_h as f64));
+            if !skip_clear {
+                self.context.ClearRenderTargetView(rtv, &clear);
+            }
+
+            let vp = D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: vp_w as f32,
+                Height: vp_h as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            self.context.OMSetBlendState(None, None, 0xFFFF_FFFF);
+            self.context.RSSetViewports(Some(&[vp]));
+            self.context.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+            self.context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            self.context.IASetInputLayout(None);
+            self.context.VSSetShader(&self.vs, None);
+            self.context.PSSetShader(&self.ps, None);
+            self.context.VSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
+            self.context.PSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
+            self.context.PSSetSamplers(
+                0,
+                Some(&[Some(self.samp_point.clone()), Some(self.samp_linear.clone())]),
+            );
 
             let full_patch_cover = zoom > 1.02
                 && self
@@ -1346,21 +1428,53 @@ impl Renderer {
                         )
                     };
 
-                    if qx + qw < 0.0 || qy + qh < 0.0 || qx > vp_w as f64 || qy > vp_h as f64 {
+                    // 64-bit f64 screen-viewport sub-quad clipping: eliminates oversized guard-band
+                    // triangles & preserves full sub-texel precision even at 32x zoom!
+                    let cl_l = qx.max(0.0);
+                    let cl_t = qy.max(0.0);
+                    let cl_r = (qx + qw).min(vp_w as f64);
+                    let cl_b = (qy + qh).min(vp_h as f64);
+                    if cl_r <= cl_l || cl_b <= cl_t {
                         continue;
                     }
+                    let inv_qw = 1.0 / qw.max(1e-9);
+                    let inv_qh = 1.0 / qh.max(1e-9);
+                    let du = tile.u1 as f64 - tile.u0 as f64;
+                    let dv = tile.v1 as f64 - tile.v0 as f64;
+                    let vu0 = tile.u0 as f64 + (cl_l - qx) * inv_qw * du;
+                    let vv0 = tile.v0 as f64 + (cl_t - qy) * inv_qh * dv;
+                    let vu1 = tile.u0 as f64 + (cl_r - qx) * inv_qw * du;
+                    let vv1 = tile.v0 as f64 + (cl_b - qy) * inv_qh * dv;
+
+                    let (mip_level, mip_w, mip_h, eff_scale, mode) = if exact_1to1 {
+                        (0.0f32, tile.tex_w as f32, tile.tex_h as f32, 1.0f32, 1.0f32)
+                    } else if zoom < 0.35 {
+                        (0.0f32, tile.tex_w as f32, tile.tex_h as f32, zoom as f32, -1.0f32)
+                    } else {
+                        let mip = if zoom < 0.70 {
+                            ((1.0 / zoom.max(1e-4)).log2() - 0.45).floor().clamp(0.0, 8.0) as u32
+                        } else {
+                            0u32
+                        };
+                        let mw = (tile.tex_w >> mip).max(1) as f32;
+                        let mh = (tile.tex_h >> mip).max(1) as f32;
+                        let sc = (zoom * (1u32 << mip) as f64) as f32;
+                        let md = if tile.has_alpha { 0.0f32 } else { 2.0f32 };
+                        (mip as f32, mw, mh, sc, md)
+                    };
 
                     let cb_data = ViewCB {
-                        viewport_size: [vp_w as f32, vp_h as f32, 0.0, 0.0],
-                        quad_rect: [qx as f32, qy as f32, qw as f32, qh as f32],
-                        uv_rect: [tile.u0, tile.v0, tile.u1, tile.v1],
-                        tex_params: [
-                            tile.tex_w as f32,
-                            tile.tex_h as f32,
-                            zoom as f32,
-                            if exact_1to1 { 1.0 } else { 0.0 },
+                        viewport_size: [vp_w as f32, vp_h as f32, mip_level, 0.0],
+                        quad_rect: [
+                            cl_l as f32,
+                            cl_t as f32,
+                            (cl_r - cl_l) as f32,
+                            (cl_b - cl_t) as f32,
                         ],
+                        uv_rect: [vu0 as f32, vv0 as f32, vu1 as f32, vv1 as f32],
+                        tex_params: [mip_w, mip_h, eff_scale, mode],
                         bg_color: bg_rgba_mode,
+                        uv_clamp: [tile.u0, tile.v0, tile.u1, tile.v1],
                     };
 
                     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
@@ -1389,24 +1503,49 @@ impl Renderer {
                     let mut pqy = origin_y + patch.norm_rect[1] * scaled_h;
                     let pqw = (patch.norm_rect[2] - patch.norm_rect[0]) * scaled_w;
                     let pqh = (patch.norm_rect[3] - patch.norm_rect[1]) * scaled_h;
-                    if pqx + pqw >= 0.0 && pqy + pqh >= 0.0 && pqx <= vp_w as f64 && pqy <= vp_h as f64 {
-                        let patch_scale = (zoom / patch.raster_zoom.max(1e-4)) as f32;
-                        let patch_1to1 = (patch_scale - 1.0).abs() < 2e-3 && !is_zoom_animating;
-                        if patch_1to1 {
-                            pqx = pqx.round();
-                            pqy = pqy.round();
-                        }
+                    let patch_scale = (zoom / patch.raster_zoom.max(1e-4)) as f32;
+                    let patch_1to1 = (patch_scale - 1.0).abs() < 2e-3 && !is_zoom_animating;
+                    if patch_1to1 {
+                        pqx = pqx.round();
+                        pqy = pqy.round();
+                    }
+                    let cl_l = pqx.max(0.0);
+                    let cl_t = pqy.max(0.0);
+                    let cl_r = (pqx + pqw).min(vp_w as f64);
+                    let cl_b = (pqy + pqh).min(vp_h as f64);
+                    if cl_r > cl_l && cl_b > cl_t {
+                        let inv_qw = 1.0 / pqw.max(1e-9);
+                        let inv_qh = 1.0 / pqh.max(1e-9);
+                        let du = patch.tile.u1 as f64 - patch.tile.u0 as f64;
+                        let dv = patch.tile.v1 as f64 - patch.tile.v0 as f64;
+                        let vu0 = patch.tile.u0 as f64 + (cl_l - pqx) * inv_qw * du;
+                        let vv0 = patch.tile.v0 as f64 + (cl_t - pqy) * inv_qh * dv;
+                        let vu1 = patch.tile.u0 as f64 + (cl_r - pqx) * inv_qw * du;
+                        let vv1 = patch.tile.v0 as f64 + (cl_b - pqy) * inv_qh * dv;
+                        let pmode = if patch_1to1 {
+                            1.0
+                        } else if patch.tile.has_alpha {
+                            0.0
+                        } else {
+                            2.0
+                        };
                         let cb_data = ViewCB {
                             viewport_size: [vp_w as f32, vp_h as f32, 0.0, 0.0],
-                            quad_rect: [pqx as f32, pqy as f32, pqw as f32, pqh as f32],
-                            uv_rect: [patch.tile.u0, patch.tile.v0, patch.tile.u1, patch.tile.v1],
+                            quad_rect: [
+                                cl_l as f32,
+                                cl_t as f32,
+                                (cl_r - cl_l) as f32,
+                                (cl_b - cl_t) as f32,
+                            ],
+                            uv_rect: [vu0 as f32, vv0 as f32, vu1 as f32, vv1 as f32],
                             tex_params: [
                                 patch.tile.tex_w as f32,
                                 patch.tile.tex_h as f32,
                                 patch_scale,
-                                if patch_1to1 { 1.0 } else { 0.0 },
+                                pmode,
                             ],
                             bg_color: bg_rgba_mode,
+                            uv_clamp: [patch.tile.u0, patch.tile.v0, patch.tile.u1, patch.tile.v1],
                         };
                         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                         if self
@@ -1441,6 +1580,7 @@ impl Renderer {
         hud: Option<&ImageHudData>,
         osd_rect: Option<[f32; 4]>,
         osc: Option<&OscViewData<'_>>,
+        osc_layout: Option<&OscLayout>,
         style: &FrameStyle<'_>,
         mut prefs: Option<&mut EmbeddedPrefs>,
     ) -> Result<(), String> {
@@ -1633,8 +1773,10 @@ impl Renderer {
                     }
                 }
 
-                if let (Some(osc_data), Some(ref fonts)) = (osc, cached_fonts) {
-                    draw_osc(rt, fonts, osc_data, Some(thumb_bitmaps_ref));
+                if let (Some(osc_data), Some(lay), Some(ref fonts)) =
+                    (osc, osc_layout, cached_fonts)
+                {
+                    draw_osc_with_layout(rt, fonts, lay, osc_data, Some(thumb_bitmaps_ref));
                 }
 
                 // Centered Zoom Percentage Toast Pill (brief fade overlay during zoom)

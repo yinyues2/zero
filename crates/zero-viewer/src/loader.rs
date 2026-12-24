@@ -31,6 +31,7 @@ pub enum SourceKind {
 
 struct ThumbPool {
     thumbs: Arc<Mutex<HashMap<usize, Arc<DecodedThumb>>>>,
+    ready_seq: Arc<AtomicU64>,
     focus_idx: Arc<AtomicUsize>,
     cancelled: Arc<AtomicBool>,
     notify_hwnd: Arc<AtomicUsize>,
@@ -49,6 +50,7 @@ impl ThumbPool {
         }
 
         let thumbs = Arc::new(Mutex::new(HashMap::<usize, Arc<DecodedThumb>>::new()));
+        let ready_seq = Arc::new(AtomicU64::new(1));
         let in_flight = Arc::new(Mutex::new(HashSet::new()));
         let focus_idx = Arc::new(AtomicUsize::new(initial_focus.min(total - 1)));
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -68,6 +70,7 @@ impl ThumbPool {
 
         for _ in 0..workers {
             let thumbs_w = Arc::clone(&thumbs);
+            let seq_w = Arc::clone(&ready_seq);
             let in_flight_w = Arc::clone(&in_flight);
             let focus_w = Arc::clone(&focus_idx);
             let cancel_w = Arc::clone(&cancelled);
@@ -149,6 +152,7 @@ impl ThumbPool {
                             }
                         }
                         map.insert(idx, Arc::new(thumb));
+                        seq_w.fetch_add(1, Ordering::Release);
                     }
                     let hv = hwnd_w.load(Ordering::Relaxed);
                     let mv = msg_w.load(Ordering::Relaxed) as u32;
@@ -171,6 +175,7 @@ impl ThumbPool {
 
         Some(Self {
             thumbs,
+            ready_seq,
             focus_idx,
             cancelled,
             notify_hwnd,
@@ -215,6 +220,172 @@ impl Drop for ThumbPool {
     }
 }
 
+/// Single persistent latest-wins async image decode worker for silky Dock wheel photo switching.
+/// Never blocks the UI thread and automatically skips stale intermediate indices during fast wheel spins.
+struct AsyncSwitchPool {
+    req_seq: Arc<AtomicU64>,
+    req_cv: Arc<(Mutex<Option<(u64, usize)>>, Condvar)>,
+    ready: Arc<Mutex<Option<(u64, usize, Arc<DecodedImage>)>>>,
+    cancelled: Arc<AtomicBool>,
+    notify_hwnd: Arc<AtomicUsize>,
+    notify_msg: Arc<AtomicUsize>,
+}
+
+impl AsyncSwitchPool {
+    fn spawn(
+        library_id: u64,
+        source: &SourceKind,
+        decode_opts: DecodeOptions,
+        cache: Arc<Mutex<LruCache>>,
+    ) -> Option<Self> {
+        let total = match source {
+            SourceKind::Folder { files } => files.len(),
+            SourceKind::Archive { archive, .. } => archive.len(),
+        };
+        if total <= 1 {
+            return None;
+        }
+
+        let req_seq = Arc::new(AtomicU64::new(0));
+        let req_cv = Arc::new((Mutex::new(None::<(u64, usize)>), Condvar::new()));
+        let ready = Arc::new(Mutex::new(None::<(u64, usize, Arc<DecodedImage>)>));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let notify_hwnd = Arc::new(AtomicUsize::new(0));
+        let notify_msg = Arc::new(AtomicUsize::new(0));
+
+        let folder_files: Option<Arc<Vec<PathBuf>>> = match source {
+            SourceKind::Folder { files } => Some(Arc::new(files.clone())),
+            SourceKind::Archive { .. } => None,
+        };
+        let archive_arc: Option<Arc<MemoryArchive>> = match source {
+            SourceKind::Archive { archive, .. } => Some(Arc::clone(archive)),
+            SourceKind::Folder { .. } => None,
+        };
+
+        let seq_w = Arc::clone(&req_seq);
+        let cv_w = Arc::clone(&req_cv);
+        let ready_w = Arc::clone(&ready);
+        let cancel_w = Arc::clone(&cancelled);
+        let hwnd_w = Arc::clone(&notify_hwnd);
+        let msg_w = Arc::clone(&notify_msg);
+
+        thread::spawn(move || loop {
+            let job = {
+                let (lock, cvar) = &*cv_w;
+                let mut guard = match lock.lock() {
+                    Ok(g) => g,
+                    Err(_) => break,
+                };
+                loop {
+                    if cancel_w.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if let Some(item) = guard.take() {
+                        break item;
+                    }
+                    guard = match cvar.wait(guard) {
+                        Ok(g) => g,
+                        Err(_) => return,
+                    };
+                }
+            };
+            let (my_seq, idx) = job;
+            if cancel_w.load(Ordering::Acquire) || seq_w.load(Ordering::Acquire) != my_seq {
+                continue;
+            }
+
+            let cached = cache.lock().ok().and_then(|mut c| c.get(idx));
+            let decoded = if let Some(hit) = cached {
+                Some(hit)
+            } else {
+                let res = if let Some(ref files) = folder_files {
+                    files
+                        .get(idx)
+                        .and_then(|p| decode_file_unlocked_with_opts(p, decode_opts).ok())
+                } else if let Some(ref arc) = archive_arc {
+                    arc.read_entry(idx).ok().and_then(|(name, bytes)| {
+                        let ext = Path::new(&name).extension().and_then(|s| s.to_str());
+                        decode_bytes_with_opts(&bytes, ext, None, decode_opts).ok()
+                    })
+                } else {
+                    None
+                };
+                res.map(|img| {
+                    let arc_img = Arc::new(img);
+                    if let Ok(mut c) = cache.lock() {
+                        c.insert(idx, Arc::clone(&arc_img));
+                    }
+                    arc_img
+                })
+            };
+
+            if cancel_w.load(Ordering::Acquire) || seq_w.load(Ordering::Acquire) != my_seq {
+                continue;
+            }
+            if let Some(arc_img) = decoded {
+                if let Ok(mut slot) = ready_w.lock() {
+                    *slot = Some((library_id, idx, arc_img));
+                }
+                let hv = hwnd_w.load(Ordering::Relaxed);
+                let mv = msg_w.load(Ordering::Relaxed) as u32;
+                if hv != 0 && mv != 0 && !cancel_w.load(Ordering::Acquire) {
+                    unsafe {
+                        let _ = PostMessageW(HWND(hv as *mut _), mv, WPARAM(0), LPARAM(0));
+                    }
+                }
+            }
+        });
+
+        Some(Self {
+            req_seq,
+            req_cv,
+            ready,
+            cancelled,
+            notify_hwnd,
+            notify_msg,
+        })
+    }
+
+    fn bind_notify(&self, hwnd_val: usize, msg: u32) {
+        self.notify_hwnd.store(hwnd_val, Ordering::Relaxed);
+        self.notify_msg.store(msg as usize, Ordering::Relaxed);
+    }
+
+    fn cancel_pending(&self) {
+        self.req_seq.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut g) = self.req_cv.0.lock() {
+            *g = None;
+        }
+        if let Ok(mut r) = self.ready.lock() {
+            *r = None;
+        }
+    }
+
+    fn request(&self, idx: usize) {
+        let next = self.req_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let (lock, cvar) = &*self.req_cv;
+        if let Ok(mut g) = lock.lock() {
+            *g = Some((next, idx));
+            cvar.notify_one();
+        }
+    }
+
+    fn take_ready(&self) -> Option<(u64, usize, Arc<DecodedImage>)> {
+        self.ready.lock().ok()?.take()
+    }
+}
+
+impl Drop for AsyncSwitchPool {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        let (lock, cvar) = &*self.req_cv;
+        if let Ok(mut g) = lock.lock() {
+            *g = None;
+            cvar.notify_all();
+        }
+    }
+}
+
 pub struct ImageLibrary {
     library_id: u64,
     source: SourceKind,
@@ -225,6 +396,7 @@ pub struct ImageLibrary {
     cache: Arc<Mutex<LruCache>>,
     generation: Arc<Mutex<u64>>,
     thumb_pool: Option<ThumbPool>,
+    async_switch: Option<AsyncSwitchPool>,
     notify_hwnd: usize,
     notify_msg: u32,
 }
@@ -311,17 +483,21 @@ impl ImageLibrary {
             let (files, idx) = list_sibling_images_sorted(&abs, sort_order);
             (SourceKind::Folder { files }, idx)
         };
+        let library_id = NEXT_LIBRARY_ID.fetch_add(1, Ordering::Relaxed);
+        let cache = Arc::new(Mutex::new(LruCache::new(5)));
         let thumb_pool = ThumbPool::spawn(&source, index, decode_opts);
+        let async_switch = AsyncSwitchPool::spawn(library_id, &source, decode_opts, Arc::clone(&cache));
         Ok(Self {
-            library_id: NEXT_LIBRARY_ID.fetch_add(1, Ordering::Relaxed),
+            library_id,
             source,
             index,
             sort_order,
             prefetch_enabled,
             decode_opts,
-            cache: Arc::new(Mutex::new(LruCache::new(5))),
+            cache,
             generation: Arc::new(Mutex::new(1)),
             thumb_pool,
+            async_switch,
             notify_hwnd: 0,
             notify_msg: 0,
         })
@@ -331,11 +507,60 @@ impl ImageLibrary {
         self.library_id
     }
 
+    pub fn thumb_ready_seq(&self) -> u64 {
+        self.thumb_pool
+            .as_ref()
+            .map(|p| p.ready_seq.load(Ordering::Acquire))
+            .unwrap_or(0)
+    }
+
     pub fn bind_thumb_notify(&mut self, hwnd_val: usize, msg: u32) {
         self.notify_hwnd = hwnd_val;
         self.notify_msg = msg;
         if let Some(ref pool) = self.thumb_pool {
             pool.bind_notify(hwnd_val, msg);
+        }
+        if let Some(ref sw) = self.async_switch {
+            sw.bind_notify(hwnd_val, msg);
+        }
+    }
+
+    /// Non-blocking switch for rapid Dock wheel photo stepping:
+    /// - Cache hit: returns `Some(Arc<DecodedImage>)` immediately (<0.01ms).
+    /// - Cache miss: dispatches latest-wins async decode and returns `None` so UI/Dock keeps 100% VSync smoothness.
+    pub fn switch_to_fast_or_async(&mut self, idx: usize) -> Option<Arc<DecodedImage>> {
+        let len = self.len();
+        if len == 0 {
+            return None;
+        }
+        let target = idx.min(len - 1);
+        self.index = target;
+        self.set_thumb_focus(target);
+
+        let hit = self.cache.lock().ok().and_then(|mut c| c.get(target));
+        if let Some(img) = hit {
+            if let Some(ref sw) = self.async_switch {
+                sw.cancel_pending();
+            }
+            self.spawn_prefetch();
+            return Some(img);
+        }
+
+        if let Some(ref sw) = self.async_switch {
+            sw.request(target);
+            None
+        } else {
+            self.load_at(target).ok()
+        }
+    }
+
+    pub fn take_ready_async_image(&mut self) -> Option<(usize, Arc<DecodedImage>)> {
+        let (lib_id, idx, img) = self.async_switch.as_ref()?.take_ready()?;
+        if lib_id == self.library_id && idx == self.index {
+            self.spawn_prefetch();
+            Some((idx, img))
+        } else {
+            None
         }
     }
 
@@ -367,9 +592,18 @@ impl ImageLibrary {
     fn respawn_thumb_pool(&mut self) {
         self.library_id = NEXT_LIBRARY_ID.fetch_add(1, Ordering::Relaxed);
         self.thumb_pool = ThumbPool::spawn(&self.source, self.index, self.decode_opts);
-        if let Some(ref pool) = self.thumb_pool {
-            if self.notify_hwnd != 0 && self.notify_msg != 0 {
+        self.async_switch = AsyncSwitchPool::spawn(
+            self.library_id,
+            &self.source,
+            self.decode_opts,
+            Arc::clone(&self.cache),
+        );
+        if self.notify_hwnd != 0 && self.notify_msg != 0 {
+            if let Some(ref pool) = self.thumb_pool {
                 pool.bind_notify(self.notify_hwnd, self.notify_msg);
+            }
+            if let Some(ref sw) = self.async_switch {
+                sw.bind_notify(self.notify_hwnd, self.notify_msg);
             }
         }
     }
@@ -479,6 +713,9 @@ impl ImageLibrary {
         if next == self.index && !loop_folder {
             return self.load_at(self.index);
         }
+        if let Some(ref sw) = self.async_switch {
+            sw.cancel_pending();
+        }
         self.index = next;
         let img = self.load_at(next)?;
         self.spawn_prefetch();
@@ -488,6 +725,9 @@ impl ImageLibrary {
     pub fn jump_to(&mut self, idx: usize) -> Result<Arc<DecodedImage>, String> {
         if self.len() == 0 {
             return Err("当前目录无可查看图片".into());
+        }
+        if let Some(ref sw) = self.async_switch {
+            sw.cancel_pending();
         }
         self.index = idx.min(self.len() - 1);
         let img = self.load_at(self.index)?;

@@ -1,9 +1,10 @@
 cbuffer ViewCB : register(b0) {
-    float4 viewport_size; // xy = viewport width/height, zw = unused
+    float4 viewport_size; // xy = viewport width/height, z = mip_level / corner_radius, w = unused / opacity
     float4 quad_rect;     // xy = top-left in pixels, zw = width/height in pixels
-    float4 uv_rect;       // xy = u0/v0, zw = u1/v1
-    float4 tex_params;    // xy = tex width/height, z = scale, w = exact_1to1 (1.0 if exact)
-    float4 bg_color;      // rgb = canvas backdrop, a = unused
+    float4 uv_rect;       // xy = u0/v0, zw = u1/v1 (clipped visible sub-UV)
+    float4 tex_params;    // xy = tex width/height at mip, z = effective scale, w = mode
+    float4 bg_color;      // rgb = canvas backdrop, a = mode
+    float4 uv_clamp;      // xy = tile u0/v0, zw = tile u1/v1 (true tile clamp bounds)
 };
 
 struct VSOut {

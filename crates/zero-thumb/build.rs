@@ -20,8 +20,8 @@ fn main() {
             &rc_path,
             r#"#pragma code_page(65001)
 1 VERSIONINFO
-FILEVERSION 1,0,8,0
-PRODUCTVERSION 1,0,8,0
+FILEVERSION 1,0,9,0
+PRODUCTVERSION 1,0,9,0
 FILEOS 0x40004
 FILETYPE 0x2
 BEGIN
@@ -31,11 +31,11 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "Zero Open Source"
       VALUE "FileDescription", "Zero Thumbnail Provider"
-      VALUE "FileVersion", "1.0.8.0"
+      VALUE "FileVersion", "1.0.9.0"
       VALUE "InternalName", "ZeroThumb"
       VALUE "OriginalFilename", "ZeroThumb.dll"
       VALUE "ProductName", "Zero (零)"
-      VALUE "ProductVersion", "1.0.8.0"
+      VALUE "ProductVersion", "1.0.9.0"
     END
   END
   BLOCK "VarFileInfo"

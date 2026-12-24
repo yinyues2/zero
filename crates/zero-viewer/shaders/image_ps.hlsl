@@ -1,9 +1,10 @@
 cbuffer ViewCB : register(b0) {
-    float4 viewport_size;
-    float4 quad_rect;
-    float4 uv_rect;
-    float4 tex_params; // xy = tex width/height, z = scale, w = exact_1to1 (1.0 if exact 1:1)
-    float4 bg_color;   // rgb = canvas backdrop, a = 0.0 solid | 1.0 checkerboard | 2.0 transparent
+    float4 viewport_size; // xy = viewport width/height, z = mip_level, w = unused
+    float4 quad_rect;     // xy = clipped quad left/top (px), zw = clipped width/height (px)
+    float4 uv_rect;       // xy = clipped visible u0/v0, zw = clipped visible u1/v1
+    float4 tex_params;    // xy = tex width/height at mip, z = effective scale, w = mode (1=1:1, 2=mitchell opaque, 0=mitchell alpha, -1=trilinear)
+    float4 bg_color;      // rgb = canvas backdrop, a = 0.0 solid | 1.0 checkerboard | 2.0 transparent
+    float4 uv_clamp;      // xy = true tile u0/v0, zw = true tile u1/v1
 };
 
 Texture2D img_tex : register(t0);
@@ -15,72 +16,89 @@ struct PSIn {
     float2 uv  : TEXCOORD0;
 };
 
-// Pure Mitchell-Netravali (B=1/3, C=1/3): faithful neutral cubic without artificial sharpening halos.
-float mitchell_weight(float x) {
-    float ax = abs(x);
-    float ax2 = ax * ax;
-    float ax3 = ax2 * ax;
-    if (ax < 1.0) {
-        return (7.0 * ax3 - 12.0 * ax2 + 5.3333333) / 6.0;
-    } else if (ax < 2.0) {
-        return (-2.3333333 * ax3 + 12.0 * ax2 - 20.0 * ax + 10.6666667) / 6.0;
-    }
-    return 0.0;
-}
-
-float4 sample_mitchell_4x4(float2 uv, float2 tex_size) {
+// Branchless algebraically exact Mitchell-Netravali (B=1/3, C=1/3) 4x4 cubic filter:
+// For f in [0, 1), w0+w1+w2+w3 == 1.0 identically -> zero branches and zero per-pixel weight division.
+float4 sample_mitchell_opaque(float2 uv, float2 tex_size, float mip_level) {
     float2 texel = uv * tex_size - 0.5;
     float2 f = frac(texel);
     float2 base = floor(texel);
+    float2 f2 = f * f;
+    float2 f3 = f2 * f;
 
-    float wx[4];
-    float wy[4];
-    wx[0] = mitchell_weight(f.x + 1.0);
-    wx[1] = mitchell_weight(f.x);
-    wx[2] = mitchell_weight(1.0 - f.x);
-    wx[3] = mitchell_weight(2.0 - f.x);
+    float2 w0 = (-7.0 * f3 + 15.0 * f2 - 9.0 * f + 1.0) * (1.0 / 18.0);
+    float2 w1 = (21.0 * f3 - 36.0 * f2 + 16.0) * (1.0 / 18.0);
+    float2 w2 = (-21.0 * f3 + 27.0 * f2 + 9.0 * f + 1.0) * (1.0 / 18.0);
+    float2 w3 = (7.0 * f3 - 6.0 * f2) * (1.0 / 18.0);
 
-    wy[0] = mitchell_weight(f.y + 1.0);
-    wy[1] = mitchell_weight(f.y);
-    wy[2] = mitchell_weight(1.0 - f.y);
-    wy[3] = mitchell_weight(2.0 - f.y);
+    float wx[4] = { w0.x, w1.x, w2.x, w3.x };
+    float wy[4] = { w0.y, w1.y, w2.y, w3.y };
 
-    float4 accum = float4(0.0, 0.0, 0.0, 0.0);
-    float wsum = 0.0;
     float2 inv_size = 1.0 / tex_size;
+    float3 accum = float3(0.0, 0.0, 0.0);
+
+    [unroll]
+    for (int j = 0; j < 4; ++j) {
+        float y_coord = (base.y + (float)(j - 1) + 0.5) * inv_size.y;
+        float3 row_rgb = float3(0.0, 0.0, 0.0);
+        [unroll]
+        for (int i = 0; i < 4; ++i) {
+            float x_coord = (base.x + (float)(i - 1) + 0.5) * inv_size.x;
+            float2 suv = clamp(float2(x_coord, y_coord), uv_clamp.xy, uv_clamp.zw);
+            row_rgb += img_tex.SampleLevel(samp_point, suv, mip_level).rgb * wx[i];
+        }
+        accum += row_rgb * wy[j];
+    }
+
+    return float4(saturate(accum), 1.0);
+}
+
+float4 sample_mitchell_alpha(float2 uv, float2 tex_size, float mip_level) {
+    float2 texel = uv * tex_size - 0.5;
+    float2 f = frac(texel);
+    float2 base = floor(texel);
+    float2 f2 = f * f;
+    float2 f3 = f2 * f;
+
+    float2 w0 = (-7.0 * f3 + 15.0 * f2 - 9.0 * f + 1.0) * (1.0 / 18.0);
+    float2 w1 = (21.0 * f3 - 36.0 * f2 + 16.0) * (1.0 / 18.0);
+    float2 w2 = (-21.0 * f3 + 27.0 * f2 + 9.0 * f + 1.0) * (1.0 / 18.0);
+    float2 w3 = (7.0 * f3 - 6.0 * f2) * (1.0 / 18.0);
+
+    float wx[4] = { w0.x, w1.x, w2.x, w3.x };
+    float wy[4] = { w0.y, w1.y, w2.y, w3.y };
+
+    float2 inv_size = 1.0 / tex_size;
+    float4 accum = float4(0.0, 0.0, 0.0, 0.0);
 
     [unroll]
     for (int j = 0; j < 4; ++j) {
         float y_coord = (base.y + (float)(j - 1) + 0.5) * inv_size.y;
         float4 row_col = float4(0.0, 0.0, 0.0, 0.0);
-        float rw = 0.0;
         [unroll]
         for (int i = 0; i < 4; ++i) {
             float x_coord = (base.x + (float)(i - 1) + 0.5) * inv_size.x;
-            float2 suv = clamp(float2(x_coord, y_coord), uv_rect.xy, uv_rect.zw);
-            float4 s = img_tex.SampleLevel(samp_point, suv, 0);
-            float4 sp = float4(s.rgb * s.a, s.a);
-            row_col += sp * wx[i];
-            rw += wx[i];
+            float2 suv = clamp(float2(x_coord, y_coord), uv_clamp.xy, uv_clamp.zw);
+            float4 s = img_tex.SampleLevel(samp_point, suv, mip_level);
+            row_col += float4(s.rgb * s.a, s.a) * wx[i];
         }
         accum += row_col * wy[j];
-        wsum += rw * wy[j];
     }
 
-    float invW = 1.0 / max(wsum, 1e-5);
-    float outA = saturate(accum.a * invW);
-    float3 outRgb = (outA > 1e-5) ? saturate((accum.rgb * invW) / outA) : float3(0.0, 0.0, 0.0);
+    float outA = saturate(accum.a);
+    float3 outRgb = (outA > 1e-5) ? saturate(accum.rgb / outA) : float3(0.0, 0.0, 0.0);
     return float4(outRgb, outA);
 }
 
 float4 main(PSIn input) : SV_TARGET {
     float4 c;
-    if (tex_params.w > 0.5) {
+    if (tex_params.w > 0.5 && tex_params.w < 1.5) {
         c = img_tex.SampleLevel(samp_point, input.uv, 0);
-    } else if (tex_params.z < 0.5) {
+    } else if (tex_params.w < -0.5 || tex_params.z < 0.5) {
         c = img_tex.Sample(samp_linear, input.uv);
+    } else if (tex_params.w > 1.5) {
+        c = sample_mitchell_opaque(input.uv, tex_params.xy, viewport_size.z);
     } else {
-        c = sample_mitchell_4x4(input.uv, tex_params.xy);
+        c = sample_mitchell_alpha(input.uv, tex_params.xy, viewport_size.z);
     }
 
     // Real per-pixel transparent backdrop (DirectComposition premultiplied alpha):

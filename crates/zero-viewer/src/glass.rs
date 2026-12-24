@@ -516,6 +516,24 @@ impl MipSceneTarget {
     }
 }
 
+/// Cache key for stationary image backdrop mip pyramid (avoids redundant 4K GenerateMips during Dock/OSC hover!).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SceneBackdropKey {
+    pub grid_id: u64,
+    pub patch_id: u64,
+    pub width: u32,
+    pub height: u32,
+    pub zoom_bits: u64,
+    pub pan_x_bits: u64,
+    pub pan_y_bits: u64,
+    pub qcx_bits: u32,
+    pub qcy_bits: u32,
+    pub has_qcenter: bool,
+    pub bg_bits: [u32; 4],
+    pub is_stage_mode: bool,
+    pub is_zoom_animating: bool,
+}
+
 /// Reusable D3D11 + HLSL Liquid Glass optical pipeline with hardware mipmap pyramid
 /// and true Layer-0 -> Layer-1 GPU refraction feedback.
 pub struct GlassPipeline {
@@ -528,6 +546,7 @@ pub struct GlassPipeline {
     samp_linear: ID3D11SamplerState,
     blend_premul: ID3D11BlendState,
     scene: Option<MipSceneTarget>,
+    cached_scene_key: Option<SceneBackdropKey>,
     wallpaper: Option<CachedWallpaper>,
 }
 
@@ -630,6 +649,7 @@ impl GlassPipeline {
                 samp_linear,
                 blend_premul,
                 scene: None,
+                cached_scene_key: None,
                 wallpaper: None,
             })
         }
@@ -640,8 +660,17 @@ impl GlassPipeline {
         let h = h.max(1);
         if self.scene.as_ref().map(|t| (t.w, t.h)) != Some((w, h)) {
             self.scene = Some(MipSceneTarget::create(device, w, h)?);
+            self.cached_scene_key = None;
         }
         Ok(())
+    }
+
+    pub fn cached_scene_key(&self) -> Option<SceneBackdropKey> {
+        self.cached_scene_key
+    }
+
+    pub fn set_cached_scene_key(&mut self, key: Option<SceneBackdropKey>) {
+        self.cached_scene_key = key;
     }
 
     /// Release stale mipmap scene target whenever window dimensions change so shrunk windows free VRAM immediately.
@@ -649,6 +678,7 @@ impl GlassPipeline {
         if let Some(ref sc) = self.scene {
             if sc.w != w.max(1) || sc.h != h.max(1) {
                 self.scene = None;
+                self.cached_scene_key = None;
             }
         }
     }
@@ -998,6 +1028,7 @@ impl GlassPipeline {
         style_mode: f32,
     ) -> Result<(), String> {
         self.ensure_targets(device, w, h)?;
+        self.cached_scene_key = None;
         let Some(rtv) = self.scene.as_ref().map(|t| t.rtv.clone()) else {
             return Ok(());
         };
@@ -1139,7 +1170,7 @@ impl GlassPipeline {
     /// Draw Layer-0 and optional Layer-1 optical Liquid Glass elements with true GPU backdrop feedback:
     /// Layer-1 capsules (e.g. sliding active tab lens, raised pills) refract Layer-0 glass underneath!
     pub fn draw_glass_quads(
-        &self,
+        &mut self,
         ctx: &ID3D11DeviceContext,
         target_tex: &ID3D11Texture2D,
         target_rtv: &ID3D11RenderTargetView,
@@ -1160,6 +1191,8 @@ impl GlassPipeline {
         if has_l1 {
             if has_l0 {
                 // Feed Layer-0 composite back into scene mip pyramid so Layer-1 refracts Layer-0!
+                // Invalidate cached backdrop key since mip 0 of `self.scene` is overwritten with Layer-0 glass.
+                self.cached_scene_key = None;
                 if let Some(ref sc) = self.scene {
                     unsafe {
                         ctx.OMSetRenderTargets(None, None);

@@ -211,7 +211,7 @@ struct ThumbDockLayout {
     items: Vec<ThumbDockItemGeom>,
 }
 
-struct OscLayout {
+pub struct OscLayout {
     s: f32,
     m: OscMetrics,
     vl: f32,
@@ -296,7 +296,7 @@ fn dock_u_of_pos(prefix: &[f32], p: f32) -> f32 {
 }
 
 impl OscLayout {
-    fn compute(data: &OscViewData<'_>) -> Self {
+    pub fn compute(data: &OscViewData<'_>) -> Self {
         let s = data.dpi_scale.clamp(1.0, 2.5);
         let m = OscMetrics::for_dpi(s);
         let [vl, vt, vr, vb] = data.vis_rect;
@@ -917,11 +917,10 @@ impl OscLayout {
 
 /// Returns unobstructed `[left, top, right, bottom]` rectangle for the `Tab` OSD info card
 /// so it never collides with Top Bar, F6 File List, Borderless Thumbnail Dock, or Bottom Control Bar.
-pub fn hud_safe_bounds(data: &OscViewData<'_>) -> Option<[f32; 4]> {
-    let lay = OscLayout::compute(data);
+pub fn hud_safe_bounds_with_layout(lay: &OscLayout, data: &OscViewData<'_>) -> Option<[f32; 4]> {
     let s = lay.s;
     let l = lay.vl + (14.0 * s).round();
-    let t = top_safe_offset(data);
+    let t = top_safe_offset_with_layout(lay, data);
     let mut r = lay.vr - (14.0 * s).round();
     if let Some(pl) = lay.playlist {
         if data.playlist_anim > 0.02 {
@@ -1061,8 +1060,7 @@ fn compute_playlist_hover_tip(lay: &OscLayout, data: &OscViewData<'_>) -> Option
     Some((Rect4 { l: tl, t: tt, r: tr, b: tt + tip_h }, text))
 }
 
-pub fn top_safe_offset(data: &OscViewData<'_>) -> f32 {
-    let lay = OscLayout::compute(data);
+pub fn top_safe_offset_with_layout(lay: &OscLayout, data: &OscViewData<'_>) -> f32 {
     if data.top_alpha > 0.02 {
         lay.top_left
             .or(lay.top_right)
@@ -1077,9 +1075,12 @@ pub fn top_safe_offset(data: &OscViewData<'_>) -> f32 {
 /// - `LiquidGlass` Blank Page: crystal-clear hero card + 3 Layer-1 active lenses + clear top pills.
 /// - `LightCard` Blank Page: `Vec::new()` (feather-light pure Direct2D floating white cards directly over cover wallpaper!).
 /// - Image Viewing (BOTH themes): high-contrast smoky charcoal-gray 18px frosted blur pills/sheets ONLY for visible overlays!
-pub fn collect_glass_quads(data: &OscViewData<'_>, osd_rect: Option<[f32; 4]>) -> Vec<GlassQuad> {
+pub fn collect_glass_quads_with_layout(
+    lay: &OscLayout,
+    data: &OscViewData<'_>,
+    osd_rect: Option<[f32; 4]>,
+) -> Vec<GlassQuad> {
     let is_glass = data.ui_theme == UiTheme::LiquidGlass;
-    let lay = OscLayout::compute(data);
     let s = lay.s;
     let mut quads = Vec::with_capacity(9);
 
@@ -1499,13 +1500,13 @@ unsafe fn draw_rect_s(
 /// Draw crisp Direct2D UI for both `LightCard` (adaptive Light/Dark floating card + custom studio accent)
 /// and `LiquidGlass` (adaptive bright/dark optical glass), with independent Top/Bottom frosted gray media bars
 /// and a separated macOS Dock-style thumbnail bar.
-pub unsafe fn draw_osc(
+pub unsafe fn draw_osc_with_layout(
     rt: &ID2D1RenderTarget,
     fonts: &OscFonts,
+    lay: &OscLayout,
     data: &OscViewData<'_>,
-    thumb_bitmaps: Option<&HashMap<(u64, usize), ID2D1Bitmap>>,
+    thumb_bitmaps: Option<&HashMap<(u64, usize), (ID2D1Bitmap, f32)>>,
 ) {
-    let lay = OscLayout::compute(data);
     let s = lay.s;
     let is_glass = data.ui_theme == UiTheme::LiquidGlass;
     let [ar, ag, ab] = if is_glass {
@@ -1980,7 +1981,9 @@ pub unsafe fn draw_osc(
                     }
 
                     // Draw uncropped aspect-preserving ID2D1Bitmap with ZERO border strokes
-                    let bmp_opt = thumb_bitmaps.and_then(|m| m.get(&(data.library_id, it.idx)));
+                    let bmp_opt = thumb_bitmaps
+                        .and_then(|m| m.get(&(data.library_id, it.idx)))
+                        .map(|(b, _)| b);
                     if let Some(bmp) = bmp_opt {
                         rt.DrawBitmap(
                             bmp,
@@ -2530,7 +2533,7 @@ mod tests {
                     },
                 ));
             }
-            if let Some([hl, ht, hr, hb]) = hud_safe_bounds(&data) {
+            if let Some([hl, ht, hr, hb]) = hud_safe_bounds_with_layout(&lay, &data) {
                 boxes.push(("hud_safe", Rect4 { l: hl, t: ht, r: hr, b: hb }));
             }
 

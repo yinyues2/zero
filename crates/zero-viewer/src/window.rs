@@ -2,20 +2,21 @@ use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    COLORREF, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WPARAM,
+    CloseHandle, COLORREF, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY,
+    DwmFlush, DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY,
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
 };
 use windows::Win32::Graphics::Gdi::{
-    CombineRgn, CreateRectRgn, DeleteObject, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow,
-    SetWindowRgn, BITMAPINFOHEADER, BI_RGB, HRGN, MONITORINFO, MONITOR_DEFAULTTONEAREST, RGN_OR,
+    CombineRgn, CreateRectRgn, DeleteObject, EnumDisplaySettingsW, GetMonitorInfoW,
+    MonitorFromPoint, MonitorFromWindow, SetWindowRgn, BITMAPINFOHEADER, BI_RGB, DEVMODEW,
+    ENUM_CURRENT_SETTINGS, HRGN, MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST, RGN_OR,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -23,7 +24,9 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Ole::{CF_DIB, CF_UNICODETEXT};
-use windows::Win32::System::Threading::WaitForSingleObject;
+use windows::Win32::System::Threading::{
+    CreateWaitableTimerExW, SetWaitableTimer, WaitForSingleObject,
+};
 use windows::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
     OPENFILENAMEW,
@@ -40,14 +43,14 @@ use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
     GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, IsIconic, KillTimer, LoadCursorW,
-    LoadIconW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, RemovePropW, SetCursor, SetLayeredWindowAttributes, SetPropW, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, CS_DBLCLKS,
-    GWL_EXSTYLE, GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT,
-    HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_SIZENESW,
-    IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, LWA_ALPHA, MINMAXINFO, MSG, MWMO_INPUTAVAILABLE,
-    PM_NOREMOVE, PM_REMOVE, QS_ALLINPUT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS,
-    SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, SW_MINIMIZE, SW_SHOW, SW_SHOWNOACTIVATE,
+    LoadIconW, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, RemovePropW,
+    SetCursor, SetLayeredWindowAttributes, SetPropW, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    SetWindowTextW, ShowWindow, TranslateMessage, CS_DBLCLKS, GWL_EXSTYLE, GWLP_USERDATA, HTBOTTOM,
+    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
+    HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE,
+    LWA_ALPHA, MINMAXINFO, MSG, PM_NOREMOVE, PM_REMOVE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, SW_MINIMIZE, SW_SHOW,
+    SW_SHOWNOACTIVATE,
     WINDOWPLACEMENT, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT,
     WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
     WM_DPICHANGED, WM_DROPFILES, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE,
@@ -248,6 +251,158 @@ struct SvgPatchResult {
     frame: DecodedFrame,
 }
 
+struct SvgRasterJob {
+    gen: u64,
+    svg_bytes: Arc<Vec<u8>>,
+    unrot_rect: [f64; 4],
+    unrot_w: u32,
+    unrot_h: u32,
+    img_ptr: usize,
+    rotation_quarters: u8,
+    flip_h: bool,
+    flip_v: bool,
+    raster_zoom: f64,
+    oriented_norm_rect: [f64; 4],
+}
+
+/// Single persistent latest-wins SVG re-rasterization worker thread (zero per-zoom thread spawning).
+struct SvgRasterWorker {
+    pending: Arc<(Mutex<Option<SvgRasterJob>>, Condvar)>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl SvgRasterWorker {
+    fn spawn(
+        gen_ref: Arc<AtomicU64>,
+        slot_ref: Arc<Mutex<Option<SvgPatchResult>>>,
+        hwnd_val: usize,
+    ) -> Self {
+        let pending = Arc::new((Mutex::new(None::<SvgRasterJob>), Condvar::new()));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let pend_w = Arc::clone(&pending);
+        let cancel_w = Arc::clone(&cancelled);
+        std::thread::spawn(move || loop {
+            let job = {
+                let (lock, cvar) = &*pend_w;
+                let mut guard = match lock.lock() {
+                    Ok(g) => g,
+                    Err(_) => break,
+                };
+                loop {
+                    if cancel_w.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if let Some(j) = guard.take() {
+                        break j;
+                    }
+                    guard = match cvar.wait(guard) {
+                        Ok(g) => g,
+                        Err(_) => return,
+                    };
+                }
+            };
+            if cancel_w.load(Ordering::Acquire) || gen_ref.load(Ordering::Relaxed) != job.gen {
+                continue;
+            }
+            if let Ok(frame) =
+                rasterize_svg_region(&job.svg_bytes, job.unrot_rect, job.unrot_w, job.unrot_h)
+            {
+                if cancel_w.load(Ordering::Acquire) || gen_ref.load(Ordering::Relaxed) != job.gen {
+                    continue;
+                }
+                if let Ok(mut slot) = slot_ref.lock() {
+                    *slot = Some(SvgPatchResult {
+                        gen: job.gen,
+                        img_ptr: job.img_ptr,
+                        rotation_quarters: job.rotation_quarters,
+                        flip_h: job.flip_h,
+                        flip_v: job.flip_v,
+                        raster_zoom: job.raster_zoom,
+                        oriented_norm_rect: job.oriented_norm_rect,
+                        frame,
+                    });
+                }
+                unsafe {
+                    let _ = PostMessageW(
+                        HWND(hwnd_val as *mut _),
+                        WM_APP_ASYNC_READY,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+        });
+        Self { pending, cancelled }
+    }
+
+    fn submit(&self, job: SvgRasterJob) {
+        let (lock, cvar) = &*self.pending;
+        if let Ok(mut g) = lock.lock() {
+            *g = Some(job);
+            cvar.notify_one();
+        }
+    }
+}
+
+impl Drop for SvgRasterWorker {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        let (lock, cvar) = &*self.pending;
+        if let Ok(mut g) = lock.lock() {
+            *g = None;
+            cvar.notify_all();
+        }
+    }
+}
+
+/// Pure Dock wheel photo-switch step calculation (supports notched wheels & precision touchpads).
+/// - Vertical wheel (`invert = false`): wheel down (`raw_delta < 0`) -> next (`+1`), wheel up (`raw_delta > 0`) -> prev (`-1`).
+/// - Horizontal wheel (`invert = true`): tilt right (`raw_delta > 0`) -> next (`+1`), tilt left (`raw_delta < 0`) -> prev (`-1`).
+fn compute_dock_wheel_step(
+    cur_idx: usize,
+    len: usize,
+    delta_accum: &mut i32,
+    raw_delta: i16,
+    invert: bool,
+    fast_spin: bool,
+    boost: &mut f32,
+    loop_folder: bool,
+) -> Option<usize> {
+    if len <= 1 || raw_delta == 0 {
+        return None;
+    }
+    let signed = if invert {
+        raw_delta as i32
+    } else {
+        -(raw_delta as i32)
+    };
+    *delta_accum = delta_accum.saturating_add(signed);
+    let raw_notches = *delta_accum / 120;
+    if raw_notches == 0 {
+        return None;
+    }
+    *delta_accum -= raw_notches * 120;
+
+    let step: isize = if len >= 120 && fast_spin {
+        *boost = (*boost + 0.35).min(3.0);
+        raw_notches as isize * (*boost).floor().max(1.0) as isize
+    } else {
+        *boost = 1.0;
+        raw_notches as isize
+    };
+
+    let next_idx = if step.abs() == 1 && loop_folder {
+        (cur_idx as isize + step).rem_euclid(len as isize) as usize
+    } else {
+        (cur_idx as isize + step).clamp(0, (len - 1) as isize) as usize
+    };
+    if next_idx == cur_idx {
+        None
+    } else {
+        Some(next_idx)
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct DockDragState {
     start_cx: f32,
@@ -305,8 +460,10 @@ struct ViewerApp {
     zoom_toast_until: Option<Instant>,
     svg_job_gen: Arc<AtomicU64>,
     svg_ready_slot: Arc<Mutex<Option<SvgPatchResult>>>,
+    svg_worker: Option<SvgRasterWorker>,
     svg_last_req_zoom: f64,
     svg_last_req_rect: [f64; 4],
+    in_main_loop: bool,
     is_fullscreen: bool,
     is_maximized: bool,
     in_sizemove: bool,
@@ -320,6 +477,7 @@ struct ViewerApp {
     pre_fs_img_ptr: usize,
     pre_fs_locked_vp: Option<[f64; 4]>,
     locked_viewport: Option<[f64; 4]>,
+    zoom_anim_union_bounds: Option<[f64; 4]>,
     always_on_top: bool,
     show_osd: bool,
     top_osc_visible: bool,
@@ -335,10 +493,12 @@ struct ViewerApp {
     dock_scroll_target: Option<f32>,
     dock_last_wheel_at: Option<Instant>,
     dock_wheel_boost: f32,
+    dock_wheel_accum: i32,
     dock_mag_spring: Spring1D,
     dock_hover_u: f32,
     dock_drag: Option<DockDragState>,
     dock_switch_anchor_bottom: Option<i32>,
+    synced_thumb_state: (u64, u64, usize, usize),
     ambient_phase: f32,
     playlist_visible: bool,
     playlist_scroll: i32,
@@ -564,8 +724,10 @@ impl ViewerApp {
             zoom_toast_until: None,
             svg_job_gen: Arc::new(AtomicU64::new(0)),
             svg_ready_slot: Arc::new(Mutex::new(None)),
+            svg_worker: None,
             svg_last_req_zoom: 0.0,
             svg_last_req_rect: [0.0; 4],
+            in_main_loop: false,
             is_fullscreen: false,
             is_maximized: false,
             in_sizemove: false,
@@ -584,6 +746,7 @@ impl ViewerApp {
             pre_fs_img_ptr: init_img_ptr,
             pre_fs_locked_vp: None,
             locked_viewport: None,
+            zoom_anim_union_bounds: None,
             always_on_top,
             show_osd: false,
             top_osc_visible: !has_img,
@@ -599,10 +762,12 @@ impl ViewerApp {
             dock_scroll_target: None,
             dock_last_wheel_at: None,
             dock_wheel_boost: 1.0,
+            dock_wheel_accum: 0,
             dock_mag_spring: Spring1D::new(0.0),
             dock_hover_u: init_dock_scroll,
             dock_drag: None,
             dock_switch_anchor_bottom: None,
+            synced_thumb_state: (0, 0, usize::MAX, usize::MAX),
             ambient_phase: 0.4,
             playlist_visible: false,
             playlist_scroll: 0,
@@ -674,11 +839,25 @@ impl ViewerApp {
             self.clear_stage_hit_region();
             return;
         }
-        let [ql, qt, qr, qb] = self.virtual_image_client_bounds();
-        let mut il = ql.floor() as i32;
-        let mut it = qt.floor() as i32;
-        let mut ir = qr.ceil() as i32;
-        let mut ib = qb.ceil() as i32;
+        let (mut il, mut it, mut ir, mut ib) = if let Some([ul, ut, ur, ub]) = self.zoom_anim_union_bounds {
+            // Constant union envelope during zoom-in/zoom-out -> 0 per-frame SetWindowRgn DWM churn!
+            let ox = self.stage_rect.left as f64;
+            let oy = self.stage_rect.top as f64;
+            (
+                (ul - ox).floor() as i32,
+                (ut - oy).floor() as i32,
+                (ur - ox).ceil() as i32,
+                (ub - oy).ceil() as i32,
+            )
+        } else {
+            let [ql, qt, qr, qb] = self.virtual_image_client_bounds();
+            (
+                ql.floor() as i32,
+                qt.floor() as i32,
+                qr.ceil() as i32,
+                qb.ceil() as i32,
+            )
+        };
 
         if let Some([lvl, lvt, lvr, lvb]) = self.locked_viewport {
             let ox = self.stage_rect.left as f64;
@@ -689,19 +868,21 @@ impl ViewerApp {
             ib = ib.max((lvb - oy).ceil() as i32);
         }
 
-        let animating_zoom = self.win_zoom_anim
-            || (self.target_zoom - self.zoom).abs() > 1e-4
-            || (self.target_win_zoom_center.0 - self.win_zoom_center.0).abs() > 0.35
-            || (self.target_win_zoom_center.1 - self.win_zoom_center.1).abs() > 0.35;
-        if animating_zoom {
-            let [tl, tt, tr, tb] =
-                self.virtual_image_screen_bounds(self.target_zoom, self.target_win_zoom_center);
-            let ox = self.stage_rect.left as f64;
-            let oy = self.stage_rect.top as f64;
-            il = il.min((tl - ox).floor() as i32);
-            it = it.min((tt - oy).floor() as i32);
-            ir = ir.max((tr - ox).ceil() as i32);
-            ib = ib.max((tb - oy).ceil() as i32);
+        if self.zoom_anim_union_bounds.is_none() {
+            let animating_zoom = self.win_zoom_anim
+                || (self.target_zoom - self.zoom).abs() > 1e-4
+                || (self.target_win_zoom_center.0 - self.win_zoom_center.0).abs() > 0.35
+                || (self.target_win_zoom_center.1 - self.win_zoom_center.1).abs() > 0.35;
+            if animating_zoom {
+                let [tl, tt, tr, tb] =
+                    self.virtual_image_screen_bounds(self.target_zoom, self.target_win_zoom_center);
+                let ox = self.stage_rect.left as f64;
+                let oy = self.stage_rect.top as f64;
+                il = il.min((tl - ox).floor() as i32);
+                it = it.min((tt - oy).floor() as i32);
+                ir = ir.max((tr - ox).ceil() as i32);
+                ib = ib.max((tb - oy).ceil() as i32);
+            }
         }
 
         let cw = self.client_w.max(1);
@@ -1127,44 +1308,29 @@ impl ViewerApp {
             .clamp(1.0, MAX_PATCH_EDGE) as u32;
 
         let gen = self.svg_job_gen.fetch_add(1, Ordering::Relaxed) + 1;
-        let gen_ref = Arc::clone(&self.svg_job_gen);
-        let slot_ref = Arc::clone(&self.svg_ready_slot);
         let svg_bytes = Arc::clone(svg_arc);
         let img_ptr = self.current_img_ptr();
         let rot = self.rotation_quarters;
         let fh = self.flip_h;
         let fv = self.flip_v;
         let hwnd_val = self.hwnd.0 as usize;
-
-        std::thread::spawn(move || {
-            if gen_ref.load(Ordering::Relaxed) != gen {
-                return;
-            }
-            if let Ok(frame) = rasterize_svg_region(&svg_bytes, unrot_rect, unrot_w, unrot_h) {
-                if gen_ref.load(Ordering::Relaxed) != gen {
-                    return;
-                }
-                if let Ok(mut slot) = slot_ref.lock() {
-                    *slot = Some(SvgPatchResult {
-                        gen,
-                        img_ptr,
-                        rotation_quarters: rot,
-                        flip_h: fh,
-                        flip_v: fv,
-                        raster_zoom: target_z,
-                        oriented_norm_rect: oriented_rect,
-                        frame,
-                    });
-                }
-                unsafe {
-                    let _ = PostMessageW(
-                        HWND(hwnd_val as *mut _),
-                        WM_APP_ASYNC_READY,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
-            }
+        let gen_ref = Arc::clone(&self.svg_job_gen);
+        let slot_ref = Arc::clone(&self.svg_ready_slot);
+        let worker = self
+            .svg_worker
+            .get_or_insert_with(|| SvgRasterWorker::spawn(gen_ref, slot_ref, hwnd_val));
+        worker.submit(SvgRasterJob {
+            gen,
+            svg_bytes,
+            unrot_rect,
+            unrot_w,
+            unrot_h,
+            img_ptr,
+            rotation_quarters: rot,
+            flip_h: fh,
+            flip_v: fv,
+            raster_zoom: target_z,
+            oriented_norm_rect: oriented_rect,
         });
     }
 
@@ -1624,6 +1790,7 @@ impl ViewerApp {
             if self.current_image.is_none() || self.is_fullscreen || self.is_maximized {
                 self.win_zoom_anim = false;
                 self.zoom_envelope_active = false;
+                self.zoom_anim_union_bounds = None;
             } else {
                 let ln_cur = self.zoom.max(1e-4).ln();
                 let ln_tgt = self.target_zoom.max(1e-4).ln();
@@ -1654,6 +1821,7 @@ impl ViewerApp {
                 if self.is_stage_mode() {
                     if settled {
                         self.win_zoom_anim = false;
+                        self.zoom_anim_union_bounds = None;
                         self.needs_redraw = true;
                     }
                 } else if self.zoom_envelope_active {
@@ -1754,6 +1922,7 @@ impl ViewerApp {
         self.cancel_zoom_settle_timer();
         self.win_zoom_anim = false;
         self.zoom_envelope_active = false;
+        self.zoom_anim_union_bounds = None;
         self.renderer.reset_dcomp_offset_and_commit();
         self.zoom_toast_until = None;
         self.prefs = None;
@@ -1860,6 +2029,7 @@ impl ViewerApp {
         };
         self.cancel_zoom_settle_timer();
         self.win_zoom_anim = false;
+        self.zoom_anim_union_bounds = None;
         if self.zoom_envelope_active {
             self.zoom_envelope_active = false;
             self.renderer.reset_dcomp_offset_and_commit();
@@ -1984,7 +2154,7 @@ impl ViewerApp {
                         new_y as f64 + win_h as f64 * 0.5,
                     );
                     self.target_win_zoom_center = self.win_zoom_center;
-                    self.redraw_with_sync(0);
+                    self.needs_redraw = true;
                     return;
                 }
             }
@@ -2292,6 +2462,23 @@ impl ViewerApp {
                     ]);
                 }
             }
+            let cur_b = self.virtual_image_screen_bounds(self.zoom, self.win_zoom_center);
+            let tgt_b = self.virtual_image_screen_bounds(new_zoom, (new_cx, new_cy));
+            let mut ub = [
+                cur_b[0].min(tgt_b[0]),
+                cur_b[1].min(tgt_b[1]),
+                cur_b[2].max(tgt_b[2]),
+                cur_b[3].max(tgt_b[3]),
+            ];
+            if let Some(prev) = self.zoom_anim_union_bounds {
+                ub = [
+                    ub[0].min(prev[0]),
+                    ub[1].min(prev[1]),
+                    ub[2].max(prev[2]),
+                    ub[3].max(prev[3]),
+                ];
+            }
+            self.zoom_anim_union_bounds = Some(ub);
             self.show_zoom_toast(new_zoom);
             self.target_zoom = new_zoom;
             self.target_win_zoom_center = (new_cx, new_cy);
@@ -2638,6 +2825,7 @@ impl ViewerApp {
 
     fn toggle_fullscreen(&mut self) {
         self.settle_zoom_envelope_now();
+        self.zoom_anim_union_bounds = None;
         if !self.is_fullscreen {
             if !self.is_maximized {
                 self.snapshot_pre_fs_state();
@@ -2680,6 +2868,7 @@ impl ViewerApp {
 
     fn toggle_maximize(&mut self) {
         self.settle_zoom_envelope_now();
+        self.zoom_anim_union_bounds = None;
         if self.is_fullscreen {
             self.toggle_fullscreen();
             return;
@@ -2816,6 +3005,7 @@ impl ViewerApp {
             return;
         }
         self.settle_zoom_envelope_now();
+        self.zoom_anim_union_bounds = None;
         let mut wr = RECT::default();
         let (sx, sy) = unsafe {
             let _ = GetWindowRect(self.hwnd, &mut wr);
@@ -3238,7 +3428,11 @@ impl ViewerApp {
     }
 
     fn redraw(&mut self) {
-        self.redraw_with_sync_waitable(0, false);
+        if self.in_main_loop && !self.in_sizemove {
+            self.needs_redraw = true;
+        } else {
+            self.redraw_with_sync_waitable(1, false);
+        }
     }
 
     fn redraw_with_sync(&mut self, sync_interval: u32) {
@@ -3254,7 +3448,11 @@ impl ViewerApp {
         let (backdrop_is_light, card_is_dark, accent_rgb, accent_fg_dark) =
             self.resolved_theme_visuals();
         let bg = self.config.canvas_bg_rgba_mode();
-        let hud = self.build_hud_data();
+        let hud = if self.prefs.is_none() && (self.show_osd || self.osd_spring.val > 0.005) {
+            self.build_hud_data()
+        } else {
+            None
+        };
         let phase = self.ambient_phase;
         let render_zoom = self.zoom;
         let pan_x = self.pan_x;
@@ -3299,10 +3497,14 @@ impl ViewerApp {
         };
         if self.bot_osc_spring.val > 0.004 && item_count > 1 {
             if let Some(ref lib) = self.library {
+                let ready_seq = lib.thumb_ready_seq();
                 if self.thumb_aspects.len() != item_count {
                     self.thumb_aspects.resize(item_count, 1.33);
+                    self.synced_thumb_state = (0, 0, usize::MAX, usize::MAX);
                 }
-                lib.sync_all_ready_thumb_aspects(&mut self.thumb_aspects);
+                if self.synced_thumb_state.0 != library_id || self.synced_thumb_state.1 != ready_seq {
+                    lib.sync_all_ready_thumb_aspects(&mut self.thumb_aspects);
+                }
                 let probe_osc = OscViewData {
                     vis_rect,
                     dpi_scale: self.dpi_scale(),
@@ -3349,11 +3551,12 @@ impl ViewerApp {
                     dock_hover_u: self.dock_hover_u,
                 };
                 if let Some((f_idx, l_idx)) = dock_visible_index_range(&probe_osc) {
-                    if self.thumb_aspects.len() != item_count {
-                        self.thumb_aspects.resize(item_count, 1.33);
+                    let state = (library_id, ready_seq, f_idx, l_idx);
+                    if self.synced_thumb_state != state {
+                        self.renderer
+                            .sync_visible_thumb_bitmaps(lib, f_idx, l_idx, &mut self.thumb_aspects);
+                        self.synced_thumb_state = state;
                     }
-                    self.renderer
-                        .sync_visible_thumb_bitmaps(lib, f_idx, l_idx, &mut self.thumb_aspects);
                 }
             }
         }
@@ -3574,6 +3777,87 @@ impl ViewerApp {
         }
     }
 
+    fn step_dock_wheel_photo(&mut self, raw_delta: i16, invert: bool) {
+        let Some((cur_idx, len)) = self.library.as_ref().map(|l| (l.current_index(), l.len())) else {
+            return;
+        };
+        if len <= 1 {
+            return;
+        }
+        let now = Instant::now();
+        let elapsed = self.dock_last_wheel_at.map(|t| now.duration_since(t));
+        if elapsed.map(|d| d > Duration::from_millis(300)).unwrap_or(true) {
+            self.dock_wheel_accum = 0;
+        }
+        let fast_spin = elapsed.map(|d| d < Duration::from_millis(75)).unwrap_or(false);
+        self.dock_last_wheel_at = Some(now);
+        self.reset_osc_hide_timer();
+
+        let Some(target_idx) = compute_dock_wheel_step(
+            cur_idx,
+            len,
+            &mut self.dock_wheel_accum,
+            raw_delta,
+            invert,
+            fast_spin,
+            &mut self.dock_wheel_boost,
+            self.config.general.loop_folder,
+        ) else {
+            return;
+        };
+
+        self.dock_scroll_vel = 0.0;
+        self.dock_scroll_target = Some(target_idx as f32 + 0.5);
+        self.dock_mag_spring.target = 1.0;
+
+        let fast_img = self
+            .library
+            .as_mut()
+            .and_then(|lib| lib.switch_to_fast_or_async(target_idx));
+        if let Some(img) = fast_img {
+            if !self.is_fullscreen && !self.is_maximized {
+                let bottom_y = if self.is_stage_mode() {
+                    self.stage_rect.top + self.visible_client_rect()[3].round() as i32
+                } else {
+                    let mut wr = RECT::default();
+                    unsafe {
+                        let _ = GetWindowRect(self.hwnd, &mut wr);
+                    }
+                    wr.bottom
+                };
+                self.dock_switch_anchor_bottom = Some(bottom_y);
+            }
+            self.apply_loaded_image(img);
+        } else {
+            self.update_window_title();
+            self.needs_redraw = true;
+        }
+    }
+
+    fn consume_ready_async_switch(&mut self) -> bool {
+        let ready = self
+            .library
+            .as_mut()
+            .and_then(|lib| lib.take_ready_async_image());
+        let Some((_, img)) = ready else {
+            return false;
+        };
+        if !self.is_fullscreen && !self.is_maximized {
+            let bottom_y = if self.is_stage_mode() {
+                self.stage_rect.top + self.visible_client_rect()[3].round() as i32
+            } else {
+                let mut wr = RECT::default();
+                unsafe {
+                    let _ = GetWindowRect(self.hwnd, &mut wr);
+                }
+                wr.bottom
+            };
+            self.dock_switch_anchor_bottom = Some(bottom_y);
+        }
+        self.apply_loaded_image(img);
+        true
+    }
+
     fn open_new_file(&mut self, path: &Path) {
         let d_opts = DecodeOptions {
             enable_icc: self.config.general.enable_icc,
@@ -3595,9 +3879,12 @@ impl ViewerApp {
                 self.dock_scroll_pos = init_u;
                 self.dock_scroll_vel = 0.0;
                 self.dock_scroll_target = None;
+                self.dock_wheel_accum = 0;
                 self.dock_hover_u = init_u;
                 self.dock_mag_spring.snap(0.0);
                 self.locked_viewport = None;
+                self.zoom_anim_union_bounds = None;
+                self.synced_thumb_state = (0, 0, usize::MAX, usize::MAX);
                 self.library = Some(lib);
                 self.apply_loaded_image(img);
             }
@@ -3609,9 +3896,12 @@ impl ViewerApp {
         self.cancel_zoom_settle_timer();
         self.win_zoom_anim = false;
         self.zoom_envelope_active = false;
+        self.zoom_anim_union_bounds = None;
         self.renderer.reset_dcomp_offset_and_commit();
         self.reset_svg_patch_state();
         self.renderer.clear_thumb_bitmaps();
+        self.synced_thumb_state = (0, 0, usize::MAX, usize::MAX);
+        self.dock_wheel_accum = 0;
         self.zoom_toast_until = None;
         self.prefs = None;
         self.pre_prefs_rect = None;
@@ -3676,6 +3966,7 @@ impl ViewerApp {
                     self.playlist_names = lib.all_display_names();
                     self.thumb_aspects = vec![1.33; self.playlist_names.len()];
                     self.renderer.clear_thumb_bitmaps();
+                    self.synced_thumb_state = (0, 0, usize::MAX, usize::MAX);
                 }
             }
             if need_reload_img {
@@ -4055,6 +4346,7 @@ impl ViewerApp {
                     self.playlist_names = lib.all_display_names();
                     self.thumb_aspects = vec![1.33; self.playlist_names.len()];
                     self.renderer.clear_thumb_bitmaps();
+                    self.synced_thumb_state = (0, 0, usize::MAX, usize::MAX);
                     self.update_window_title();
                 }
                 self.redraw();
@@ -4457,14 +4749,21 @@ pub fn run_viewer_with_opts(
         };
         let app_ptr = Box::into_raw(app);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, app_ptr as isize);
+        (*app_ptr).in_main_loop = true;
 
-        // Hardware-paced native high-refresh animation loop (60/120/144/165/240/360/540 Hz):
-        // - Always waits on DXGI `frame_wait_handle` (`SetMaximumFrameLatency(1)`) via `MsgWaitForMultipleObjectsEx`
-        //   with ZERO artificial sleep and `Present(1, 0)` -> runs at 100% native monitor refresh rate with
-        //   1-frame input-to-photon latency and ZERO `DXGI_ERROR_WAS_STILL_DRAWING` transparent buffer wipes!
-        // - Whenever static / idle / minimized: blocks in `GetMessageW` at 0.00% CPU & 0.00% GPU!
+        // Dual-locked hardware VBlank pacing (60/120/144/165/180/240/360/540 Hz):
+        // - DirectComposition `CreateSwapChainForComposition` returns asynchronously from `Present(1, 0)`,
+        //   so we pace strictly 1:1 to physical VBlank via `DwmFlush()` + a Win11 high-resolution kernel
+        //   waitable timer floor matched to the monitor's live `dmDisplayFrequency` (protecting against
+        //   virtual display drivers / driver VSync overrides -> 0 runaway FPS, 0 coil whine, 0 quality loss).
+        // - First frame waking from idle renders with 0.0 ms latency; when idle/minimized, blocks in
+        //   `GetMessageW` at 0.00% CPU & 0.00% GPU.
+        let hi_timer = create_high_res_timer();
         let mut msg = MSG::default();
         let mut last_tick = Instant::now();
+        let mut last_present_at: Option<Instant> = None;
+        let mut cached_mon_hz = query_monitor_refresh_hz(hwnd);
+        let mut last_hz_check = Instant::now();
         let mut running = true;
         while running {
             {
@@ -4498,56 +4797,73 @@ pub fn run_viewer_with_opts(
                     break;
                 }
 
-                let wait_h = {
-                    let cur_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ViewerApp;
-                    if !cur_ptr.is_null() && (*cur_ptr).is_animating() && !IsIconic(hwnd).as_bool() {
-                        (*cur_ptr).renderer.frame_wait_handle()
-                    } else {
-                        None
-                    }
-                };
-                let mut wait_consumed = false;
-                if let Some(wh) = wait_h {
-                    let handles = [wh];
-                    let res = MsgWaitForMultipleObjectsEx(
-                        Some(&handles),
-                        16,
-                        QS_ALLINPUT,
-                        MWMO_INPUTAVAILABLE,
-                    );
-                    if res == WAIT_OBJECT_0 {
-                        wait_consumed = true;
-                    }
-                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                        if msg.message == windows::Win32::UI::WindowsAndMessaging::WM_QUIT {
-                            running = false;
-                            break;
+                let cur_hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0 as isize;
+                if cur_hmon != cached_mon_hz.0 || last_hz_check.elapsed() >= Duration::from_secs(2) {
+                    cached_mon_hz = query_monitor_refresh_hz(hwnd);
+                    last_hz_check = Instant::now();
+                }
+                let vblank_ns: u64 = (1_000_000_000u64 / cached_mon_hz.1.max(30) as u64).max(1_000_000);
+
+                if let Some(prev_p) = last_present_at {
+                    let elapsed0 = prev_p.elapsed().as_nanos() as u64;
+                    if elapsed0 < vblank_ns {
+                        let (use_dcomp, wait_h) = {
+                            let cur_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ViewerApp;
+                            if !cur_ptr.is_null() && !IsIconic(hwnd).as_bool() {
+                                (
+                                    (*cur_ptr).renderer.has_dcomp(),
+                                    (*cur_ptr).renderer.frame_wait_handle(),
+                                )
+                            } else {
+                                (false, None)
+                            }
+                        };
+                        if use_dcomp {
+                            let _ = DwmFlush();
+                        } else if let Some(wh) = wait_h {
+                            let _ = WaitForSingleObject(
+                                wh,
+                                ((vblank_ns / 1_000_000) as u32 + 2).min(32),
+                            );
                         }
-                        let _ = TranslateMessage(&msg);
-                        DispatchMessageW(&msg);
-                    }
-                    if !running {
-                        break;
-                    }
-                    if !wait_consumed && res.0 == WAIT_OBJECT_0.0 + 1 {
-                        if WaitForSingleObject(wh, 0) == WAIT_OBJECT_0 {
-                            wait_consumed = true;
-                        } else {
-                            continue;
+                        // Early-return safety floor: guarantees FPS never exceeds 1.00x physical monitor Hz
+                        // even with virtual display adapters (IDD) or driver VSync=Off overrides.
+                        let elapsed1 = prev_p.elapsed().as_nanos() as u64;
+                        if elapsed1 < (vblank_ns * 90) / 100 {
+                            sleep_high_res_ns(hi_timer, vblank_ns.saturating_sub(elapsed1));
+                        }
+
+                        // Drain fresh input that arrived during VBlank sleep before computing this frame
+                        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                            if msg.message == windows::Win32::UI::WindowsAndMessaging::WM_QUIT {
+                                running = false;
+                                break;
+                            }
+                            let _ = TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
+                        }
+                        if !running {
+                            break;
                         }
                     }
                 }
 
                 let cur_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ViewerApp;
-                if !cur_ptr.is_null() && (*cur_ptr).is_animating() && !IsIconic(hwnd).as_bool() {
+                if !cur_ptr.is_null()
+                    && !(*cur_ptr).closing
+                    && !IsIconic(hwnd).as_bool()
+                    && (*cur_ptr).is_animating()
+                {
                     let now = Instant::now();
                     let dt = now.duration_since(last_tick).as_secs_f32().clamp(0.00005, 0.05);
                     last_tick = now;
                     (*cur_ptr).needs_redraw = false;
                     (*cur_ptr).step_animations(dt);
-                    (*cur_ptr).redraw_with_sync_waitable(1, wait_consumed);
+                    (*cur_ptr).redraw_with_sync_waitable(1, true);
+                    last_present_at = Some(Instant::now());
                 }
             } else {
+                last_present_at = None;
                 if !GetMessageW(&mut msg, None, 0, 0).as_bool() {
                     break;
                 }
@@ -4557,6 +4873,10 @@ pub fn run_viewer_with_opts(
             }
         }
 
+        if let Some(h) = hi_timer {
+            let _ = CloseHandle(h);
+        }
+
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ViewerApp;
         if !ptr.is_null() {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -4564,6 +4884,60 @@ pub fn run_viewer_with_opts(
         }
         Ok(())
     }
+}
+
+fn query_monitor_refresh_hz(hwnd: HWND) -> (isize, u32) {
+    unsafe {
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFOEXW::default();
+        mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if GetMonitorInfoW(hmon, &mut mi.monitorInfo as *mut MONITORINFO).as_bool() {
+            let mut dm = DEVMODEW {
+                dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+                ..Default::default()
+            };
+            if EnumDisplaySettingsW(PCWSTR(mi.szDevice.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm)
+                .as_bool()
+                && dm.dmDisplayFrequency > 1
+            {
+                return (hmon.0 as isize, dm.dmDisplayFrequency.clamp(30, 1000));
+            }
+        }
+        (hmon.0 as isize, 60)
+    }
+}
+
+unsafe fn create_high_res_timer() -> Option<HANDLE> {
+    const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION_FLAG: u32 = 0x0000_0002;
+    const TIMER_ALL_ACCESS_MASK: u32 = 0x001F_0003;
+    let h = CreateWaitableTimerExW(
+        None,
+        PCWSTR::null(),
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION_FLAG,
+        TIMER_ALL_ACCESS_MASK,
+    )
+    .or_else(|_| CreateWaitableTimerExW(None, PCWSTR::null(), 0, TIMER_ALL_ACCESS_MASK))
+    .ok()?;
+    if h.is_invalid() || h.0.is_null() {
+        None
+    } else {
+        Some(h)
+    }
+}
+
+unsafe fn sleep_high_res_ns(timer: Option<HANDLE>, wait_ns: u64) {
+    if wait_ns < 200_000 {
+        return;
+    }
+    if let Some(h) = timer {
+        let due_100ns = -((wait_ns / 100).max(1) as i64);
+        if SetWaitableTimer(h, &due_100ns, 0, None, None, false).is_ok() {
+            let timeout_ms = ((wait_ns / 1_000_000) as u32 + 4).min(50);
+            let _ = WaitForSingleObject(h, timeout_ms);
+            return;
+        }
+    }
+    std::thread::sleep(Duration::from_nanos(wait_ns));
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -4929,6 +5303,7 @@ unsafe extern "system" fn wnd_proc(
                         let sx = app.stage_rect.left + cx.round() as i32;
                         let sy = app.stage_rect.top + cy.round() as i32;
                         app.win_zoom_anim = false;
+                        app.zoom_anim_union_bounds = None;
                         app.zoom = app.target_zoom;
                         app.win_zoom_center = app.target_win_zoom_center;
                         let start_b = if app.locked_viewport.is_some() {
@@ -5032,6 +5407,7 @@ unsafe extern "system" fn wnd_proc(
                         } else {
                             app.settle_zoom_envelope_now();
                             app.win_zoom_anim = false;
+                            app.zoom_anim_union_bounds = None;
                             app.zoom = app.target_zoom;
                             app.win_zoom_center = app.target_win_zoom_center;
                             app.drag.start_center = app.win_zoom_center;
@@ -5746,7 +6122,7 @@ unsafe extern "system" fn wnd_proc(
                     }
                 }
 
-                // Fast horizontal inertia scrolling when mouse wheel is over the macOS Thumbnail Dock!
+                // Hovering the macOS Thumbnail Dock + scrolling mouse wheel automatically switches photos!
                 if app.current_image.is_some() && app.bot_osc_spring.val > 0.05 {
                     let over_dock = {
                         let osc = app.make_osc_view();
@@ -5757,30 +6133,7 @@ unsafe extern "system" fn wnd_proc(
                             )
                     };
                     if over_dock {
-                        let now = Instant::now();
-                        let boost = if let Some(prev) = app.dock_last_wheel_at {
-                            if now.duration_since(prev) < Duration::from_millis(160) {
-                                (app.dock_wheel_boost + 0.48).min(3.5)
-                            } else {
-                                1.0
-                            }
-                        } else {
-                            1.0
-                        };
-                        app.dock_last_wheel_at = Some(now);
-                        app.dock_wheel_boost = boost;
-                        app.dock_scroll_target = None;
-                        {
-                            let osc = app.make_osc_view();
-                            if let Some((_, _, _, _, _, lo, hi)) = dock_metrics(&osc) {
-                                app.dock_scroll_pos = app.dock_scroll_pos.clamp(lo, hi);
-                            }
-                        }
-                        let notches = (delta as f32) / 120.0;
-                        app.dock_scroll_vel =
-                            (app.dock_scroll_vel - notches * 16.0 * boost).clamp(-120.0, 120.0);
-                        app.dock_mag_spring.target = 1.0;
-                        app.needs_redraw = true;
+                        app.step_dock_wheel_photo(delta, false);
                         return LRESULT(0);
                     }
                 }
@@ -5814,19 +6167,13 @@ unsafe extern "system" fn wnd_proc(
                     let over_dock = {
                         let osc = app.make_osc_view();
                         is_in_thumb_dock_hover_band(&osc, cx, cy)
+                            || matches!(
+                                osc_hit_test(&osc, cx, cy),
+                                OscHit::ThumbDockItem(_) | OscHit::ThumbDockBg
+                            )
                     };
                     if over_dock {
-                        app.dock_scroll_target = None;
-                        {
-                            let osc = app.make_osc_view();
-                            if let Some((_, _, _, _, _, lo, hi)) = dock_metrics(&osc) {
-                                app.dock_scroll_pos = app.dock_scroll_pos.clamp(lo, hi);
-                            }
-                        }
-                        let notches = (delta as f32) / 120.0;
-                        app.dock_scroll_vel =
-                            (app.dock_scroll_vel + notches * 16.0).clamp(-120.0, 120.0);
-                        app.needs_redraw = true;
+                        app.step_dock_wheel_photo(delta, true);
                         return LRESULT(0);
                     }
                 }
@@ -5836,6 +6183,7 @@ unsafe extern "system" fn wnd_proc(
         WM_APP_ASYNC_READY => {
             if !ptr.is_null() {
                 let app = &mut *ptr;
+                let _ = app.consume_ready_async_switch();
                 let _ = app.consume_ready_svg_patch();
                 if app.bot_osc_spring.val > 0.004 || app.needs_redraw {
                     app.needs_redraw = true;
@@ -6234,5 +6582,69 @@ mod tests {
             assert!(ny >= work.top, "top {ny} went above work.top for {iw}x{ih}");
             assert!(zoom > 0.0 && (iw as f64 * zoom) <= nw as f64 + 1.0 && (ih as f64 * zoom) <= nh as f64 + 1.0);
         }
+    }
+
+    #[test]
+    fn dock_wheel_step_switches_photos_accurately_and_handles_edges() {
+        let mut accum = 0;
+        let mut boost = 1.0;
+
+        // Vertical wheel down (-120) -> next photo (+1); wheel up (+120) -> prev photo (-1)
+        assert_eq!(
+            compute_dock_wheel_step(0, 52, &mut accum, -120, false, false, &mut boost, true),
+            Some(1)
+        );
+        assert_eq!(
+            compute_dock_wheel_step(1, 52, &mut accum, -120, false, false, &mut boost, true),
+            Some(2)
+        );
+        assert_eq!(
+            compute_dock_wheel_step(2, 52, &mut accum, 120, false, false, &mut boost, true),
+            Some(1)
+        );
+
+        // Precision touchpad sub-notch accumulation (-60 + -60 => +1)
+        assert_eq!(
+            compute_dock_wheel_step(1, 52, &mut accum, -60, false, false, &mut boost, true),
+            None
+        );
+        assert_eq!(
+            compute_dock_wheel_step(1, 52, &mut accum, -60, false, false, &mut boost, true),
+            Some(2)
+        );
+
+        // Horizontal wheel (invert = true): +120 -> next, -120 -> prev
+        assert_eq!(
+            compute_dock_wheel_step(2, 52, &mut accum, 120, true, false, &mut boost, true),
+            Some(3)
+        );
+        assert_eq!(
+            compute_dock_wheel_step(3, 52, &mut accum, -120, true, false, &mut boost, true),
+            Some(2)
+        );
+
+        // Edge wrap when loop_folder = true on single notch; clamp when loop_folder = false
+        assert_eq!(
+            compute_dock_wheel_step(0, 52, &mut accum, 120, false, false, &mut boost, true),
+            Some(51)
+        );
+        assert_eq!(
+            compute_dock_wheel_step(51, 52, &mut accum, -120, false, false, &mut boost, true),
+            Some(0)
+        );
+        assert_eq!(
+            compute_dock_wheel_step(0, 52, &mut accum, 120, false, false, &mut boost, false),
+            None
+        );
+        assert_eq!(
+            compute_dock_wheel_step(51, 52, &mut accum, -120, false, false, &mut boost, false),
+            None
+        );
+
+        // Multi-step spin clamps at folder boundary instead of wrapping unexpectedly
+        assert_eq!(
+            compute_dock_wheel_step(50, 52, &mut accum, -360, false, false, &mut boost, true),
+            Some(51)
+        );
     }
 }
