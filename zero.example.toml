@@ -1,4 +1,4 @@
-# Zero (零) — 便携配置文件示例（v1.1.0）
+# Zero (零) — 便携配置文件示例（v1.2.0）
 # 将本文件重命名为 zero.toml 并放在 Zero.exe 同目录，或直接在程序内按 F5 打开「设置」可视化配置并导出/导入。
 # 默认情况下不创建任何配置文件、不写注册表、不留后台进程。
 
@@ -57,13 +57,13 @@ prefetch_neighbors = true
 
 [mouse]
 # 可选动作：
-# exit | close_media | toggle_fullscreen | toggle_maximize | zoom_in | zoom_out
+# exit | close_media | toggle_fullscreen | zoom_in | zoom_out
 # zoom_reset_fit | zoom_actual_100 | zoom_scale_50 | zoom_scale_150 | zoom_scale_200 | center_window
 # next_image | prev_image | first_image | last_image | rotate_cw | rotate_ccw
 # flip_horizontal | flip_vertical | toggle_always_on_top | toggle_osd | toggle_playlist
 # open_preferences | open_properties | play_pause | next_frame | prev_frame
 # copy_image | copy_path | reveal_in_explorer | open_file | open_folder | reopen_current
-# context_menu | none
+# context_menu | set_wallpaper | none
 wheel_up = "zoom_in"
 wheel_down = "zoom_out"
 middle_click = "exit"
@@ -100,7 +100,6 @@ Backtick = "zoom_reset_fit"
 "2" = "zoom_actual_100"
 "3" = "zoom_scale_150"
 "4" = "zoom_scale_200"
-"6" = "toggle_maximize"
 R = "rotate_cw"
 L = "rotate_ccw"
 H = "flip_horizontal"

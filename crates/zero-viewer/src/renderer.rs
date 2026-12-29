@@ -62,6 +62,7 @@ use crate::osc::{
     top_safe_offset_with_layout, ImageHudData, OscFonts, OscLayout, OscViewData,
 };
 use crate::prefs_window::EmbeddedPrefs;
+use crate::wallpaper::EmbeddedWallpaperCrop;
 
 const DXGI_STATUS_OCCLUDED_HR: i32 = 0x087A_0001;
 
@@ -78,6 +79,7 @@ pub struct FrameStyle<'a> {
     pub is_stage_mode: bool,
     pub is_zoom_animating: bool,
     pub zoom_toast: Option<(u32, f32)>,
+    pub status_toast: Option<(&'a str, f32)>,
     pub corner_radius_px: f32,
     pub window_opacity: f32,
     pub sync_interval: u32,
@@ -1033,6 +1035,7 @@ impl Renderer {
         ambient_phase: f32,
         style: &FrameStyle<'_>,
         mut prefs: Option<&mut EmbeddedPrefs>,
+        mut wallpaper_crop: Option<&mut EmbeddedWallpaperCrop>,
     ) -> Result<(), String> {
         let Some(rtv) = self.rtv.clone() else {
             return Ok(());
@@ -1041,10 +1044,11 @@ impl Renderer {
         let is_glass = ui_theme == UiTheme::LiquidGlass;
         let dpr = osc.map(|o| o.dpi_scale.clamp(1.0, 2.5)).unwrap_or(1.0);
         let has_image = self.current_grid.is_some();
+        let has_modal = prefs.is_some() || wallpaper_crop.is_some();
 
         let osc_layout = osc.map(OscLayout::compute);
         let osd_anim = osc.map(|o| o.osd_anim).unwrap_or(1.0);
-        let osd_rect = if prefs.is_some() {
+        let osd_rect = if has_modal {
             None
         } else {
             hud.filter(|_| osd_anim > 0.005)
@@ -1060,6 +1064,14 @@ impl Renderer {
                 style.backdrop_is_light,
                 has_image,
             )
+        } else if let Some(ref mut wp) = wallpaper_crop {
+            wp.prepare_layout(
+                self.width as f32,
+                self.height as f32,
+                dpr,
+                is_glass,
+                style.backdrop_is_light,
+            )
         } else {
             match (osc, osc_layout.as_ref()) {
                 (Some(o), Some(lay)) => collect_glass_quads_with_layout(lay, o, osd_rect),
@@ -1067,15 +1079,18 @@ impl Renderer {
             }
         };
 
-        let prefs_panel = prefs.as_ref().map(|p| {
-            let pr = p.panel_rect();
-            [
-                pr.left,
-                pr.top,
-                (pr.right - pr.left).max(1.0),
-                (pr.bottom - pr.top).max(1.0),
-            ]
-        });
+        let modal_panel = prefs
+            .as_ref()
+            .map(|p| p.panel_rect())
+            .or_else(|| wallpaper_crop.as_ref().map(|wp| wp.panel_rect()))
+            .map(|pr| {
+                [
+                    pr.left,
+                    pr.top,
+                    (pr.right - pr.left).max(1.0),
+                    (pr.bottom - pr.top).max(1.0),
+                ]
+            });
 
         if !has_image && !is_glass {
             // LightCard Blank Welcome / Embedded Prefs: feather-light direct studio / custom cover wallpaper
@@ -1090,9 +1105,9 @@ impl Renderer {
                 style.wallpaper_path,
                 style.card_bg_preset,
             );
-        } else if has_image && prefs_panel.is_some() && !is_glass {
-            // LightCard Settings opened over an image: keep image behind while rendering the EXACT
-            // standalone Settings theme backdrop (studio preset or custom cover wallpaper) inside panel_rect!
+        } else if has_image && modal_panel.is_some() && !is_glass {
+            // LightCard Settings / Wallpaper Framing opened over an image: keep image behind while rendering the EXACT
+            // standalone theme backdrop (studio preset or custom cover wallpaper) inside modal_panel!
             self.glass.set_cached_scene_key(None);
             self.render_into_rtv(
                 &rtv,
@@ -1106,7 +1121,7 @@ impl Renderer {
                 style.is_stage_mode,
                 style.is_zoom_animating,
             );
-            let pr = prefs_panel.unwrap();
+            let pr = modal_panel.unwrap();
             let panel_rad = (10.0 * dpr).round();
             self.glass.render_tg_wallpaper_in_rect(
                 &self.device,
@@ -1120,13 +1135,12 @@ impl Renderer {
                 Some(pr),
                 panel_rad,
             );
-        } else if has_image && prefs_panel.is_some() && is_glass {
-            // LiquidGlass Settings opened over an image: render the EXACT LiquidGlass dynamic/custom
-            // wallpaper backdrop inside panel_rect (padded into scene mip pyramid to avoid any dark edge bleed),
-            // composite rounded panel over the opened image, then refract optical glass quads cleanly!
+        } else if has_image && modal_panel.is_some() && is_glass {
+            // LiquidGlass Settings / Wallpaper Framing opened over an image: render the EXACT LiquidGlass dynamic/custom
+            // wallpaper backdrop inside modal_panel, composite rounded panel over the opened image, then refract optical glass quads!
             self.glass.ensure_targets(&self.device, self.width, self.height)?;
             self.glass.set_cached_scene_key(None);
-            let pr = prefs_panel.unwrap();
+            let pr = modal_panel.unwrap();
             let panel_rad = (10.0 * dpr).round();
             let pad = (48.0 * dpr).ceil();
             let pl = (pr[0] - pad).max(0.0);
@@ -1290,7 +1304,7 @@ impl Renderer {
         }
 
         if let Some(sc) = self.swap_chain.clone() {
-            let need_osc = prefs.is_none()
+            let need_osc = !has_modal
                 && osc
                     .map(|o| {
                         o.top_alpha > 0.004
@@ -1299,7 +1313,12 @@ impl Renderer {
                             || !o.has_image
                     })
                     .unwrap_or(false);
-            if prefs.is_some() || need_osc || osd_rect.is_some() || style.zoom_toast.is_some() {
+            if has_modal
+                || need_osc
+                || osd_rect.is_some()
+                || style.zoom_toast.is_some()
+                || style.status_toast.is_some()
+            {
                 let _ = self.draw_d2d_overlay(
                     &sc,
                     hud,
@@ -1308,6 +1327,7 @@ impl Renderer {
                     osc_layout.as_ref(),
                     style,
                     prefs.as_deref_mut(),
+                    wallpaper_crop.as_deref_mut(),
                 );
             }
             if self.dcomp_device.is_some()
@@ -1699,6 +1719,7 @@ impl Renderer {
         osc_layout: Option<&OscLayout>,
         style: &FrameStyle<'_>,
         mut prefs: Option<&mut EmbeddedPrefs>,
+        mut wallpaper_crop: Option<&mut EmbeddedWallpaperCrop>,
     ) -> Result<(), String> {
         let s = osc.map(|o| o.dpi_scale.clamp(1.0, 2.5)).unwrap_or(1.0);
         let ui_theme = osc.map(|o| o.ui_theme).unwrap_or(UiTheme::LightCard);
@@ -1709,7 +1730,7 @@ impl Renderer {
 
         // Cache OscFonts per (DPI, UiLang) so zero DirectWrite CreateTextFormat calls happen per frame,
         // and hot-switching languages updates typography & fallback instantaneously!
-        if osc.is_some() || hud.is_some() || style.zoom_toast.is_some() {
+        if osc.is_some() || hud.is_some() || style.zoom_toast.is_some() || style.status_toast.is_some() {
             let need_key = OscFonts::dpi_key_for(s);
             let need_lang = osc.map(|o| o.lang).unwrap_or(UiLang::ZhCn);
             let refresh = self
@@ -1746,12 +1767,16 @@ impl Renderer {
             let cached_fonts = &self.cached_osc_fonts;
             let dwrite_ref = self.dwrite_factory.as_ref();
             let thumb_bitmaps_ref = &self.thumb_bitmaps;
+            let can_cache_d2d_bmp = self.d2d_ctx.is_some() && self.d2d_target_bmp.is_some();
 
             let mut draw_content = |rt: &ID2D1RenderTarget| {
-                if let Some(ref mut p) = prefs {
+                let modal_pr = prefs
+                    .as_ref()
+                    .map(|p| p.panel_rect())
+                    .or_else(|| wallpaper_crop.as_ref().map(|wp| wp.panel_rect()));
+                if let Some(pr) = modal_pr {
                     if has_image {
-                        // Subtle dimmed backdrop scrim ONLY outside panel_rect within image bounds
-                        // (so Settings panel keeps its exact standalone theme wallpaper & brightness!).
+                        // Subtle dimmed backdrop scrim ONLY outside modal panel_rect within image bounds
                         let [sl, st, sr, sb] = if style.is_stage_mode {
                             osc.map(|o| {
                                 [
@@ -1765,7 +1790,6 @@ impl Renderer {
                         } else {
                             [0.0, 0.0, vp_w, vp_h]
                         };
-                        let pr = p.panel_rect();
                         if sr > sl && sb > st {
                             if let Ok(scrim) = rt.CreateSolidColorBrush(
                                 &D2D1_COLOR_F { r: 0.03, g: 0.04, b: 0.07, a: 0.44 },
@@ -1788,7 +1812,7 @@ impl Renderer {
                                 }
                             }
                         }
-                        // Crisp hairline border on the rounded floating Settings panel (zero outer drop shadow)
+                        // Crisp hairline border on the rounded floating panel (zero outer drop shadow)
                         let border_col = if style.backdrop_is_light {
                             D2D1_COLOR_F { r: 0.06, g: 0.09, b: 0.16, a: 0.16 }
                         } else {
@@ -1811,16 +1835,29 @@ impl Renderer {
                         }
                     }
                     if let Some(dw) = dwrite_ref {
-                        p.draw_d2d(
-                            rt,
-                            dw,
-                            is_glass,
-                            style.backdrop_is_light,
-                            style.card_is_dark,
-                            style.accent_rgb,
-                            style.accent_fg_dark,
-                            has_image,
-                        );
+                        if let Some(ref mut p) = prefs {
+                            p.draw_d2d(
+                                rt,
+                                dw,
+                                is_glass,
+                                style.backdrop_is_light,
+                                style.card_is_dark,
+                                style.accent_rgb,
+                                style.accent_fg_dark,
+                                has_image,
+                            );
+                        } else if let Some(ref mut wp) = wallpaper_crop {
+                            wp.draw_d2d(
+                                rt,
+                                dw,
+                                is_glass,
+                                style.backdrop_is_light,
+                                style.card_is_dark,
+                                style.accent_rgb,
+                                style.accent_fg_dark,
+                                can_cache_d2d_bmp,
+                            );
+                        }
                     }
                     return;
                 }
@@ -1911,8 +1948,14 @@ impl Renderer {
                     draw_osc_with_layout(rt, fonts, lay, osc_data, Some(thumb_bitmaps_ref));
                 }
 
-                // Centered Zoom Percentage Toast Pill (brief fade overlay during zoom)
-                if let (Some((pct, alpha)), Some(ref fonts)) = (style.zoom_toast, cached_fonts) {
+                // Centered Zoom Percentage / Status Feedback Toast Pill
+                if let (Some((msg, alpha, is_zoom)), Some(ref fonts)) = (
+                    style
+                        .zoom_toast
+                        .map(|(pct, a)| (format!("{pct}%"), a, true))
+                        .or_else(|| style.status_toast.map(|(t, a)| (t.to_string(), a, false))),
+                    cached_fonts,
+                ) {
                     let a = alpha.clamp(0.0, 1.0);
                     if a > 0.02 {
                         let (cx, cy) = if let Some((qcx, qcy)) = style.quad_center_override {
@@ -1922,8 +1965,12 @@ impl Renderer {
                         } else {
                             (vp_w * 0.5, vp_h * 0.5)
                         };
-                        let text = format!("{pct}%");
-                        let pw = (86.0 * s).max((text.len() as f32) * 11.0 * s + 34.0 * s);
+                        let char_w = if is_zoom { 11.0 * s } else { 11.5 * s };
+                        let pw = if is_zoom {
+                            (86.0 * s).max((msg.chars().count() as f32) * char_w + 34.0 * s)
+                        } else {
+                            ((msg.chars().count() as f32) * char_w + 42.0 * s).clamp(140.0 * s, (vp_w - 40.0 * s).max(160.0 * s))
+                        };
                         let ph = 40.0 * s;
                         let tr = D2D_RECT_F {
                             left: cx - pw * 0.5,
@@ -1933,13 +1980,14 @@ impl Renderer {
                         };
                         let rr = D2D1_ROUNDED_RECT { rect: tr, radiusX: ph * 0.5, radiusY: ph * 0.5 };
                         if let (Ok(bg), Ok(bd), Ok(fg)) = (
-                            rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.07, g: 0.09, b: 0.13, a: 0.80 * a }, None),
+                            rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.07, g: 0.09, b: 0.13, a: 0.84 * a }, None),
                             rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.24 * a }, None),
                             rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.98 * a }, None),
                         ) {
                             rt.FillRoundedRectangle(&rr, &bg);
                             rt.DrawRoundedRectangle(&rr, &bd, 1.0, None);
-                            draw_glass_text(rt, &text, &fonts.ui_16_bold_center, &tr, &fg, 0.36 * a, s);
+                            let fmt = if is_zoom { &fonts.ui_16_bold_center } else { &fonts.ui_12_bold };
+                            draw_glass_text(rt, &msg, fmt, &tr, &fg, 0.36 * a, s);
                         }
                     }
                 }
@@ -2122,7 +2170,7 @@ impl Renderer {
     }
 }
 
-fn transform_rgba(
+pub(crate) fn transform_rgba(
     src: &[u8],
     w: u32,
     h: u32,

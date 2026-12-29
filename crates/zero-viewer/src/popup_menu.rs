@@ -313,7 +313,7 @@ unsafe fn apply_menu_dwm_chrome(hwnd: HWND) {
 }
 
 unsafe fn spawn_panel(
-    owner: HWND,
+    _owner: HWND,
     x: i32,
     y: i32,
     entries: Vec<MenuEntry>,
@@ -365,7 +365,7 @@ unsafe fn spawn_panel(
         py,
         w,
         h,
-        owner,
+        None,
         None,
         hinst,
         None,
@@ -443,7 +443,7 @@ unsafe fn open_submenu_for(root_hwnd: HWND, panel: &MenuPanel, idx: usize) {
         let sh = panel.shared.borrow();
         (sh.dpi_scale, sh.theme == UiTheme::LiquidGlass)
     };
-    let (sw, _, _) = measure_panel(children, s, true);
+    let (sw, _, _) = measure_panel(children, s, is_glass);
 
     let hmon = MonitorFromPoint(POINT { x: rc.right, y: rc.top + row_top }, MONITOR_DEFAULTTONEAREST);
     let mut mi = MONITORINFO {
@@ -456,7 +456,6 @@ unsafe fn open_submenu_for(root_hwnd: HWND, panel: &MenuPanel, idx: usize) {
         1920
     };
     let gap = (4.0 * s).round() as i32;
-    let _ = is_glass;
     let sub_x = if rc.right + gap + sw <= work_r {
         rc.right + gap
     } else {

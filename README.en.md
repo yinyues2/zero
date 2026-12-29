@@ -4,7 +4,7 @@
 
 **Ultra-Fast Native Borderless Image Viewer for Windows 11**
 
-[![Release](https://img.shields.io/badge/Release-v1.1.0-eb457d?style=flat-square)](https://github.com/yinyues2/zero/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v1.2.0-eb457d?style=flat-square)](https://github.com/yinyues2/zero/releases/latest)
 [![Platform](https://img.shields.io/badge/Windows%2011-x64-0078d4?style=flat-square&logo=windows11&logoColor=white)](https://github.com/yinyues2/zero/releases/latest)
 [![Built with Rust](https://img.shields.io/badge/Rust-Direct3D%2011%20%2B%20DComp-dea584?style=flat-square&logo=rust&logoColor=white)](./Cargo.toml)
 [![Formats](https://img.shields.io/badge/Formats-55%2B%20Native%20%2B%20Shell%20Thumbs-16a34a?style=flat-square)](#supported-formats-55-formats--explorer-thumbnails)
@@ -13,7 +13,7 @@
 
 [简体中文](./README.md) · **English**
 
-[⬇️ Download v1.1.0 Portable](https://github.com/yinyues2/zero/releases/latest) · [✨ Screenshots](#screenshots) · [🌐 Languages](#7-languages-with-os-auto-detection) · [⌨️ Controls](#default-mouse--keyboard-controls) · [🛠️ Build from Source](#build-from-source)
+[⬇️ Download v1.2.0 Portable](https://github.com/yinyues2/zero/releases/latest) · [✨ Screenshots](#screenshots) · [🌐 Languages](#7-languages-with-os-auto-detection) · [⌨️ Controls](#default-mouse--keyboard-controls) · [🛠️ Build from Source](#build-from-source)
 
 <br/>
 
@@ -55,6 +55,23 @@ Two crafted visual themes with automatic BT.709 luminance polarity adaptation an
     <td width="50%" align="center">
       <img src="./docs/screenshots/hero_liquidglass_en.png" alt="Liquid Glass welcome page" width="100%" />
       <br/><sub><strong>Liquid Glass</strong>: 16 real-time HLSL shader wallpapers + optical refractive glass (Refract / Disperse / Frost / Tint sliders)</sub>
+    </td>
+  </tr>
+</table>
+
+### Interactive "Set as Desktop Wallpaper": Aspect-Locked Custom Framing
+
+Right-click any image and choose **"Set as Wallpaper..."** to lock to your display's aspect ratio (or `16:9` / `16:10` / `21:9` / `4:3` / `9:16`), drag to pan, drag any corner/edge or scroll to resize, inspect live source-crop & output pixel dimensions, and apply losslessly via Windows 11's native `IDesktopWallpaper` API to one or all monitors:
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="./docs/screenshots/wallpaper_crop_en.png" alt="Interactive Set as Desktop Wallpaper framing dialog in Liquid Glass" width="100%" />
+      <br/><sub><strong>Liquid Glass · English</strong>: Aspect-locked framing, live crop/output readout, multi-monitor & native SVG rasterization</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="./docs/screenshots/wallpaper_crop_zh.png" alt="Interactive Set as Desktop Wallpaper framing dialog in Light Card" width="100%" />
+      <br/><sub><strong>Light Card · 简体中文</strong>: Live Apply preview, Reset Fill, Center, and full 7-language localization</sub>
     </td>
   </tr>
 </table>
@@ -128,6 +145,9 @@ On first launch, Zero automatically detects your Windows UI language (`GetUserDe
 ## Highlights
 
 - **Borderless macOS-Style Uncropped Thumbnail Dock**: Hover the bottom edge to reveal the compact control capsule with an uncropped, borderless thumbnail Dock right above it. Features smooth cosine-bell magnification, **scroll-wheel / trackpad photo switching right over the Dock** backed by a latest-wins async decoder, zero edge slicing, and automatic split layout alongside the `F6` File List and `Tab` HUD.
+- **Auto-Fill Fullscreen Cover & Image-Anchored Menus**: Entering fullscreen automatically fills BOTH monitor width and height edge-to-edge (zero black bars) for effortless wallpaper presentation, while top/bottom bars, Dock, and file list track the actual visible image rectangle whenever you zoom out.
+- **Bulletproof Always-on-Top**: Pinning (`Ctrl+T`) lets Zero float smoothly over the Windows 11 taskbar without taskbar flicker, never leaks `WS_EX_TOPMOST` to other apps or modal dialogs, and self-recovers cleanly after Windows "Show Desktop" (`Win+D` / bottom-right corner).
+- **Interactive Set as Wallpaper**: Right-click any image → **Set as Wallpaper...** for aspect-locked pan/resize framing with Lanczos3 lossless PNG export and per-monitor / all-monitor `IDesktopWallpaper` application.
 - **Stable Window Size on Image Switch**: Switching photos or rotating keeps your window geometry and overlay positions steady for rapid clicking (press `0` to refit, or toggle in `F5 → Browse`).
 - **Context-Aware Corners & Edge Snapping**: `10px` antialiased rounded corners on the welcome card, sharp `0px` corners when viewing images; `8px` magnetic screen-edge snapping while dragging (hold `Shift` to bypass); unrestricted top-edge zooming for ultra-long strips (e.g. `960×9600`).
 - **Single-Window Embedded Settings & Portable Config Migration**: Clean `860×620` 5-tab settings panel with one-click `zero.toml` Export/Import (plus CLI `--export-config` / `--import-config`).
@@ -148,7 +168,7 @@ On first launch, Zero automatically detects your Windows UI language (`GetUserDe
 
 ## Quick Start
 
-1. Download `Zero-v1.1.0-win11-x64.zip` from [GitHub Releases](https://github.com/yinyues2/zero/releases/latest) (portable, no installer, no background service).
+1. Download `Zero-v1.2.0-win11-x64.zip` from [GitHub Releases](https://github.com/yinyues2/zero/releases/latest) (portable, no installer, no background service).
 2. Extract anywhere and launch `Zero.exe`, or drag & drop any image, folder, or `.cbz`/`.zip` archive onto the window.
 3. Press `F5 → System` to toggle **"Open with Zero"** in Explorer's context menu, Windows Default App registration, or missing-format Explorer thumbnails (`HKCU`-only, no admin required, cleanly removed when turned off).
 
@@ -165,11 +185,11 @@ Every mouse button and hotkey is customizable via dropdowns in **`F5 → Control
 | **Side Button Up / Down** | Next / Previous image (swappable in Settings) |
 | **Left Hold + Drag** | Smooth borderless window drag (`8px` snap, `Shift` bypass) or pan when zoomed past screen |
 | **Left Click** | Dismiss open overlay / file list; otherwise unassigned (customizable) |
-| **Left Double-Click** | Toggle Fullscreen |
-| **Right Click** | Context Menu (rebindable or disableable) |
+| **Left Double-Click** | Toggle Fullscreen (auto-fill cover, image-anchored menus) |
+| **Right Click** | Context Menu (incl. Set as Wallpaper, Always on Top, Copy, View, Settings; rebindable) |
 | **`F5` / `F6` / `Ctrl+F1`** | Settings / File List / Image Properties |
 | **`F2` / `F3` / `F4`** | Open Folder / Open Image / Close Image |
-| **`1` / `2` / `3` / `4` / `0` / `6`** | 50% / Actual Size (100%) / 150% / 200% / Fit to Screen / Maximize |
+| **`1` / `2` / `3` / `4` / `0`** | 50% / Actual Size (100%) / 150% / 200% / Fit to Screen |
 | **`R` / `L` / `H` / `V`** | Rotate 90° CW / CCW / Flip Horizontal / Flip Vertical (view-only) |
 | **`Tab`** | Toggle top-left grouped Image Info HUD |
 | **`Space` / `,` / `.`** | Play/Pause / Previous Frame / Next Frame (animated images) |

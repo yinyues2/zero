@@ -10,6 +10,7 @@ mod popup_menu;
 mod prefs_window;
 mod renderer;
 mod typography;
+mod wallpaper;
 mod window;
 
 use std::path::PathBuf;

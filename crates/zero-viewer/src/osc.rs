@@ -32,7 +32,6 @@ pub enum OscHit {
     BtnMainMenu,
     BtnPin,
     BtnMinimize,
-    BtnMaximize,
     BtnFullscreen,
     BtnClose,
     ScrubBar(f32),
@@ -79,7 +78,6 @@ pub struct OscViewData<'a> {
     pub playlist_anim: f32,
     pub osd_anim: f32,
     pub is_fullscreen: bool,
-    pub is_maximized: bool,
     pub always_on_top: bool,
     pub show_osd: bool,
     pub is_animated: bool,
@@ -364,7 +362,7 @@ impl OscLayout {
                     top_btns.push((hit, Rect4 { l: rx, t: tr.t, r: rx + btn_w, b: tr.b }));
                 }
             } else {
-                // Tier 2 (Medium: 330..520dp -> 3 buttons) & Tier 3 (Full: >=520dp or Welcome -> 5 buttons)
+                // Tier 2 (Medium: 330..520dp -> 3 buttons) & Tier 3 (Full: >=520dp or Welcome -> 4 buttons)
                 let tier3 = !data.has_image || (dw >= 520.0 && dh >= 195.0);
                 let inset = if tier3 { (14.0 * s).round() } else { (11.0 * s).round() };
                 let top_h = if tier3 { (36.0 * s).round() } else { (34.0 * s).round() };
@@ -374,12 +372,11 @@ impl OscLayout {
                     &[
                         OscHit::BtnClose,
                         OscHit::BtnFullscreen,
-                        OscHit::BtnMaximize,
                         OscHit::BtnMinimize,
                         OscHit::BtnPin,
                     ]
                 } else {
-                    &[OscHit::BtnClose, OscHit::BtnFullscreen, OscHit::BtnMaximize]
+                    &[OscHit::BtnClose, OscHit::BtnFullscreen, OscHit::BtnPin]
                 };
                 let rw = btn_w * (btn_list.len() as f32) + pad_x * 2.0;
                 let tr = Rect4 {
@@ -1493,6 +1490,7 @@ unsafe fn draw_line_s(
     rt.DrawLine(p0, p1, br, w, None);
 }
 
+#[allow(dead_code)]
 unsafe fn draw_rect_s(
     rt: &ID2D1RenderTarget,
     r: &D2D_RECT_F,
@@ -1845,7 +1843,6 @@ pub unsafe fn draw_osc_with_layout(
             let danger = hit == OscHit::BtnClose;
             let active = match hit {
                 OscHit::BtnPin => data.always_on_top,
-                OscHit::BtnMaximize => data.is_maximized,
                 OscHit::BtnFullscreen => data.is_fullscreen,
                 _ => false,
             };
@@ -1904,26 +1901,6 @@ pub unsafe fn draw_osc_with_layout(
                     draw_line_s(rt, pt(cx - k, cy + k), pt(cx - k, cy + k - arm), fbr, icon_sh, 1.3 * s, s);
                     draw_line_s(rt, pt(cx + k, cy + k), pt(cx + k - arm, cy + k), fbr, icon_sh, 1.3 * s, s);
                     draw_line_s(rt, pt(cx + k, cy + k), pt(cx + k, cy + k - arm), fbr, icon_sh, 1.3 * s, s);
-                }
-                OscHit::BtnMaximize => {
-                    let mbr = if data.is_maximized { a_ref } else { t_ref };
-                    if data.is_maximized {
-                        let q = 3.6 * s;
-                        let off = 2.0 * s;
-                        draw_rect_s(
-                            rt,
-                            &rect(cx - q - off * 0.5, cy - q + off * 0.5, cx + q - off * 0.5, cy + q + off * 0.5),
-                            mbr,
-                            icon_sh,
-                            1.3 * s,
-                            s,
-                        );
-                        draw_line_s(rt, pt(cx - q + off * 0.5, cy - q - off * 0.5), pt(cx + q + off * 0.5, cy - q - off * 0.5), mbr, icon_sh, 1.3 * s, s);
-                        draw_line_s(rt, pt(cx + q + off * 0.5, cy - q - off * 0.5), pt(cx + q + off * 0.5, cy + q - off * 0.5), mbr, icon_sh, 1.3 * s, s);
-                    } else {
-                        let q = 4.2 * s;
-                        draw_rect_s(rt, &rect(cx - q, cy - q, cx + q, cy + q), mbr, icon_sh, 1.3 * s, s);
-                    }
                 }
                 OscHit::BtnMinimize => {
                     draw_line_s(rt, pt(cx - 4.6 * s, cy), pt(cx + 4.6 * s, cy), t_ref, icon_sh, 1.45 * s, s);
@@ -2490,7 +2467,6 @@ mod tests {
                 playlist_anim: 1.0,
                 osd_anim: 1.0,
                 is_fullscreen: false,
-                is_maximized: false,
                 always_on_top: false,
                 show_osd: true,
                 is_animated: false,
@@ -2619,7 +2595,6 @@ mod tests {
                                 playlist_anim: if pl_open { 1.0 } else { 0.0 },
                                 osd_anim: 0.0,
                                 is_fullscreen: false,
-                                is_maximized: false,
                                 always_on_top: false,
                                 show_osd: false,
                                 is_animated: false,

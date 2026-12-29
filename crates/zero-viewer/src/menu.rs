@@ -12,6 +12,7 @@ pub const CMD_OPEN_FOLDER: u32 = 1002;
 pub const CMD_REOPEN_CURRENT: u32 = 1003;
 pub const CMD_CLOSE_MEDIA: u32 = 1004;
 pub const CMD_COPY_IMAGE: u32 = 1005;
+pub const CMD_SET_WALLPAPER: u32 = 1006;
 pub const CMD_REVEAL_EXPLORER: u32 = 1007;
 
 pub const CMD_PREV_IMAGE: u32 = 1010;
@@ -41,7 +42,6 @@ pub const CMD_SCALE_50: u32 = 1051;
 pub const CMD_SCALE_100: u32 = 1052;
 pub const CMD_SCALE_200: u32 = 1054;
 pub const CMD_ZOOM_FIT: u32 = 1055;
-pub const CMD_TOGGLE_MAX: u32 = 1056;
 pub const CMD_CENTER_WIN: u32 = 1057;
 pub const CMD_FULLSCREEN: u32 = 1058;
 
@@ -238,7 +238,6 @@ pub fn show_context_menu(
 
             let window_items = vec![
                 MenuEntry::check(CMD_FULLSCREEN, t.menu_fullscreen, "Enter", st.is_fullscreen),
-                MenuEntry::item(CMD_TOGGLE_MAX, t.menu_maximize, "6"),
                 MenuEntry::item(CMD_CENTER_WIN, t.menu_center_win, ""),
                 MenuEntry::item(CMD_MINIMIZE, t.menu_minimize, ""),
                 MenuEntry::Separator,
@@ -248,6 +247,7 @@ pub fn show_context_menu(
             vec![
                 MenuEntry::item(CMD_OPEN_FILE, t.menu_open_file, "F3"),
                 MenuEntry::item(CMD_COPY_IMAGE, t.menu_copy_image, "Ctrl+C"),
+                MenuEntry::item(CMD_SET_WALLPAPER, t.menu_set_wallpaper, ""),
                 MenuEntry::item(CMD_REVEAL_EXPLORER, t.menu_reveal_file, "Ctrl+E"),
                 MenuEntry::Separator,
                 MenuEntry::sub(t.menu_sub_browse, browse_items),

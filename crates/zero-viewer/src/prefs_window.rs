@@ -80,7 +80,6 @@ const MOUSE_ACTION_CHOICES: &[Action] = &[
     Action::None,
     Action::ContextMenu,
     Action::ToggleFullscreen,
-    Action::ToggleMaximize,
     Action::Exit,
     Action::CloseMedia,
     Action::ZoomIn,
@@ -119,6 +118,7 @@ const KEYBOARD_EDIT_ACTIONS: &[Action] = &[
     Action::OpenFolder,
     Action::CopyImage,
     Action::CopyPath,
+    Action::SetWallpaper,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1196,7 +1196,9 @@ impl EmbeddedPrefs {
                 } else {
                     self.draft.general.accent_hex.as_str()
                 };
-                if let Some(hex) = pick_accent_color_dialog(self.hwnd, cur) {
+                if let Some(hex) = crate::window::with_hwnd_topmost_suspended(self.hwnd, || {
+                    pick_accent_color_dialog(self.hwnd, cur)
+                }) {
                     self.draft.general.accent_hex = hex.clone();
                     live_preview = true;
                     self.status_note = format!("{}{hex}", loc.st_accent_custom);

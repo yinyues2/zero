@@ -12,7 +12,6 @@ pub enum Action {
     Exit,
     CloseMedia,
     ToggleFullscreen,
-    ToggleMaximize,
     ZoomIn,
     ZoomOut,
     ZoomResetFit,
@@ -44,6 +43,8 @@ pub enum Action {
     OpenFolder,
     ReopenCurrent,
     ContextMenu,
+    SetWallpaper,
+    #[serde(alias = "toggle_maximize")]
     None,
 }
 
@@ -424,7 +425,6 @@ impl Default for ZeroConfig {
         keyboard.insert("2".into(), Action::ZoomActual100);
         keyboard.insert("3".into(), Action::ZoomScale150);
         keyboard.insert("4".into(), Action::ZoomScale200);
-        keyboard.insert("6".into(), Action::ToggleMaximize);
         keyboard.insert("R".into(), Action::RotateCw);
         keyboard.insert("L".into(), Action::RotateCcw);
         keyboard.insert("H".into(), Action::FlipHorizontal);

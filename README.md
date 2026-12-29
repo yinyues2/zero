@@ -4,7 +4,7 @@
 
 **Windows 11 原生极速无边框图片查看器**
 
-[![Release](https://img.shields.io/badge/Release-v1.1.0-eb457d?style=flat-square)](https://github.com/yinyues2/zero/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v1.2.0-eb457d?style=flat-square)](https://github.com/yinyues2/zero/releases/latest)
 [![Platform](https://img.shields.io/badge/Windows%2011-x64-0078d4?style=flat-square&logo=windows11&logoColor=white)](https://github.com/yinyues2/zero/releases/latest)
 [![Built with Rust](https://img.shields.io/badge/Rust-Direct3D%2011%20%2B%20DComp-dea584?style=flat-square&logo=rust&logoColor=white)](./Cargo.toml)
 [![Formats](https://img.shields.io/badge/Formats-55%2B%20Native%20%2B%20Shell%20Thumbs-16a34a?style=flat-square)](#支持格式全景55-格式原片直出--资源管理器缩略图)
@@ -13,7 +13,7 @@
 
 **简体中文** · [English](./README.en.md)
 
-[⬇️ 下载 v1.1.0 便携绿色版](https://github.com/yinyues2/zero/releases/latest) · [✨ 界面预览](#界面预览) · [🌐 多语言支持](#7-国语言原生适配与实时热切换) · [⌨️ 键鼠操作](#默认键鼠操作) · [🛠️ 从源码构建](#从源码构建)
+[⬇️ 下载 v1.2.0 便携绿色版](https://github.com/yinyues2/zero/releases/latest) · [✨ 界面预览](#界面预览) · [🌐 多语言支持](#7-国语言原生适配与实时热切换) · [⌨️ 键鼠操作](#默认键鼠操作) · [🛠️ 从源码构建](#从源码构建)
 
 <br/>
 
@@ -55,6 +55,23 @@ Zero 专为追求**极致画质、瞬间启动、零干扰、零残留**的 Wind
     <td width="50%" align="center">
       <img src="./docs/screenshots/hero_liquidglass_zh.png" alt="液态玻璃主题欢迎页" width="100%" />
       <br/><sub><strong>液态玻璃</strong>：16 款原生 HLSL 实时动态壁纸 + 无雾光学折射玻璃（折射/色散/磨砂/浓度实时可调）</sub>
+    </td>
+  </tr>
+</table>
+
+### 交互式「设为桌面墙纸」：按屏幕比例自选构图位置与大小
+
+在任意图片上右键选择 **「设为墙纸...」**，即可按当前屏幕比例（或 `16:9` / `16:10` / `21:9` / `4:3` / `9:16`）自由拖动位置、拖拽八向手柄或滚轮无级调整取景大小，实时显示选区与输出分辨率，并通过 Windows 11 原生 `IDesktopWallpaper` 无损应用至指定或全部显示器：
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="./docs/screenshots/wallpaper_crop_zh.png" alt="设为桌面墙纸构图裁剪（清爽卡片 · 中文）" width="100%" />
+      <br/><sub><strong>清爽卡片 · 简体中文</strong>：比例锁定、实时选区/输出像素读数、一键居中与重置填满</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="./docs/screenshots/wallpaper_crop_en.png" alt="Set as Desktop Wallpaper interactive cropper (Liquid Glass · English)" width="100%" />
+      <br/><sub><strong>液态玻璃 · English</strong>：支持 SVG 矢量原生分辨率直出与多显示器独立设置</sub>
     </td>
   </tr>
 </table>
@@ -129,11 +146,14 @@ Zero 首次启动自动识别 Windows 系统显示语言（`GetUserDefaultUILang
 
 - **极致交互细节**
   - **底栏置底 + 无边框原比例 macOS Dock 缩略图栏**：打开图片默认 100% 纯净无遮挡；鼠标移至顶部仅唤出顶栏，移至底部显示紧凑控制胶囊，上方紧贴悬浮**无外框、无描边、不裁剪原比例**的 macOS Dock 缩略图栏（余弦钟形平滑放大、**悬停 Dock 滚动滚轮/横滑自动切换上下张照片**且后台异步无缝解码、首尾缩略图完整显示、边缘整卡缩放渐隐绝不半截裁切）。
+  - **全屏自动铺满（Cover 墙纸展示）+ 菜单随图定位**：进入全屏默认等比自动填满屏幕宽与高（无黑边），便于直接作为墙纸展示；全屏下缩放图片时，顶栏、底栏、Dock 与文件列表始终紧随当前图片位置，而非死板贴在屏幕四角。
+  - **真置顶体验（可覆盖任务栏 + 零串联 + 显示桌面自恢复）**：开启窗口置顶（`Ctrl+T`）后支持拖拽悬浮于 Windows 11 任务栏之上且不触发任务栏闪烁，绝不污染其他程序或系统对话框的 Z 序；点击右下角「显示桌面」或 `Win+D` 切回后自动保持置顶且画幅绝不畸变。
+  - **交互式「设为墙纸」构图裁剪**：右键图片一键呼出，支持按目标屏幕比例或常见宽高比自选裁切区域位置与大小，Lanczos3 高质量无损渲染并通过 `IDesktopWallpaper` 应用（支持单屏/多屏与实时预览）。
   - **切图默认锁定窗口大小**：通过底栏按钮、`F6` 文件列表、Dock、快捷键或鼠标侧键连续切图时保持窗口尺寸与菜单位置不变，方便连续操作（按 `0` 键重新适应原图比例，或在 `F5 → 浏览` 开关）。
   - **按场景圆角与磁吸贴边**：空白欢迎页采用 `10px` 抗锯齿圆角，打开图片自动切换 `0px` 纯直角；窗口拖拽支持 `8px` 屏幕边缘磁吸（按住 `Shift` 临时跳过）；超长图（如 `960×9600`）放大时顶边不裁切，自由拖拽浏览全图。
   - **单窗内嵌设置 & 一键配置迁移**：`F5` 设置与欢迎页统一为 `860×620` 单窗 5 页结构，支持记住窗口位置与 `zero.toml` 一键导出/导入（兼容命令行 `--export-config` / `--import-config`）。
 - **键鼠全自定义**
-  - 支持对左键单击/双击、右键单击、中键单击、滚轮上下、鼠标上下侧键（含侧键互换）及 21 项常用快捷键进行可视化下拉定制，右键单击单项即可快速清空/停用。
+  - 支持对左键单击/双击、右键单击、中键单击、滚轮上下、鼠标上下侧键（含侧键互换）及常用快捷键进行可视化下拉定制，右键单击单项即可快速清空/停用。
 
 <p align="center">
   <img src="./docs/screenshots/settings_controls_zh.png" alt="F5 键鼠可视化下拉定制界面" width="76%" />
@@ -155,7 +175,7 @@ Zero 首次启动自动识别 Windows 系统显示语言（`GetUserDefaultUILang
 
 ## 快速上手
 
-1. 前往 [GitHub Releases](https://github.com/yinyues2/zero/releases/latest) 下载 `Zero-v1.1.0-win11-x64.zip`（便携绿色版，解压即用，不写后台服务）。
+1. 前往 [GitHub Releases](https://github.com/yinyues2/zero/releases/latest) 下载 `Zero-v1.2.0-win11-x64.zip`（便携绿色版，解压即用，不写后台服务）。
 2. 双击运行 `Zero.exe`，或直接将图片、文件夹、`.cbz`/`.zip` 拖入窗口即可查看。
 3. 如需开启右键菜单「在 Zero 中打开」、设为 Windows 默认看图程序或补全资源管理器缺失格式缩略图，按 `F5` 打开「设置 → 关联」一键开关（仅当前用户 `HKCU`，无需管理员权限，关闭即零残留清理）。
 
@@ -172,11 +192,11 @@ Zero 首次启动自动识别 Windows 系统显示语言（`GetUserDefaultUILang
 | **鼠标上侧键 / 下侧键** | 下一张 / 上一张（支持一键互换或改绑） |
 | **左键按住拖动** | 窗口模式零顿挫拖动（`8px` 磁吸，`Shift` 跳过）；全屏/超屏内平移 |
 | **左键单击** | 自动收起已打开的浮层/文件列表，否则默认留空（可自定义） |
-| **左键双击** | 全屏 / 退出全屏 |
-| **右键单击** | 打开右键菜单（可改绑或停用） |
+| **左键双击** | 全屏 / 退出全屏（自动铺满屏幕，菜单随图定位） |
+| **右键单击** | 打开右键菜单（含「设为墙纸...」、置顶、复制、视图、设置等；可改绑或停用） |
 | **`F5` / `F6` / `Ctrl+F1`** | 设置 / 文件列表 / 图片属性 |
 | **`F2` / `F3` / `F4`** | 打开文件夹 / 打开图片 / 关闭图片 |
-| **`1` / `2` / `3` / `4` / `0` / `6`** | 50% / 原分辨率 / 150% / 200% / 适应屏幕 / 最大化 |
+| **`1` / `2` / `3` / `4` / `0`** | 50% / 原分辨率 / 150% / 200% / 适应屏幕 |
 | **`R` / `L` / `H` / `V`** | 顺时针 / 逆时针旋转 90° / 水平翻转 / 垂直翻转（纯视图只读不改原图） |
 | **`Tab`** | 显隐左上角分组图片信息浮层（HUD） |
 | **`Space` / `,` / `.`** | 动图播放暂停 / 上一帧 / 下一帧（仅动图生效） |

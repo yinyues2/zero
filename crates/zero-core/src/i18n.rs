@@ -256,7 +256,7 @@ pub struct Strings {
     pub menu_bg_black: &'static str,
     pub menu_bg_white: &'static str,
     pub menu_fullscreen: &'static str,
-    pub menu_maximize: &'static str,
+    pub menu_set_wallpaper: &'static str,
     pub menu_center_win: &'static str,
     pub menu_minimize: &'static str,
     pub menu_always_on_top: &'static str,
@@ -413,6 +413,22 @@ pub struct Strings {
     pub shell_app_desc: &'static str,
     pub shell_file_type: &'static str,
 
+    // Wallpaper Framing Dialog
+    pub wp_title: &'static str,
+    pub wp_lbl_screen: &'static str,
+    pub wp_all_screens: &'static str,
+    pub wp_primary: &'static str,
+    pub wp_lbl_ratio: &'static str,
+    pub wp_ratio_screen: &'static str,
+    pub wp_btn_reset: &'static str,
+    pub wp_btn_center: &'static str,
+    pub wp_btn_set: &'static str,
+    pub wp_hint: &'static str,
+    pub wp_crop_prefix: &'static str,
+    pub wp_output_prefix: &'static str,
+    pub wp_status_ok: &'static str,
+    pub wp_status_err: &'static str,
+
     // Preset Names
     pub card_bg_names: [&'static str; 6],
     pub accent_names: [&'static str; 8],
@@ -437,7 +453,6 @@ pub fn action_display(action: Action, lang: UiLang) -> &'static str {
             Action::Exit => "退出",
             Action::CloseMedia => "关闭图片",
             Action::ToggleFullscreen => "全屏",
-            Action::ToggleMaximize => "最大化",
             Action::ZoomIn => "放大",
             Action::ZoomOut => "缩小",
             Action::ZoomResetFit => "适应屏幕",
@@ -469,13 +484,13 @@ pub fn action_display(action: Action, lang: UiLang) -> &'static str {
             Action::OpenFolder => "打开文件夹",
             Action::ReopenCurrent => "重新加载",
             Action::ContextMenu => "右键菜单",
+            Action::SetWallpaper => "设为墙纸",
             Action::None => "无动作",
         },
         UiLang::En => match action {
             Action::Exit => "Exit",
             Action::CloseMedia => "Close Image",
             Action::ToggleFullscreen => "Fullscreen",
-            Action::ToggleMaximize => "Maximize",
             Action::ZoomIn => "Zoom In",
             Action::ZoomOut => "Zoom Out",
             Action::ZoomResetFit => "Fit to Screen",
@@ -507,13 +522,13 @@ pub fn action_display(action: Action, lang: UiLang) -> &'static str {
             Action::OpenFolder => "Open Folder",
             Action::ReopenCurrent => "Reload",
             Action::ContextMenu => "Context Menu",
+            Action::SetWallpaper => "Set Wallpaper",
             Action::None => "None",
         },
         UiLang::Ja => match action {
             Action::Exit => "終了",
             Action::CloseMedia => "画像を閉じる",
             Action::ToggleFullscreen => "全画面",
-            Action::ToggleMaximize => "最大化",
             Action::ZoomIn => "拡大",
             Action::ZoomOut => "縮小",
             Action::ZoomResetFit => "画面に合わせる",
@@ -545,13 +560,13 @@ pub fn action_display(action: Action, lang: UiLang) -> &'static str {
             Action::OpenFolder => "フォルダを開く",
             Action::ReopenCurrent => "再読み込み",
             Action::ContextMenu => "メニュー",
+            Action::SetWallpaper => "壁紙に設定",
             Action::None => "なし",
         },
         UiLang::Ko => match action {
             Action::Exit => "종료",
             Action::CloseMedia => "이미지 닫기",
             Action::ToggleFullscreen => "전체 화면",
-            Action::ToggleMaximize => "최대화",
             Action::ZoomIn => "확대",
             Action::ZoomOut => "축소",
             Action::ZoomResetFit => "화면에 맞춤",
@@ -583,13 +598,13 @@ pub fn action_display(action: Action, lang: UiLang) -> &'static str {
             Action::OpenFolder => "폴더 열기",
             Action::ReopenCurrent => "다시 불러오기",
             Action::ContextMenu => "컨텍스트 메뉴",
+            Action::SetWallpaper => "배경화면 설정",
             Action::None => "없음",
         },
         UiLang::Es => match action {
             Action::Exit => "Salir",
             Action::CloseMedia => "Cerrar imagen",
             Action::ToggleFullscreen => "Pantalla completa",
-            Action::ToggleMaximize => "Maximizar",
             Action::ZoomIn => "Acercar",
             Action::ZoomOut => "Alejar",
             Action::ZoomResetFit => "Ajustar",
@@ -621,13 +636,13 @@ pub fn action_display(action: Action, lang: UiLang) -> &'static str {
             Action::OpenFolder => "Abrir carpeta",
             Action::ReopenCurrent => "Recargar",
             Action::ContextMenu => "Menú contextual",
+            Action::SetWallpaper => "Establecer fondo",
             Action::None => "Ninguno",
         },
         UiLang::Fr => match action {
             Action::Exit => "Quitter",
             Action::CloseMedia => "Fermer l'image",
             Action::ToggleFullscreen => "Plein écran",
-            Action::ToggleMaximize => "Agrandir",
             Action::ZoomIn => "Zoom avant",
             Action::ZoomOut => "Zoom arrière",
             Action::ZoomResetFit => "Ajuster",
@@ -659,13 +674,13 @@ pub fn action_display(action: Action, lang: UiLang) -> &'static str {
             Action::OpenFolder => "Ouvrir dossier",
             Action::ReopenCurrent => "Recharger",
             Action::ContextMenu => "Menu contextuel",
+            Action::SetWallpaper => "Fond d'écran",
             Action::None => "Aucun",
         },
         UiLang::Ru => match action {
             Action::Exit => "Выход",
             Action::CloseMedia => "Закрыть фото",
             Action::ToggleFullscreen => "Полный экран",
-            Action::ToggleMaximize => "Развернуть",
             Action::ZoomIn => "Увеличить",
             Action::ZoomOut => "Уменьшить",
             Action::ZoomResetFit => "По экрану",
@@ -697,6 +712,7 @@ pub fn action_display(action: Action, lang: UiLang) -> &'static str {
             Action::OpenFolder => "Открыть папку",
             Action::ReopenCurrent => "Обновить",
             Action::ContextMenu => "Меню ПКМ",
+            Action::SetWallpaper => "Сделать обоями",
             Action::None => "Нет",
         },
     }
@@ -780,7 +796,7 @@ static STR_ZH_CN: Strings = Strings {
     menu_bg_black: "纯黑底",
     menu_bg_white: "纯白底",
     menu_fullscreen: "全屏",
-    menu_maximize: "最大化",
+    menu_set_wallpaper: "设为墙纸...",
     menu_center_win: "窗口居中",
     menu_minimize: "最小化",
     menu_always_on_top: "窗口置顶",
@@ -937,6 +953,21 @@ static STR_ZH_CN: Strings = Strings {
     shell_app_desc: "Zero (零) — 极速无边框图片查看器",
     shell_file_type: "Zero (零) 图片",
 
+    wp_title: "设为桌面墙纸",
+    wp_lbl_screen: "目标屏幕",
+    wp_all_screens: "全部屏幕",
+    wp_primary: "主屏",
+    wp_lbl_ratio: "画面比例",
+    wp_ratio_screen: "屏幕比例",
+    wp_btn_reset: "重置填满",
+    wp_btn_center: "居中",
+    wp_btn_set: "设为墙纸",
+    wp_hint: "拖动选框调整位置 · 拖拽四角或滚轮调整大小 · 双击重置",
+    wp_crop_prefix: "选区",
+    wp_output_prefix: "输出",
+    wp_status_ok: "已成功设为桌面墙纸",
+    wp_status_err: "设置墙纸失败",
+
     card_bg_names: ["粉霞", "冰川", "暖砂", "薄荷", "暮紫", "曜石"],
     accent_names: ["胭脂粉", "科技蓝", "靛青紫", "松石绿", "琥珀橙", "珊瑚红", "青柠翠", "石板灰"],
     dyn_wp_names: [
@@ -1025,7 +1056,7 @@ static STR_EN: Strings = Strings {
     menu_bg_black: "Pure Black",
     menu_bg_white: "Pure White",
     menu_fullscreen: "Fullscreen",
-    menu_maximize: "Maximize",
+    menu_set_wallpaper: "Set as Wallpaper...",
     menu_center_win: "Center Window",
     menu_minimize: "Minimize",
     menu_always_on_top: "Always on Top",
@@ -1182,6 +1213,21 @@ static STR_EN: Strings = Strings {
     shell_app_desc: "Zero — Ultra-Fast Borderless Image Viewer",
     shell_file_type: "Zero Image",
 
+    wp_title: "Set as Desktop Wallpaper",
+    wp_lbl_screen: "Display",
+    wp_all_screens: "All Displays",
+    wp_primary: "Primary",
+    wp_lbl_ratio: "Aspect",
+    wp_ratio_screen: "Screen",
+    wp_btn_reset: "Reset Fill",
+    wp_btn_center: "Center",
+    wp_btn_set: "Set Wallpaper",
+    wp_hint: "Drag box to pan · Drag corners or scroll wheel to resize · Double-click to reset",
+    wp_crop_prefix: "Crop",
+    wp_output_prefix: "Output",
+    wp_status_ok: "Desktop wallpaper updated",
+    wp_status_err: "Failed to set wallpaper",
+
     card_bg_names: ["Dawn", "Glacier", "Sand", "Mint", "Iris", "Obsidian"],
     accent_names: ["Rose", "Tech Blue", "Indigo", "Teal", "Amber", "Coral", "Emerald", "Slate"],
     dyn_wp_names: [
@@ -1270,7 +1316,7 @@ static STR_JA: Strings = Strings {
     menu_bg_black: "黒背景",
     menu_bg_white: "白背景",
     menu_fullscreen: "全画面",
-    menu_maximize: "最大化",
+    menu_set_wallpaper: "壁紙に設定...",
     menu_center_win: "中央に配置",
     menu_minimize: "最小化",
     menu_always_on_top: "常に最前面",
@@ -1427,6 +1473,21 @@ static STR_JA: Strings = Strings {
     shell_app_desc: "Zero — 超高速フレームレス画像ビューアー",
     shell_file_type: "Zero 画像",
 
+    wp_title: "デスクトップ壁紙に設定",
+    wp_lbl_screen: "ディスプレイ",
+    wp_all_screens: "すべて",
+    wp_primary: "メイン",
+    wp_lbl_ratio: "比率",
+    wp_ratio_screen: "画面比率",
+    wp_btn_reset: "リセット",
+    wp_btn_center: "中央揃え",
+    wp_btn_set: "壁紙に設定",
+    wp_hint: "枠をドラッグして移動 · 角やホイールでサイズ調整 · ダブルクリックでリセット",
+    wp_crop_prefix: "範囲",
+    wp_output_prefix: "出力",
+    wp_status_ok: "デスクトップ壁紙を設定しました",
+    wp_status_err: "壁紙の設定に失敗しました",
+
     card_bg_names: ["朝霞", "氷河", "暖砂", "ミント", "夕紫", "黒曜"],
     accent_names: ["ローズ", "ブルー", "インディゴ", "ティール", "アンバー", "コーラル", "エメラルド", "スレート"],
     dyn_wp_names: [
@@ -1515,7 +1576,7 @@ static STR_KO: Strings = Strings {
     menu_bg_black: "검정 배경",
     menu_bg_white: "흰색 배경",
     menu_fullscreen: "전체 화면",
-    menu_maximize: "최대화",
+    menu_set_wallpaper: "배경화면으로 설정...",
     menu_center_win: "창 가운데로",
     menu_minimize: "최소화",
     menu_always_on_top: "항상 위",
@@ -1672,6 +1733,21 @@ static STR_KO: Strings = Strings {
     shell_app_desc: "Zero — 초고속 테두리 없는 이미지 뷰어",
     shell_file_type: "Zero 이미지",
 
+    wp_title: "바탕 화면 배경으로 설정",
+    wp_lbl_screen: "디스플레이",
+    wp_all_screens: "모든 화면",
+    wp_primary: "주 모니터",
+    wp_lbl_ratio: "화면 비율",
+    wp_ratio_screen: "화면 맞춤",
+    wp_btn_reset: "초기화",
+    wp_btn_center: "가운데",
+    wp_btn_set: "배경 설정",
+    wp_hint: "영역 드래그로 이동 · 모서리 드래그/휠로 크기 조절 · 더블클릭 초기화",
+    wp_crop_prefix: "선택",
+    wp_output_prefix: "출력",
+    wp_status_ok: "바탕 화면 배경을 적용했습니다",
+    wp_status_err: "배경화면 설정 실패",
+
     card_bg_names: ["여명", "빙하", "샌드", "민트", "보라", "흑요석"],
     accent_names: ["로즈", "블루", "인디고", "틸", "앰버", "코랄", "에메랄드", "슬레이트"],
     dyn_wp_names: [
@@ -1760,7 +1836,7 @@ static STR_ES: Strings = Strings {
     menu_bg_black: "Negro puro",
     menu_bg_white: "Blanco puro",
     menu_fullscreen: "Pantalla completa",
-    menu_maximize: "Maximizar",
+    menu_set_wallpaper: "Establecer como fondo...",
     menu_center_win: "Centrar ventana",
     menu_minimize: "Minimizar",
     menu_always_on_top: "Siempre visible",
@@ -1917,6 +1993,21 @@ static STR_ES: Strings = Strings {
     shell_app_desc: "Zero — Visor de imágenes sin bordes ultrarrápido",
     shell_file_type: "Imagen Zero",
 
+    wp_title: "Establecer fondo de escritorio",
+    wp_lbl_screen: "Pantalla",
+    wp_all_screens: "Todas",
+    wp_primary: "Principal",
+    wp_lbl_ratio: "Proporción",
+    wp_ratio_screen: "Pantalla",
+    wp_btn_reset: "Restablecer",
+    wp_btn_center: "Centrar",
+    wp_btn_set: "Establecer",
+    wp_hint: "Arrastra para mover · Esquinas o rueda para escalar · Doble clic para restablecer",
+    wp_crop_prefix: "Recorte",
+    wp_output_prefix: "Salida",
+    wp_status_ok: "Fondo de escritorio aplicado",
+    wp_status_err: "Error al aplicar el fondo",
+
     card_bg_names: ["Alba", "Glaciar", "Arena", "Menta", "Iris", "Obsid."],
     accent_names: ["Rosa", "Azul", "Índigo", "Turquesa", "Ámbar", "Coral", "Esmeralda", "Pizarra"],
     dyn_wp_names: [
@@ -2005,7 +2096,7 @@ static STR_FR: Strings = Strings {
     menu_bg_black: "Noir pur",
     menu_bg_white: "Blanc pur",
     menu_fullscreen: "Plein écran",
-    menu_maximize: "Agrandir",
+    menu_set_wallpaper: "Définir comme fond d'écran...",
     menu_center_win: "Centrer la fenêtre",
     menu_minimize: "Réduire",
     menu_always_on_top: "Toujours au premier plan",
@@ -2162,6 +2253,21 @@ static STR_FR: Strings = Strings {
     shell_app_desc: "Zero — Visionneuse d'images sans bordure ultra-rapide",
     shell_file_type: "Image Zero",
 
+    wp_title: "Définir le fond d'écran",
+    wp_lbl_screen: "Écran",
+    wp_all_screens: "Tous",
+    wp_primary: "Principal",
+    wp_lbl_ratio: "Format",
+    wp_ratio_screen: "Écran",
+    wp_btn_reset: "Réinitialiser",
+    wp_btn_center: "Centrer",
+    wp_btn_set: "Appliquer fond",
+    wp_hint: "Glisser pour déplacer · Coins ou molette pour redimensionner · Double-clic pour réinitialiser",
+    wp_crop_prefix: "Zone",
+    wp_output_prefix: "Sortie",
+    wp_status_ok: "Fond d'écran appliqué",
+    wp_status_err: "Échec de l'application du fond",
+
     card_bg_names: ["Aube", "Glacier", "Sable", "Menthe", "Iris", "Obsid."],
     accent_names: ["Rose", "Bleu", "Indigo", "Sarcelle", "Ambre", "Corail", "Émeraude", "Ardoise"],
     dyn_wp_names: [
@@ -2250,7 +2356,7 @@ static STR_RU: Strings = Strings {
     menu_bg_black: "Чёрный фон",
     menu_bg_white: "Белый фон",
     menu_fullscreen: "Полный экран",
-    menu_maximize: "Развернуть",
+    menu_set_wallpaper: "Сделать обоями...",
     menu_center_win: "По центру",
     menu_minimize: "Свернуть",
     menu_always_on_top: "Поверх всех окон",
@@ -2407,6 +2513,21 @@ static STR_RU: Strings = Strings {
     shell_app_desc: "Zero — Сверхбыстрый просмотрщик изображений без рамок",
     shell_file_type: "Изображение Zero",
 
+    wp_title: "Установить обои рабочего стола",
+    wp_lbl_screen: "Экран",
+    wp_all_screens: "Все экраны",
+    wp_primary: "Основной",
+    wp_lbl_ratio: "Пропорции",
+    wp_ratio_screen: "Экран",
+    wp_btn_reset: "Сброс",
+    wp_btn_center: "По центру",
+    wp_btn_set: "Установить",
+    wp_hint: "Перетащите рамку · Углы или колесо для размера · Двойной клик — сброс",
+    wp_crop_prefix: "Область",
+    wp_output_prefix: "Вывод",
+    wp_status_ok: "Обои рабочего стола установлены",
+    wp_status_err: "Не удалось установить обои",
+
     card_bg_names: ["Заря", "Лёд", "Песок", "Мята", "Ирис", "Обсид."],
     accent_names: ["Роза", "Синий", "Индиго", "Бирюза", "Янтарь", "Коралл", "Изумруд", "Графит"],
     dyn_wp_names: [
@@ -2444,6 +2565,9 @@ mod tests {
             assert!(!s.app_title_blank.is_empty());
             assert!(!s.shell_ctx_verb.is_empty());
             assert!(!s.prefs_header.is_empty());
+            assert!(!s.menu_set_wallpaper.is_empty());
+            assert!(!s.wp_title.is_empty());
+            assert!(!s.wp_status_ok.is_empty());
             for t in s.tabs {
                 assert!(!t.is_empty());
             }
@@ -2457,6 +2581,7 @@ mod tests {
                 assert!(!n.is_empty());
             }
             assert!(!action_display(Action::ToggleFullscreen, lang).is_empty());
+            assert!(!action_display(Action::SetWallpaper, lang).is_empty());
             assert!(!action_display(Action::None, lang).is_empty());
         }
     }
@@ -2482,5 +2607,10 @@ mod tests {
         assert_eq!(LanguagePref::from_cli_str("fr"), Some(LanguagePref::Fr));
         assert_eq!(LanguagePref::from_cli_str("ru"), Some(LanguagePref::Ru));
         assert_eq!(LanguagePref::from_cli_str("auto"), Some(LanguagePref::Auto));
+
+        // Legacy configs containing removed "toggle_maximize" deserialize cleanly to Action::None
+        let legacy = "[keyboard]\n\"6\" = \"toggle_maximize\"\n";
+        let parsed: crate::config::ZeroConfig = toml::from_str(legacy).expect("legacy toml");
+        assert_eq!(parsed.keyboard.get("6").copied(), Some(Action::None));
     }
 }
