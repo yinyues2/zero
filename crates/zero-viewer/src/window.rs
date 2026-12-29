@@ -894,11 +894,11 @@ impl ViewerApp {
 
         let prefs_rc = self.prefs.as_ref().map(|p| {
             let pr = p.panel_rect();
-            let pad = (18.0 * self.dpi_scale()).ceil() as i32;
+            let pad = 1i32;
             let pl = (pr.left.floor() as i32 - pad).clamp(0, cw - 1);
             let pt = (pr.top.floor() as i32 - pad).clamp(0, ch - 1);
             let pr_i = (pr.right.ceil() as i32 + pad).clamp(pl + 1, cw);
-            let pb_i = (pr.bottom.ceil() as i32 + pad + 4).clamp(pt + 1, ch);
+            let pb_i = (pr.bottom.ceil() as i32 + pad).clamp(pt + 1, ch);
             [pl, pt, pr_i, pb_i]
         });
 
@@ -1116,7 +1116,7 @@ impl ViewerApp {
     }
 
     fn is_dynamic_wallpaper_live(&self) -> bool {
-        self.current_image.is_none()
+        (self.current_image.is_none() || self.prefs.is_some())
             && self.config.general.ui_theme == UiTheme::LiquidGlass
             && self.config.general.wallpaper_path.trim().is_empty()
     }
@@ -5584,6 +5584,12 @@ unsafe extern "system" fn wnd_proc(
                                     sr + applied_dx,
                                     sb + applied_dy,
                                 ]);
+                            }
+                            if app.prefs.is_some() {
+                                let vis = app.visible_client_rect();
+                                if let Some(ref mut p) = app.prefs {
+                                    p.set_anchor_rect(Some(vis));
+                                }
                             }
                             app.maybe_schedule_svg_reraster();
                             app.needs_redraw = true;

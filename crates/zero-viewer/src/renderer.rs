@@ -1067,6 +1067,16 @@ impl Renderer {
             }
         };
 
+        let prefs_panel = prefs.as_ref().map(|p| {
+            let pr = p.panel_rect();
+            [
+                pr.left,
+                pr.top,
+                (pr.right - pr.left).max(1.0),
+                (pr.bottom - pr.top).max(1.0),
+            ]
+        });
+
         if !has_image && !is_glass {
             // LightCard Blank Welcome / Embedded Prefs: feather-light direct studio / custom cover wallpaper
             self.glass.set_cached_scene_key(None);
@@ -1080,6 +1090,112 @@ impl Renderer {
                 style.wallpaper_path,
                 style.card_bg_preset,
             );
+        } else if has_image && prefs_panel.is_some() && !is_glass {
+            // LightCard Settings opened over an image: keep image behind while rendering the EXACT
+            // standalone Settings theme backdrop (studio preset or custom cover wallpaper) inside panel_rect!
+            self.glass.set_cached_scene_key(None);
+            self.render_into_rtv(
+                &rtv,
+                self.width,
+                self.height,
+                zoom,
+                pan_x,
+                pan_y,
+                bg_rgba_mode,
+                style.quad_center_override,
+                style.is_stage_mode,
+                style.is_zoom_animating,
+            );
+            let pr = prefs_panel.unwrap();
+            let panel_rad = (10.0 * dpr).round();
+            self.glass.render_tg_wallpaper_in_rect(
+                &self.device,
+                &self.context,
+                &rtv,
+                self.width,
+                self.height,
+                dpr,
+                style.wallpaper_path,
+                style.card_bg_preset,
+                Some(pr),
+                panel_rad,
+            );
+        } else if has_image && prefs_panel.is_some() && is_glass {
+            // LiquidGlass Settings opened over an image: render the EXACT LiquidGlass dynamic/custom
+            // wallpaper backdrop inside panel_rect (padded into scene mip pyramid to avoid any dark edge bleed),
+            // composite rounded panel over the opened image, then refract optical glass quads cleanly!
+            self.glass.ensure_targets(&self.device, self.width, self.height)?;
+            self.glass.set_cached_scene_key(None);
+            let pr = prefs_panel.unwrap();
+            let panel_rad = (10.0 * dpr).round();
+            let pad = (48.0 * dpr).ceil();
+            let pl = (pr[0] - pad).max(0.0);
+            let pt = (pr[1] - pad).max(0.0);
+            let pr_r = (pr[0] + pr[2] + pad).min(self.width as f32);
+            let pr_b = (pr[1] + pr[3] + pad).min(self.height as f32);
+            let padded = [pl, pt, (pr_r - pl).max(1.0), (pr_b - pt).max(1.0)];
+
+            if let Some(sc_rtv) = self.glass.scene_rtv().cloned() {
+                self.glass.render_glass_backdrop_in_rect(
+                    &self.device,
+                    &self.context,
+                    &sc_rtv,
+                    self.width,
+                    self.height,
+                    dpr,
+                    ambient_phase,
+                    style.dyn_wallpaper_id,
+                    style.wallpaper_path,
+                    Some(padded),
+                    Some(pr),
+                    0.0,
+                );
+            }
+            self.glass.generate_mips(&self.context);
+
+            self.render_into_rtv(
+                &rtv,
+                self.width,
+                self.height,
+                zoom,
+                pan_x,
+                pan_y,
+                bg_rgba_mode,
+                style.quad_center_override,
+                style.is_stage_mode,
+                style.is_zoom_animating,
+            );
+            self.glass.render_glass_backdrop_in_rect(
+                &self.device,
+                &self.context,
+                &rtv,
+                self.width,
+                self.height,
+                dpr,
+                ambient_phase,
+                style.dyn_wallpaper_id,
+                style.wallpaper_path,
+                Some(pr),
+                Some(pr),
+                panel_rad,
+            );
+            if let Some(ref sc) = self.swap_chain {
+                unsafe {
+                    if let Ok(bb) = sc.GetBuffer::<ID3D11Texture2D>(0) {
+                        if !glass_quads.is_empty() {
+                            self.glass.draw_glass_quads(
+                                &self.context,
+                                &bb,
+                                &rtv,
+                                self.width,
+                                self.height,
+                                dpr,
+                                &glass_quads,
+                            );
+                        }
+                    }
+                }
+            }
         } else if (!has_image && is_glass) || !glass_quads.is_empty() {
             // Frosted blur / optical Liquid Glass pass with stationary backdrop mip-pyramid caching!
             self.glass.ensure_targets(&self.device, self.width, self.height)?;
@@ -1632,7 +1748,8 @@ impl Renderer {
             let mut draw_content = |rt: &ID2D1RenderTarget| {
                 if let Some(ref mut p) = prefs {
                     if has_image {
-                        // Subtle dimmed backdrop scrim ONLY over the image bounds (never dimming transparent desktop margin!)
+                        // Subtle dimmed backdrop scrim ONLY outside panel_rect within image bounds
+                        // (so Settings panel keeps its exact standalone theme wallpaper & brightness!).
                         let [sl, st, sr, sb] = if style.is_stage_mode {
                             osc.map(|o| {
                                 [
@@ -1646,36 +1763,49 @@ impl Renderer {
                         } else {
                             [0.0, 0.0, vp_w, vp_h]
                         };
+                        let pr = p.panel_rect();
                         if sr > sl && sb > st {
                             if let Ok(scrim) = rt.CreateSolidColorBrush(
                                 &D2D1_COLOR_F { r: 0.03, g: 0.04, b: 0.07, a: 0.44 },
                                 None,
                             ) {
-                                if is_glass {
-                                    // Only dim outside panel_rect within image bounds so LiquidGlass blur behind the sheet stays luminous!
-                                    let pr = p.panel_rect();
-                                    let pr_l = pr.left.clamp(sl, sr);
-                                    let pr_t = pr.top.clamp(st, sb);
-                                    let pr_r = pr.right.clamp(sl, sr);
-                                    let pr_b = pr.bottom.clamp(st, sb);
-                                    let strips = [
-                                        D2D_RECT_F { left: sl, top: st, right: sr, bottom: pr_t },
-                                        D2D_RECT_F { left: sl, top: pr_b, right: sr, bottom: sb },
-                                        D2D_RECT_F { left: sl, top: pr_t, right: pr_l, bottom: pr_b },
-                                        D2D_RECT_F { left: pr_r, top: pr_t, right: sr, bottom: pr_b },
-                                    ];
-                                    for strip in &strips {
-                                        if strip.right > strip.left && strip.bottom > strip.top {
-                                            rt.FillRectangle(strip, &scrim);
-                                        }
+                                let pr_l = pr.left.clamp(sl, sr);
+                                let pr_t = pr.top.clamp(st, sb);
+                                let pr_r = pr.right.clamp(sl, sr);
+                                let pr_b = pr.bottom.clamp(st, sb);
+                                let strips = [
+                                    D2D_RECT_F { left: sl, top: st, right: sr, bottom: pr_t },
+                                    D2D_RECT_F { left: sl, top: pr_b, right: sr, bottom: sb },
+                                    D2D_RECT_F { left: sl, top: pr_t, right: pr_l, bottom: pr_b },
+                                    D2D_RECT_F { left: pr_r, top: pr_t, right: sr, bottom: pr_b },
+                                ];
+                                for strip in &strips {
+                                    if strip.right > strip.left && strip.bottom > strip.top {
+                                        rt.FillRectangle(strip, &scrim);
                                     }
-                                } else {
-                                    rt.FillRectangle(
-                                        &D2D_RECT_F { left: sl, top: st, right: sr, bottom: sb },
-                                        &scrim,
-                                    );
                                 }
                             }
+                        }
+                        // Crisp hairline border on the rounded floating Settings panel (zero outer drop shadow)
+                        let border_col = if style.backdrop_is_light {
+                            D2D1_COLOR_F { r: 0.06, g: 0.09, b: 0.16, a: 0.16 }
+                        } else {
+                            D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.22 }
+                        };
+                        if let Ok(bdr) = rt.CreateSolidColorBrush(&border_col, None) {
+                            let rad = (10.0 * s).round();
+                            let br = D2D_RECT_F {
+                                left: pr.left + 0.5,
+                                top: pr.top + 0.5,
+                                right: pr.right - 0.5,
+                                bottom: pr.bottom - 0.5,
+                            };
+                            rt.DrawRoundedRectangle(
+                                &D2D1_ROUNDED_RECT { rect: br, radiusX: rad, radiusY: rad },
+                                &bdr,
+                                1.0,
+                                None,
+                            );
                         }
                     }
                     if let Some(dw) = dwrite_ref {

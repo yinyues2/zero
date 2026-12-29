@@ -1,12 +1,12 @@
 # Zero（零）
 
 <p align="center">
-  <strong>Windows 11 原生极速无边框图片查看器（v1.0.9）</strong><br/>
+  <strong>Windows 11 原生极速无边框图片查看器（v1.0.10）</strong><br/>
   Rust + DirectComposition + Direct3D 11 · 55+ 格式原片直出 & 资源管理器缩略图全补全 · 零后台 · 零文件占用 · 无边框原比例 macOS Dock 缩略图栏 · 双主题液态玻璃光学引擎
 </p>
 
 <p align="center">
-  <a href="https://github.com/yinyues2/zero/releases/latest">⬇️ 下载 v1.0.9 便携版</a> ·
+  <a href="https://github.com/yinyues2/zero/releases/latest">⬇️ 下载 v1.0.10 便携版</a> ·
   <a href="./LICENSE">📄 MIT License</a>
 </p>
 
@@ -14,7 +14,7 @@
 
 ## 快速上手
 
-1. 前往 [Releases](https://github.com/yinyues2/zero/releases/latest) 下载 `Zero-v1.0.9-win11-x64.zip`（便携绿色版，无需安装，不写后台服务）。
+1. 前往 [Releases](https://github.com/yinyues2/zero/releases/latest) 下载 `Zero-v1.0.10-win11-x64.zip`（便携绿色版，无需安装，不写后台服务）。
 2. 解压至任意目录，直接运行 `Zero.exe` 或将图片拖入窗口即可查看。
 3. 如需接入右键菜单「在 Zero 中打开」、设为默认看图程序，或补全 Windows 资源管理器缺失格式缩略图，按 `F5` 打开内置「设置 → 关联」一键开关（仅当前用户 `HKCU`，无需管理员权限，关闭即零残留清理）。
 

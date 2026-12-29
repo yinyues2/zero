@@ -834,23 +834,97 @@ impl GlassPipeline {
         wallpaper_path: &str,
         card_bg_preset: u8,
     ) {
+        self.render_tg_wallpaper_in_rect(
+            device,
+            ctx,
+            rtv,
+            vp_w,
+            vp_h,
+            dpr,
+            wallpaper_path,
+            card_bg_preset,
+            None,
+            0.0,
+        );
+    }
+
+    /// Render `LightCard` theme backdrop either across the full viewport (`target_rect = None`)
+    /// or inside a rounded floating panel (`target_rect = Some([x, y, w, h])`, `corner_radius > 0`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_tg_wallpaper_in_rect(
+        &mut self,
+        device: &ID3D11Device,
+        ctx: &ID3D11DeviceContext,
+        rtv: &ID3D11RenderTargetView,
+        vp_w: u32,
+        vp_h: u32,
+        dpr: f32,
+        wallpaper_path: &str,
+        card_bg_preset: u8,
+        target_rect: Option<[f32; 4]>,
+        corner_radius: f32,
+    ) {
         let fallback_mode = 100.0 + (card_bg_preset.min(5) as f32);
         let trimmed = wallpaper_path.trim();
         if trimmed.is_empty() {
             self.wallpaper = None;
-            self.render_silk(ctx, rtv, vp_w, vp_h, dpr, 0.0, fallback_mode);
+            self.render_silk_in_rect(
+                ctx,
+                rtv,
+                vp_w,
+                vp_h,
+                dpr,
+                0.0,
+                fallback_mode,
+                target_rect,
+                target_rect,
+                corner_radius,
+            );
             return;
         }
         self.ensure_wallpaper_cached(device, ctx, trimmed);
         let Some(wp) = self.wallpaper.as_ref() else {
-            self.render_silk(ctx, rtv, vp_w, vp_h, dpr, 0.0, fallback_mode);
+            self.render_silk_in_rect(
+                ctx,
+                rtv,
+                vp_w,
+                vp_h,
+                dpr,
+                0.0,
+                fallback_mode,
+                target_rect,
+                target_rect,
+                corner_radius,
+            );
             return;
         };
         let Some(ref srv) = wp.srv else {
-            self.render_silk(ctx, rtv, vp_w, vp_h, dpr, 0.0, fallback_mode);
+            self.render_silk_in_rect(
+                ctx,
+                rtv,
+                vp_w,
+                vp_h,
+                dpr,
+                0.0,
+                fallback_mode,
+                target_rect,
+                target_rect,
+                corner_radius,
+            );
             return;
         };
-        self.blit_cover_srv(ctx, rtv, vp_w, vp_h, wp.w, wp.h, srv);
+        self.blit_cover_srv_in_rect(
+            ctx,
+            rtv,
+            vp_w,
+            vp_h,
+            wp.w,
+            wp.h,
+            srv,
+            target_rect,
+            target_rect,
+            corner_radius,
+        );
     }
 
     /// Render Liquid Glass backdrop: custom `object-fit: cover` image wallpaper if set, otherwise one of the 16 dynamic shaders (`0..=15`).
@@ -867,21 +941,78 @@ impl GlassPipeline {
         dyn_wallpaper_id: &str,
         wallpaper_path: &str,
     ) {
+        self.render_glass_backdrop_in_rect(
+            device,
+            ctx,
+            rtv,
+            vp_w,
+            vp_h,
+            dpr,
+            time_sec,
+            dyn_wallpaper_id,
+            wallpaper_path,
+            None,
+            None,
+            0.0,
+        );
+    }
+
+    /// Render `LiquidGlass` dynamic/custom wallpaper inside `quad_rect` with coordinate frame `panel_rect`
+    /// and optional anti-aliased `corner_radius` clipping (premultiplied blend over existing backbuffer).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_glass_backdrop_in_rect(
+        &mut self,
+        device: &ID3D11Device,
+        ctx: &ID3D11DeviceContext,
+        rtv: &ID3D11RenderTargetView,
+        vp_w: u32,
+        vp_h: u32,
+        dpr: f32,
+        time_sec: f32,
+        dyn_wallpaper_id: &str,
+        wallpaper_path: &str,
+        quad_rect: Option<[f32; 4]>,
+        panel_rect: Option<[f32; 4]>,
+        corner_radius: f32,
+    ) {
         let trimmed = wallpaper_path.trim();
         if !trimmed.is_empty() {
             self.ensure_wallpaper_cached(device, ctx, trimmed);
             if let Some(wp) = self.wallpaper.as_ref() {
                 if let Some(ref srv) = wp.srv {
-                    self.blit_cover_srv(ctx, rtv, vp_w, vp_h, wp.w, wp.h, srv);
+                    self.blit_cover_srv_in_rect(
+                        ctx,
+                        rtv,
+                        vp_w,
+                        vp_h,
+                        wp.w,
+                        wp.h,
+                        srv,
+                        quad_rect,
+                        panel_rect,
+                        corner_radius,
+                    );
                     return;
                 }
             }
         }
         let mode_id = dynamic_wallpaper_index(dyn_wallpaper_id) as f32;
-        self.render_silk(ctx, rtv, vp_w, vp_h, dpr, time_sec, mode_id);
+        self.render_silk_in_rect(
+            ctx,
+            rtv,
+            vp_w,
+            vp_h,
+            dpr,
+            time_sec,
+            mode_id,
+            quad_rect,
+            panel_rect,
+            corner_radius,
+        );
     }
 
-    fn blit_cover_srv(
+    #[allow(clippy::too_many_arguments)]
+    fn blit_cover_srv_in_rect(
         &self,
         ctx: &ID3D11DeviceContext,
         rtv: &ID3D11RenderTargetView,
@@ -890,26 +1021,35 @@ impl GlassPipeline {
         tw_u: u32,
         th_u: u32,
         srv: &ID3D11ShaderResourceView,
+        quad_rect: Option<[f32; 4]>,
+        panel_rect: Option<[f32; 4]>,
+        corner_radius: f32,
     ) {
         let vw = vp_w.max(1) as f32;
         let vh = vp_h.max(1) as f32;
+        let [px, py, pw, ph] = panel_rect.unwrap_or([0.0, 0.0, vw, vh]);
+        let [qx, qy, qw, qh] = quad_rect.unwrap_or([px, py, pw, ph]);
         let tw = tw_u.max(1) as f32;
         let th = th_u.max(1) as f32;
-        // Strict `object-fit: cover`: fills 100% edge-to-edge with zero letterboxing or whitespace!
-        let scale = (vw / tw).max(vh / th);
-        let vis_w = (vw / scale).min(tw);
-        let vis_h = (vh / scale).min(th);
-        let u0 = ((tw - vis_w) * 0.5) / tw;
-        let v0 = ((th - vis_h) * 0.5) / th;
-        let u1 = u0 + vis_w / tw;
-        let v1 = v0 + vis_h / th;
+        // Strict `object-fit: cover` framed to the panel rect (or full viewport): zero letterboxing or whitespace!
+        let scale = (pw.max(1.0) / tw).max(ph.max(1.0) / th);
+        let vis_w = (pw.max(1.0) / scale).min(tw);
+        let vis_h = (ph.max(1.0) / scale).min(th);
+        let u0_p = ((tw - vis_w) * 0.5) / tw;
+        let v0_p = ((th - vis_h) * 0.5) / th;
+        let du_dx = (vis_w / tw) / pw.max(1.0);
+        let dv_dy = (vis_h / th) / ph.max(1.0);
+        let u0 = u0_p + (qx - px) * du_dx;
+        let v0 = v0_p + (qy - py) * dv_dy;
+        let u1 = u0 + qw * du_dx;
+        let v1 = v0 + qh * dv_dy;
 
         let cb_data = GlassCB {
             viewport_size: [vw, vh, 0.0, 0.0],
-            quad_rect: [0.0, 0.0, vw, vh],
+            quad_rect: [qx, qy, qw, qh],
             uv_rect: [u0, v0, u1, v1],
-            panel_rect: [0.0; 4],
-            shape_params: [0.0; 4],
+            panel_rect: if panel_rect.is_some() { [px, py, pw, ph] } else { [0.0; 4] },
+            shape_params: [1.0, corner_radius.max(0.0), 0.0, 0.0],
             optical_a: [0.0; 4],
             optical_b: [0.0; 4],
             rim_params: [0.0; 4],
@@ -926,7 +1066,11 @@ impl GlassPipeline {
                 MinDepth: 0.0,
                 MaxDepth: 1.0,
             };
-            ctx.OMSetBlendState(None, None, 0xFFFF_FFFF);
+            if corner_radius > 0.5 {
+                ctx.OMSetBlendState(&self.blend_premul, None, 0xFFFF_FFFF);
+            } else {
+                ctx.OMSetBlendState(None, None, 0xFFFF_FFFF);
+            }
             ctx.RSSetViewports(Some(&[vp]));
             ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
             ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
@@ -942,6 +1086,7 @@ impl GlassPipeline {
             ctx.PSSetShaderResources(0, Some(&[Some(srv.clone())]));
             ctx.Draw(4, 0);
             ctx.PSSetShaderResources(0, Some(&[None]));
+            ctx.OMSetBlendState(None, None, 0xFFFF_FFFF);
             ctx.OMSetRenderTargets(None, None);
         }
     }
@@ -1048,14 +1193,33 @@ impl GlassPipeline {
         time_sec: f32,
         style_mode: f32,
     ) {
+        self.render_silk_in_rect(ctx, rtv, w, h, dpr, time_sec, style_mode, None, None, 0.0);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_silk_in_rect(
+        &self,
+        ctx: &ID3D11DeviceContext,
+        rtv: &ID3D11RenderTargetView,
+        w: u32,
+        h: u32,
+        dpr: f32,
+        time_sec: f32,
+        style_mode: f32,
+        quad_rect: Option<[f32; 4]>,
+        panel_rect: Option<[f32; 4]>,
+        corner_radius: f32,
+    ) {
         let wf = w.max(1) as f32;
         let hf = h.max(1) as f32;
+        let [px, py, pw, ph] = panel_rect.unwrap_or([0.0, 0.0, wf, hf]);
+        let [qx, qy, qw, qh] = quad_rect.unwrap_or([px, py, pw, ph]);
         let cb_data = GlassCB {
             viewport_size: [wf, hf, time_sec, style_mode],
-            quad_rect: [0.0, 0.0, wf, hf],
+            quad_rect: [qx, qy, qw, qh],
             uv_rect: [0.0, 0.0, 1.0, 1.0],
-            panel_rect: [0.0; 4],
-            shape_params: [dpr.max(1.0), 0.0, 0.0, 0.0],
+            panel_rect: if panel_rect.is_some() { [px, py, pw, ph] } else { [0.0; 4] },
+            shape_params: [dpr.max(1.0), corner_radius.max(0.0), 0.0, 0.0],
             optical_a: [0.0; 4],
             optical_b: [0.0; 4],
             rim_params: [0.0; 4],
@@ -1073,7 +1237,11 @@ impl GlassPipeline {
                 MaxDepth: 1.0,
             };
             ctx.PSSetShaderResources(0, Some(&[None]));
-            ctx.OMSetBlendState(None, None, 0xFFFF_FFFF);
+            if corner_radius > 0.5 {
+                ctx.OMSetBlendState(&self.blend_premul, None, 0xFFFF_FFFF);
+            } else {
+                ctx.OMSetBlendState(None, None, 0xFFFF_FFFF);
+            }
             ctx.RSSetViewports(Some(&[vp]));
             ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
             ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
@@ -1083,6 +1251,7 @@ impl GlassPipeline {
             ctx.VSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
             ctx.PSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
             ctx.Draw(4, 0);
+            ctx.OMSetBlendState(None, None, 0xFFFF_FFFF);
             ctx.OMSetRenderTargets(None, None);
         }
     }

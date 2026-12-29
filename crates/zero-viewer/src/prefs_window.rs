@@ -1366,7 +1366,7 @@ impl EmbeddedPrefs {
         dpi_scale: f32,
         is_glass: bool,
         backdrop_is_light: bool,
-        has_image: bool,
+        _has_image: bool,
     ) -> Vec<GlassQuad> {
         let s = dpi_scale.clamp(1.0, 2.5);
         if (vp_w - self.vp_w).abs() > 0.5
@@ -1399,7 +1399,7 @@ impl EmbeddedPrefs {
         let mut dropdown: Option<DropdownDraw> = None;
         let mut priority_hits: Vec<HitZone> = Vec::new();
 
-        let glass_light = is_glass && backdrop_is_light && !has_image;
+        let glass_light = is_glass && backdrop_is_light;
 
         // 1. Header Close Button
         let close_r = rect(ox + pw - 46.0 * s, oy + 10.0 * s, ox + pw - 18.0 * s, oy + 38.0 * s);
@@ -2530,7 +2530,7 @@ impl EmbeddedPrefs {
         card_is_dark: bool,
         accent_rgb: [f32; 3],
         accent_fg_dark: bool,
-        has_image: bool,
+        _has_image: bool,
     ) {
         let Some(ref p) = self.prepared else {
             return;
@@ -2547,10 +2547,10 @@ impl EmbeddedPrefs {
         let ca = self.tab_enter.val.clamp(0.15, 1.0);
         let tab_active_idx = self.tab as usize;
 
-        // Adaptive polarity flags
-        let glass_light = is_glass && backdrop_is_light && !has_image;
+        // Adaptive polarity flags (identical whether opened from blank welcome page or over an opened image)
+        let glass_light = is_glass && backdrop_is_light;
         let dark_surface = if is_glass { !glass_light } else { card_is_dark };
-        let outer_light = !has_image && backdrop_is_light;
+        let outer_light = backdrop_is_light;
 
         let acc_hov = [
             (accent_rgb[0] + 0.08).min(1.0),

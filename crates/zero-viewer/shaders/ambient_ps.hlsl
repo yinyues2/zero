@@ -4,10 +4,10 @@
 
 cbuffer GlassCB : register(b0) {
     float4 viewport_size; // xy = width/height, z = time_sec, w = mode_id
-    float4 quad_rect;
+    float4 quad_rect;     // xy = draw top-left px, zw = draw width/height px
     float4 uv_rect;
-    float4 panel_rect;
-    float4 shape_params;  // x = dpr (>= 1.0)
+    float4 panel_rect;    // xy = logical panel top-left px, zw = logical panel width/height px (0 = full viewport)
+    float4 shape_params;  // x = dpr (>= 1.0), y = corner_radius_px (0 = sharp/opaque)
     float4 optical_a;
     float4 optical_b;
     float4 rim_params;
@@ -777,10 +777,18 @@ float3 eval_swirl_candy(float2 gl_uv, float2 res, float time_sec) {
     return saturate(lerp(backC, grad, outerShape));
 }
 
+float sdRoundBoxPanel(float2 p, float2 b, float r) {
+    float2 q = abs(p) - b + r;
+    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+}
+
 float4 main(PSIn input) : SV_TARGET {
-    float2 res = max(viewport_size.xy, float2(1.0, 1.0));
+    bool has_panel = (panel_rect.z > 0.5 && panel_rect.w > 0.5);
+    float2 origin = has_panel ? panel_rect.xy : float2(0.0, 0.0);
+    float2 res = has_panel ? panel_rect.zw : max(viewport_size.xy, float2(1.0, 1.0));
     float dpr = max(shape_params.x, 1.0);
-    float2 p = input.pos.xy / res;
+    float2 local_px = input.pos.xy - origin;
+    float2 p = local_px / res;
     // WebGL Y-up normalized coordinate centered at (0, 0)
     float2 gl_uv = float2(p.x - 0.5, 0.5 - p.y);
     float2 css_res = res / dpr;
@@ -798,13 +806,13 @@ float4 main(PSIn input) : SV_TARGET {
     float2 panel_fw0 = max(fwidth(panel_uv0), float2(1e-4, 1e-4));
     float2 panel_fw1 = max(fwidth(panel_uv1), float2(1e-4, 1e-4));
 
-    float dither = (frac(sin(dot(0.014 * input.pos.xy, float2(12.9898, 78.233))) * 43758.5453123) - 0.5) / 256.0;
+    float dither = (frac(sin(dot(0.014 * local_px, float2(12.9898, 78.233))) * 43758.5453123) - 0.5) / 256.0;
 
     int mode_id = (int)round(viewport_size.w);
     float3 col;
 
     if (mode_id >= 100) {
-        col = eval_card_bg(mode_id - 100, p);
+        col = eval_card_bg(mode_id - 100, saturate(p));
     } else if (mode_id <= 2) {
         col = eval_warp(mode_id, gl_uv, eff_css, base_pat_uv, viewport_size.z, px_aa);
     } else if (mode_id <= 5) {
@@ -825,5 +833,17 @@ float4 main(PSIn input) : SV_TARGET {
         col = eval_swirl_candy(gl_uv, res, viewport_size.z);
     }
 
-    return float4(saturate(col + dither), 1.0);
+    float3 rgb = saturate(col + dither);
+    float corner_r = shape_params.y;
+    if (corner_r > 0.5) {
+        float2 halfSize = max(res * 0.5, float2(1.0, 1.0));
+        float r = min(corner_r, min(halfSize.x, halfSize.y));
+        float d = sdRoundBoxPanel(local_px - halfSize, halfSize, r);
+        float cov = 1.0 - smoothstep(-0.65, 0.65, d);
+        if (cov <= 0.001) {
+            discard;
+        }
+        return float4(rgb * cov, cov);
+    }
+    return float4(rgb, 1.0);
 }
