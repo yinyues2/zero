@@ -12,10 +12,10 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
     DWRITE_TEXT_ALIGNMENT_TRAILING,
 };
-use zero_core::{GlassOptics, UiTheme};
+use zero_core::{strings, GlassOptics, UiLang, UiTheme};
 
 use crate::glass::{draw_glass_text, GlassQuad};
-use crate::typography::create_text_format;
+use crate::typography::create_text_format_for_lang;
 
 #[derive(Debug, Clone)]
 pub struct ImageHudData {
@@ -62,6 +62,7 @@ pub struct OscViewData<'a> {
     /// Visible monitor-clamped client rectangle `[l, t, r, b]` so zoomed >screen windows keep OSC visible on screen!
     pub vis_rect: [f32; 4],
     pub dpi_scale: f32,
+    pub lang: UiLang,
     pub ui_theme: UiTheme,
     pub glass_optics: GlassOptics,
     pub backdrop_is_light: bool,
@@ -475,7 +476,7 @@ impl OscLayout {
                 }
                 candidates.push((OscHit::BtnPrev, bw));
                 candidates.push((OscHit::BtnNext, bw));
-                candidates.push((OscHit::BtnActual100, (56.0 * s).round()));
+                candidates.push((OscHit::BtnActual100, (60.0 * s).round()));
                 candidates.push((OscHit::BtnPreferences, bw));
                 candidates.push((OscHit::BtnPlaylist, bw));
 
@@ -550,14 +551,14 @@ impl OscLayout {
                             (OscHit::BtnPreferences, rbtn_w),
                             (OscHit::BtnOsd, rbtn_w),
                             (OscHit::BtnRotateCw, rbtn_w),
-                            (OscHit::BtnActual100, (64.0 * s).round()),
+                            (OscHit::BtnActual100, (68.0 * s).round()),
                         ]
                     } else {
                         &[
                             (OscHit::BtnPlaylist, rbtn_w),
                             (OscHit::BtnPreferences, rbtn_w),
                             (OscHit::BtnRotateCw, rbtn_w),
-                            (OscHit::BtnActual100, (60.0 * s).round()),
+                            (OscHit::BtnActual100, (64.0 * s).round()),
                         ]
                     };
                     for &(hit, rw_i) in right_hits {
@@ -1268,8 +1269,12 @@ fn compute_thumb_dock_tip(
 
 fn format_scrub_tip(data: &OscViewData<'_>, t: f32) -> Option<String> {
     if data.is_animated && data.frame_count > 1 {
+        let s = strings(data.lang);
         let target_f = ((t * (data.frame_count - 1) as f32).round() as usize) + 1;
-        Some(format!("第 {} / {} 帧", target_f, data.frame_count))
+        Some(format!(
+            "{}{} / {}{}",
+            s.scrub_frame_prefix, target_f, data.frame_count, s.scrub_frame_suffix
+        ))
     } else if data.item_count > 1 {
         let target_i = (t * (data.item_count - 1) as f32).round() as usize;
         let name = data.playlist_names.get(target_i).map(|s| s.as_str()).unwrap_or("");
@@ -1281,6 +1286,7 @@ fn format_scrub_tip(data: &OscViewData<'_>, t: f32) -> Option<String> {
 
 pub struct OscFonts {
     pub dpi_key: u32,
+    pub lang: UiLang,
     pub ui_12_ellipsis: IDWriteTextFormat,
     pub ui_12_bold: IDWriteTextFormat,
     pub ui_12_bold_left: IDWriteTextFormat,
@@ -1299,16 +1305,25 @@ impl OscFonts {
         (dpi_scale.clamp(1.0, 2.5) * 100.0).round() as u32
     }
 
-    pub fn create(dw: &IDWriteFactory, dpi_scale: f32) -> Option<Self> {
+    pub fn create(dw: &IDWriteFactory, dpi_scale: f32, lang: UiLang) -> Option<Self> {
         let s = dpi_scale.clamp(1.0, 2.5);
         let dpi_key = Self::dpi_key_for(s);
         unsafe {
             let mk = |sz: f32, weight, align, ellipsis: bool| {
-                create_text_format(dw, sz * s, weight, align, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, ellipsis)
+                create_text_format_for_lang(
+                    dw,
+                    lang,
+                    sz * s,
+                    weight,
+                    align,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                    ellipsis,
+                )
             };
 
             Some(Self {
                 dpi_key,
+                lang,
                 ui_12_ellipsis: mk(12.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, true)?,
                 ui_12_bold: mk(12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, true)?,
                 ui_12_bold_left: mk(13.0, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, true)?,
@@ -1508,6 +1523,7 @@ pub unsafe fn draw_osc_with_layout(
     thumb_bitmaps: Option<&HashMap<(u64, usize), (ID2D1Bitmap, f32)>>,
 ) {
     let s = lay.s;
+    let loc = strings(data.lang);
     let is_glass = data.ui_theme == UiTheme::LiquidGlass;
     let [ar, ag, ab] = if is_glass {
         [10.0 / 255.0, 132.0 / 255.0, 1.0]
@@ -1588,12 +1604,12 @@ pub unsafe fn draw_osc_with_layout(
                 draw_glass_text(rt, "Zero", &fonts.hero_brand, &brand_r, &ink_br, 0.0, s);
 
                 let sub1_r = rect(wl.card.l + 20.0 * s, wl.card.t + 84.0 * s, wl.card.r - 20.0 * s, wl.card.t + 110.0 * s);
-                draw_glass_text(rt, "零 · 原片直出 · 即开即用", &fonts.hero_sub, &sub1_r, &muted_br, 0.0, s);
+                draw_glass_text(rt, loc.welcome_sub1, &fonts.hero_sub, &sub1_r, &muted_br, 0.0, s);
 
                 let sub2_r = rect(wl.card.l + 24.0 * s, wl.card.t + 114.0 * s, wl.card.r - 24.0 * s, wl.card.t + 140.0 * s);
                 draw_glass_text(
                     rt,
-                    "拖入图片、文件夹或压缩包即可查看",
+                    loc.welcome_sub2,
                     &fonts.hero_hint,
                     &sub2_r,
                     &faint_br,
@@ -1602,9 +1618,9 @@ pub unsafe fn draw_osc_with_layout(
                 );
 
                 let btns = [
-                    (wl.btn_open_file, "打开图片", OscHit::WelcomeOpenFile, true),
-                    (wl.btn_open_folder, "打开文件夹", OscHit::WelcomeOpenFolder, false),
-                    (wl.btn_prefs, "设置", OscHit::WelcomeOpenPrefs, false),
+                    (wl.btn_open_file, loc.welcome_open_file, OscHit::WelcomeOpenFile, true),
+                    (wl.btn_open_folder, loc.welcome_open_folder, OscHit::WelcomeOpenFolder, false),
+                    (wl.btn_prefs, loc.welcome_prefs, OscHit::WelcomeOpenPrefs, false),
                 ];
                 for (br, lbl, hit_id, primary) in btns {
                     let (h_amt, p_amt) = data.spring_for(hit_id);
@@ -1646,7 +1662,7 @@ pub unsafe fn draw_osc_with_layout(
                     let hr = rect(lay.vl + 24.0 * s, wl.hint_y, lay.vr - 24.0 * s, wl.hint_y + 20.0 * s);
                     draw_glass_text(
                         rt,
-                        "滚轮 缩放   ·   中键 关闭   ·   右键 菜单   ·   F5 设置",
+                        loc.welcome_hint,
                         &fonts.hero_hint,
                         &hr,
                         &outer_hint_br,
@@ -1675,12 +1691,12 @@ pub unsafe fn draw_osc_with_layout(
                 draw_glass_text(rt, "Zero", &fonts.hero_brand, &brand_r, &ink_br, gsh, s);
 
                 let sub1_r = rect(wl.card.l + 20.0 * s, wl.card.t + 84.0 * s, wl.card.r - 20.0 * s, wl.card.t + 110.0 * s);
-                draw_glass_text(rt, "零 · 原片直出 · 即开即用", &fonts.hero_sub, &sub1_r, &muted_br, gsh * 0.7, s);
+                draw_glass_text(rt, loc.welcome_sub1, &fonts.hero_sub, &sub1_r, &muted_br, gsh * 0.7, s);
 
                 let sub2_r = rect(wl.card.l + 24.0 * s, wl.card.t + 114.0 * s, wl.card.r - 24.0 * s, wl.card.t + 140.0 * s);
                 draw_glass_text(
                     rt,
-                    "拖入图片、文件夹或压缩包即可查看",
+                    loc.welcome_sub2,
                     &fonts.hero_hint,
                     &sub2_r,
                     &faint_br,
@@ -1689,9 +1705,9 @@ pub unsafe fn draw_osc_with_layout(
                 );
 
                 let btns = [
-                    (wl.btn_open_file, "打开图片", OscHit::WelcomeOpenFile),
-                    (wl.btn_open_folder, "打开文件夹", OscHit::WelcomeOpenFolder),
-                    (wl.btn_prefs, "设置", OscHit::WelcomeOpenPrefs),
+                    (wl.btn_open_file, loc.welcome_open_file, OscHit::WelcomeOpenFile),
+                    (wl.btn_open_folder, loc.welcome_open_folder, OscHit::WelcomeOpenFolder),
+                    (wl.btn_prefs, loc.welcome_prefs, OscHit::WelcomeOpenPrefs),
                 ];
                 for (br, lbl, hit_id) in btns {
                     let (h_amt, p_amt) = data.spring_for(hit_id);
@@ -1706,7 +1722,7 @@ pub unsafe fn draw_osc_with_layout(
                     let hr = rect(lay.vl + 24.0 * s, wl.hint_y, lay.vr - 24.0 * s, wl.hint_y + 20.0 * s);
                     draw_glass_text(
                         rt,
-                        "滚轮 缩放   ·   中键 关闭   ·   右键 菜单   ·   F5 设置",
+                        loc.welcome_hint,
                         &fonts.hero_hint,
                         &hr,
                         &faint_br,
@@ -2224,7 +2240,7 @@ pub unsafe fn draw_osc_with_layout(
                     OscHit::BtnActual100 => {
                         draw_glass_text(
                             rt,
-                            "原分辨率",
+                            loc.osc_actual_100,
                             &fonts.ui_11_center,
                             &br_slot.d2d(),
                             if is_100 { &text_br } else { &muted_br },
@@ -2266,7 +2282,7 @@ pub unsafe fn draw_osc_with_layout(
             let hdr_h = (36.0 * s).round();
             rt.DrawLine(pt(pl.l + 12.0 * s, pl.t + hdr_h), pt(pl.r - 12.0 * s, pl.t + hdr_h), &border_br, 0.9, None);
 
-            let hdr_str = format!("文件列表 · {}", data.playlist_names.len());
+            let hdr_str = format!("{} · {}", loc.playlist_title, data.playlist_names.len());
             draw_glass_text(
                 rt,
                 &hdr_str,
@@ -2457,6 +2473,7 @@ mod tests {
             let data = OscViewData {
                 vis_rect: [0.0, 0.0, w, h],
                 dpi_scale: 1.0,
+                lang: UiLang::ZhCn,
                 ui_theme: UiTheme::LightCard,
                 glass_optics: GlassOptics::default(),
                 backdrop_is_light: false,
@@ -2585,6 +2602,7 @@ mod tests {
                             let data = OscViewData {
                                 vis_rect: [0.0, 0.0, w, 600.0],
                                 dpi_scale: 1.0,
+                                lang: UiLang::ZhCn,
                                 ui_theme: UiTheme::LightCard,
                                 glass_optics: GlassOptics::default(),
                                 backdrop_is_light: false,

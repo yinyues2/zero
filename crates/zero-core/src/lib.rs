@@ -3,6 +3,7 @@ pub mod codecs;
 pub mod color_exif;
 pub mod config;
 pub mod fs_unlock;
+pub mod i18n;
 
 pub use archive::MemoryArchive;
 pub use codecs::{
@@ -22,4 +23,8 @@ pub use fs_unlock::{
     detach_working_directory, is_camera_raw_ext, is_supported_archive_ext, is_supported_image_ext,
     list_folder_images_sorted, list_sibling_images, list_sibling_images_sorted, natural_cmp,
     read_bytes_unlocked, CAMERA_RAW_EXTS, SUPPORTED_ARCHIVE_EXTS, SUPPORTED_IMAGE_EXTS,
+};
+pub use i18n::{
+    action_display, detect_system_language, lang_from_win32_langid, strings, LanguagePref,
+    Strings, UiLang,
 };

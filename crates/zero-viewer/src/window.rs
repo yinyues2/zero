@@ -62,10 +62,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use zero_core::{
     compute_autofit_window_size, compute_restored_window_pos, compute_window_zoom_rect,
-    decompose_oversized_axis, dynamic_wallpaper_index, normalize_window_rect_for_memory,
-    rasterize_svg_region, resolve_accent_rgb_f32, snap_window_rect, Action, AutoHideMode,
-    BackdropStyle, DecodeOptions, DecodedFrame, DecodedImage, SortOrder, UiTheme, WinRect,
-    ZeroConfig, CARD_BG_PRESETS, DYNAMIC_WALLPAPERS, MAX_WINDOW_ZOOM_DIM,
+    decompose_oversized_axis, detect_system_language, dynamic_wallpaper_index,
+    normalize_window_rect_for_memory, rasterize_svg_region, resolve_accent_rgb_f32,
+    snap_window_rect, strings, Action, AutoHideMode, BackdropStyle, DecodeOptions, DecodedFrame,
+    DecodedImage, LanguagePref, SortOrder, UiLang, UiTheme, WinRect, ZeroConfig, CARD_BG_PRESETS,
+    DYNAMIC_WALLPAPERS, MAX_WINDOW_ZOOM_DIM, SUPPORTED_ARCHIVE_EXTS, SUPPORTED_IMAGE_EXTS,
 };
 
 use crate::glass::{Spring1D, TactileSpring};
@@ -526,15 +527,23 @@ struct ViewerApp {
 }
 
 impl ViewerApp {
+    fn ui_lang(&self) -> UiLang {
+        self.config.general.effective_language()
+    }
+
     fn open_path_initial(
         hwnd: HWND,
         initial_path: Option<&Path>,
         no_activate: bool,
         use_dcomp: bool,
         initial_prefs: Option<(PrefsTab, Option<u32>)>,
+        lang_override: Option<LanguagePref>,
     ) -> Result<Box<Self>, String> {
         let exe_dir = get_current_exe_dir();
-        let config = ZeroConfig::load_or_default(&exe_dir);
+        let mut config = ZeroConfig::load_or_default(&exe_dir);
+        if let Some(lp) = lang_override {
+            config.general.language = lp;
+        }
         let always_on_top = config.general.always_on_top;
 
         let mut library = None;
@@ -1909,7 +1918,7 @@ impl ViewerApp {
                 lib.len()
             )
         } else {
-            "Zero (零)".to_string()
+            strings(self.ui_lang()).app_title_blank.to_string()
         };
         let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
         unsafe {
@@ -3038,6 +3047,7 @@ impl ViewerApp {
             return None;
         }
         let img = self.current_image.as_ref()?;
+        let loc = strings(self.ui_lang());
         let (title, index_badge) = match &self.library {
             Some(l) => (
                 l.current_display_name(),
@@ -3053,35 +3063,35 @@ impl ViewerApp {
         };
         let mp = (img.width as f64 * img.height as f64) / 1_000_000.0;
         let mut rows: Vec<(&'static str, String)> = vec![
-            ("尺寸", format!("{} × {} px ({:.2} MP)", img.width, img.height, mp)),
+            (loc.hud_size, format!("{} × {} px ({:.2} MP)", img.width, img.height, mp)),
             (
-                "缩放",
+                loc.hud_zoom,
                 if (self.zoom - 1.0).abs() < 0.01 {
-                    "100%（原分辨率）".to_string()
+                    loc.hud_zoom_100.to_string()
                 } else {
                     format!("{:.0}%", self.zoom * 100.0)
                 },
             ),
-            ("大小", size_str),
-            ("色彩", img.color_info.clone()),
-            ("解码", format!("{:.1} ms", img.decode_ms)),
+            (loc.hud_filesize, size_str),
+            (loc.hud_color, img.color_info.clone()),
+            (loc.hud_decode, format!("{:.1} ms", img.decode_ms)),
         ];
         if img.is_animated() {
             rows.push((
-                "帧数",
+                loc.hud_frames,
                 format!(
-                    "{} / {}（{}）",
+                    "{} / {} ({})",
                     self.current_frame_idx + 1,
                     img.frames.len(),
-                    if self.anim_playing { "播放中" } else { "已暂停" }
+                    if self.anim_playing { loc.hud_playing } else { loc.hud_paused }
                 ),
             ));
         }
         if let Some(ref cam) = img.exif.camera {
-            rows.push(("设备", cam.clone()));
+            rows.push((loc.hud_device, cam.clone()));
         }
         if let Some(exif_line) = img.exif.format_one_line() {
-            rows.push(("参数", exif_line));
+            rows.push((loc.hud_exif, exif_line));
         }
         Some(ImageHudData {
             title,
@@ -3092,8 +3102,10 @@ impl ViewerApp {
     }
 
     fn build_structured_props(&self) -> StructuredProps {
+        let lang = self.ui_lang();
+        let loc = strings(lang);
         let Some(ref img) = self.current_image else {
-            return StructuredProps::empty();
+            return StructuredProps::empty(lang);
         };
         let file_path = self.library.as_ref().map(|l| clean_display_path(l.current_fs_path()));
         let folder_path = file_path.as_ref().and_then(|p| p.parent().map(|d| d.to_path_buf()));
@@ -3108,66 +3120,66 @@ impl ViewerApp {
             .unwrap_or_else(|| "Zero".into());
         let size_kb = img.source_bytes as f64 / 1024.0;
         let size_str = if size_kb >= 1024.0 {
-            format!("{:.2} MB（{} 字节）", size_kb / 1024.0, img.source_bytes)
+            format!("{:.2} MB ({} {})", size_kb / 1024.0, img.source_bytes, loc.prop_bytes)
         } else {
-            format!("{:.1} KB（{} 字节）", size_kb, img.source_bytes)
+            format!("{:.1} KB ({} {})", size_kb, img.source_bytes, loc.prop_bytes)
         };
         let mp = (img.width as f64 * img.height as f64) / 1_000_000.0;
 
         let file_rows = vec![
-            ("名称", name),
-            ("目录", dir_str),
-            ("大小", size_str),
+            (loc.prop_name, name),
+            (loc.prop_folder, dir_str),
+            (loc.hud_filesize, size_str),
         ];
 
         let mut img_rows = vec![
-            ("尺寸", format!("{} × {} px ({:.2} MP)", img.width, img.height, mp)),
+            (loc.hud_size, format!("{} × {} px ({:.2} MP)", img.width, img.height, mp)),
             (
-                "缩放",
+                loc.hud_zoom,
                 if (self.zoom - 1.0).abs() < 0.01 {
-                    "100%（原分辨率）".to_string()
+                    loc.hud_zoom_100.to_string()
                 } else {
                     format!("{:.0}%", self.zoom * 100.0)
                 },
             ),
-            ("格式", format!("{}  ·  {}", img.format_name, img.color_info)),
-            ("解码", format!("{:.2} ms", img.decode_ms)),
+            (loc.prop_format, format!("{}  ·  {}", img.format_name, img.color_info)),
+            (loc.hud_decode, format!("{:.2} ms", img.decode_ms)),
         ];
         if img.is_animated() {
-            img_rows.push(("帧数", format!("{} 帧", img.frames.len())));
+            img_rows.push((loc.hud_frames, format!("{} {}", img.frames.len(), loc.prop_frame_unit)));
         }
 
         let mut exif_rows = Vec::new();
         if let Some(ref cam) = img.exif.camera {
-            exif_rows.push(("相机", cam.clone()));
+            exif_rows.push((loc.prop_camera, cam.clone()));
         }
         if let Some(ref lens) = img.exif.lens {
-            exif_rows.push(("镜头", lens.clone()));
+            exif_rows.push((loc.prop_lens, lens.clone()));
         }
         if let Some(exif_line) = img.exif.format_one_line() {
-            exif_rows.push(("曝光", exif_line));
+            exif_rows.push((loc.prop_exposure, exif_line));
         }
         if let Some(ref dt) = img.exif.date_time {
-            exif_rows.push(("时间", dt.clone()));
+            exif_rows.push((loc.prop_date, dt.clone()));
         }
 
         let mut groups = vec![
-            PropGroup { title: "文件信息", rows: file_rows },
-            PropGroup { title: "图片规格", rows: img_rows },
+            PropGroup { title: loc.prop_group_file, rows: file_rows },
+            PropGroup { title: loc.prop_group_image, rows: img_rows },
         ];
         if !exif_rows.is_empty() {
-            groups.push(PropGroup { title: "拍摄信息", rows: exif_rows });
+            groups.push(PropGroup { title: loc.prop_group_exif, rows: exif_rows });
         }
 
         let mut plain_lines = Vec::new();
         for g in &groups {
             plain_lines.push(format!("[{}]", g.title));
             for (k, v) in &g.rows {
-                plain_lines.push(format!("{k}：{v}"));
+                plain_lines.push(format!("{k}: {v}"));
             }
         }
         if let Some(ref p) = file_path {
-            plain_lines.push(format!("完整路径：{}", p.display()));
+            plain_lines.push(format!("{}: {}", loc.prop_full_path, p.display()));
         }
 
         StructuredProps {
@@ -3314,6 +3326,7 @@ impl ViewerApp {
             Some(img) => (img.is_animated(), img.frames.len(), img.format_name.as_str()),
             None => (false, 0, ""),
         };
+        let lang = self.ui_lang();
         let (library_id, item_index, item_count, filename) = match &self.library {
             Some(lib) => (
                 lib.library_id(),
@@ -3324,11 +3337,12 @@ impl ViewerApp {
                     .map(|s| s.as_str())
                     .unwrap_or("Zero"),
             ),
-            None => (0, 0, 0, "Zero（零）"),
+            None => (0, 0, 0, strings(lang).app_title_blank),
         };
         OscViewData {
             vis_rect: self.visible_client_rect(),
             dpi_scale: self.dpi_scale(),
+            lang,
             ui_theme: self.config.general.ui_theme,
             glass_optics: self.config.general.glass_optics(),
             backdrop_is_light,
@@ -3483,6 +3497,7 @@ impl ViewerApp {
             Some(img) => (img.is_animated(), img.frames.len(), img.format_name.as_str()),
             None => (false, 0, ""),
         };
+        let lang = self.ui_lang();
         let (library_id, item_index, item_count, filename) = match &self.library {
             Some(lib) => (
                 lib.library_id(),
@@ -3493,7 +3508,7 @@ impl ViewerApp {
                     .map(|s| s.as_str())
                     .unwrap_or("Zero"),
             ),
-            None => (0, 0, 0, "Zero（零）"),
+            None => (0, 0, 0, strings(lang).app_title_blank),
         };
         if self.bot_osc_spring.val > 0.004 && item_count > 1 {
             if let Some(ref lib) = self.library {
@@ -3508,6 +3523,7 @@ impl ViewerApp {
                 let probe_osc = OscViewData {
                     vis_rect,
                     dpi_scale: self.dpi_scale(),
+                    lang,
                     ui_theme: self.config.general.ui_theme,
                     glass_optics: self.config.general.glass_optics(),
                     backdrop_is_light,
@@ -3563,6 +3579,7 @@ impl ViewerApp {
         let osc = OscViewData {
             vis_rect,
             dpi_scale: self.dpi_scale(),
+            lang,
             ui_theme: self.config.general.ui_theme,
             glass_optics: self.config.general.glass_optics(),
             backdrop_is_light,
@@ -3935,7 +3952,16 @@ impl ViewerApp {
 
     fn apply_config_live(&mut self, cfg: ZeroConfig, reload_media_if_needed: bool) {
         let old_sort = self.config.general.sort_order;
+        let old_lang = self.config.general.effective_language();
         self.config = cfg;
+        let new_lang = self.config.general.effective_language();
+        if new_lang != old_lang {
+            self.update_window_title();
+            let refreshed_props = self.build_structured_props();
+            if let Some(ref mut p) = self.prefs {
+                p.set_props(refreshed_props);
+            }
+        }
         self.always_on_top = self.config.general.always_on_top;
         unsafe {
             let z = if self.always_on_top { HWND_TOPMOST } else { HWND_NOTOPMOST };
@@ -4257,12 +4283,12 @@ impl ViewerApp {
                 }
             }
             Action::OpenFile => {
-                if let Some(picked) = open_file_dialog(self.hwnd) {
+                if let Some(picked) = open_file_dialog(self.hwnd, self.ui_lang()) {
                     self.open_new_file(&picked);
                 }
             }
             Action::OpenFolder => {
-                if let Some(folder) = pick_folder_dialog(self.hwnd, "选择要浏览的图片文件夹") {
+                if let Some(folder) = pick_folder_dialog(self.hwnd, strings(self.ui_lang()).dlg_open_folder) {
                     self.open_new_file(&folder);
                 }
             }
@@ -4280,6 +4306,7 @@ impl ViewerApp {
     fn open_context_menu(&mut self, kind: MenuKind, anchor: Option<(i32, i32)>) {
         let (_, card_is_dark, accent_rgb, _) = self.resolved_theme_visuals();
         let st = MenuState {
+            lang: self.ui_lang(),
             has_image: self.current_image.is_some(),
             ui_theme: self.config.general.ui_theme,
             card_is_dark,
@@ -4454,7 +4481,7 @@ impl ViewerApp {
                 self.redraw();
             }
             CMD_PICK_WALLPAPER => {
-                if let Some(picked) = open_image_file_dialog(self.hwnd) {
+                if let Some(picked) = open_image_file_dialog(self.hwnd, self.ui_lang()) {
                     self.config.general.wallpaper_path = picked.to_string_lossy().to_string();
                     self.config_dirty = true;
                     let _ = self.config.save(&self.exe_dir);
@@ -4667,14 +4694,19 @@ impl ViewerApp {
     }
 }
 
-pub fn run_viewer(initial_path: Option<PathBuf>, no_activate: bool) -> Result<(), String> {
-    run_viewer_with_opts(initial_path, no_activate, None)
+pub fn run_viewer(
+    initial_path: Option<PathBuf>,
+    no_activate: bool,
+    lang_override: Option<LanguagePref>,
+) -> Result<(), String> {
+    run_viewer_with_opts(initial_path, no_activate, None, lang_override)
 }
 
 pub fn run_viewer_with_opts(
     initial_path: Option<PathBuf>,
     no_activate: bool,
     initial_prefs: Option<(PrefsTab, Option<u32>)>,
+    lang_override: Option<LanguagePref>,
 ) -> Result<(), String> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -4693,7 +4725,12 @@ pub fn run_viewer_with_opts(
         };
         RegisterClassExW(&wc);
 
-        let title: Vec<u16> = "Zero (零)\0".encode_utf16().collect();
+        let init_lang = lang_override
+            .map(|p| p.resolve())
+            .unwrap_or_else(detect_system_language);
+        let title: Vec<u16> = format!("{}\0", strings(init_lang).app_title_blank)
+            .encode_utf16()
+            .collect();
         let style = WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU;
 
         let hwnd_dcomp = CreateWindowExW(
@@ -4718,6 +4755,7 @@ pub fn run_viewer_with_opts(
             no_activate,
             true,
             initial_prefs,
+            lang_override,
         ) {
             Ok(app) => (hwnd_dcomp, app),
             Err(_) => {
@@ -4743,6 +4781,7 @@ pub fn run_viewer_with_opts(
                     no_activate,
                     false,
                     initial_prefs,
+                    lang_override,
                 )?;
                 (hwnd_fb, app)
             }
@@ -6463,15 +6502,19 @@ pub fn copy_text_to_clipboard_pub(hwnd: HWND, text: &str) {
     }
 }
 
-pub fn open_image_file_dialog(hwnd: HWND) -> Option<PathBuf> {
-    open_file_dialog(hwnd)
+pub fn open_image_file_dialog(hwnd: HWND, lang: UiLang) -> Option<PathBuf> {
+    open_file_dialog(hwnd, lang)
 }
 
-pub fn open_config_file_dialog(hwnd: HWND) -> Option<PathBuf> {
-    let filter: Vec<u16> = "Zero 配置文件 (*.toml)\0*.toml\0所有文件 (*.*)\0*.*\0\0"
-        .encode_utf16()
-        .collect();
-    let title: Vec<u16> = "导入 Zero 全局配置\0".encode_utf16().collect();
+pub fn open_config_file_dialog(hwnd: HWND, lang: UiLang) -> Option<PathBuf> {
+    let loc = strings(lang);
+    let filter: Vec<u16> = format!(
+        "{}\0*.toml\0{}\0*.*\0\0",
+        loc.dlg_filter_config, loc.dlg_filter_all
+    )
+    .encode_utf16()
+    .collect();
+    let title: Vec<u16> = format!("{}\0", loc.dlg_import_title).encode_utf16().collect();
     let mut file_buf = vec![0u16; 32768];
     let mut ofn = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
@@ -6493,11 +6536,15 @@ pub fn open_config_file_dialog(hwnd: HWND) -> Option<PathBuf> {
     }
 }
 
-pub fn save_config_file_dialog(hwnd: HWND) -> Option<PathBuf> {
-    let filter: Vec<u16> = "Zero 配置文件 (*.toml)\0*.toml\0所有文件 (*.*)\0*.*\0\0"
-        .encode_utf16()
-        .collect();
-    let title: Vec<u16> = "导出 Zero 全局配置\0".encode_utf16().collect();
+pub fn save_config_file_dialog(hwnd: HWND, lang: UiLang) -> Option<PathBuf> {
+    let loc = strings(lang);
+    let filter: Vec<u16> = format!(
+        "{}\0*.toml\0{}\0*.*\0\0",
+        loc.dlg_filter_config, loc.dlg_filter_all
+    )
+    .encode_utf16()
+    .collect();
+    let title: Vec<u16> = format!("{}\0", loc.dlg_export_title).encode_utf16().collect();
     let def_ext: Vec<u16> = "toml\0".encode_utf16().collect();
     let mut file_buf = vec![0u16; 32768];
     let default_name: Vec<u16> = "zero-config.toml".encode_utf16().collect();
@@ -6523,10 +6570,26 @@ pub fn save_config_file_dialog(hwnd: HWND) -> Option<PathBuf> {
     }
 }
 
-fn open_file_dialog(hwnd: HWND) -> Option<PathBuf> {
-    let filter: Vec<u16> = "所有支持的图片与图包\0*.jpg;*.jpeg;*.png;*.apng;*.webp;*.gif;*.jxl;*.svg;*.svgz;*.psd;*.psb;*.bmp;*.ico;*.tif;*.tiff;*.tga;*.dds;*.exr;*.hdr;*.qoi;*.heic;*.avif;*.cr2;*.cr3;*.nef;*.arw;*.dng;*.cbz;*.zip\0所有文件 (*.*)\0*.*\0\0"
-        .encode_utf16()
-        .collect();
+fn open_file_dialog(hwnd: HWND, lang: UiLang) -> Option<PathBuf> {
+    let loc = strings(lang);
+    let mut pattern = String::with_capacity(512);
+    for (i, ext) in SUPPORTED_IMAGE_EXTS
+        .iter()
+        .chain(SUPPORTED_ARCHIVE_EXTS.iter())
+        .enumerate()
+    {
+        if i > 0 {
+            pattern.push(';');
+        }
+        pattern.push_str("*.");
+        pattern.push_str(ext);
+    }
+    let filter: Vec<u16> = format!(
+        "{}\0{}\0{}\0*.*\0\0",
+        loc.dlg_filter_images, pattern, loc.dlg_filter_all
+    )
+    .encode_utf16()
+    .collect();
     let mut file_buf = vec![0u16; 32768];
     let mut ofn = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,

@@ -8,23 +8,24 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, IDWriteTextFormat, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 
 use zero_core::{
-    dynamic_wallpaper_index, parse_hex_color, Action, AutoHideMode, BackdropStyle, SortOrder,
-    ThemeTone, UiTheme, ZeroConfig, ACCENT_PRESETS, CARD_BG_PRESETS, DYNAMIC_WALLPAPERS,
+    dynamic_wallpaper_index, parse_hex_color, strings, Action, AutoHideMode, BackdropStyle,
+    LanguagePref, SortOrder, ThemeTone, UiLang, UiTheme, ZeroConfig, ACCENT_PRESETS,
+    CARD_BG_PRESETS, DYNAMIC_WALLPAPERS,
 };
 
 use crate::glass::{draw_glass_text, GlassQuad, Spring1D, TactileSpring};
 use crate::input::format_vk_combo;
 use crate::integration::{
     is_context_menu_enabled, is_default_app_registered, is_shell_thumbnails_enabled,
-    pick_accent_color_dialog, refresh_shell_thumbnails, set_context_menu_enabled,
-    set_default_app_registered, set_shell_thumb_opt_out, set_shell_thumbnails_enabled,
+    pick_accent_color_dialog, refresh_shell_thumbnails, set_context_menu_enabled_for_lang,
+    set_default_app_registered_for_lang, set_shell_thumb_opt_out, set_shell_thumbnails_enabled,
 };
-use crate::typography::create_text_format;
+use crate::typography::create_text_format_for_lang;
 
 pub const PREFS_PANEL_W: f32 = 860.0;
 pub const PREFS_PANEL_H: f32 = 620.0;
@@ -44,11 +45,11 @@ pub struct StructuredProps {
 }
 
 impl StructuredProps {
-    pub fn empty() -> Self {
+    pub fn empty(lang: UiLang) -> Self {
         Self {
             has_image: false,
             groups: Vec::new(),
-            plain_text: "当前未打开图片。".to_string(),
+            plain_text: strings(lang).prop_empty_short.to_string(),
             file_path: None,
         }
     }
@@ -73,13 +74,7 @@ pub enum PrefsOutcome {
     CloseCancelled,
 }
 
-const TAB_LABELS: &[&str] = &[
-    "常规",
-    "浏览",
-    "键鼠",
-    "关联",
-    "关于",
-];
+const TAB_COUNT: usize = 5;
 
 const MOUSE_ACTION_CHOICES: &[Action] = &[
     Action::None,
@@ -138,6 +133,8 @@ enum GlassSliderKind {
 enum HitId {
     HeaderClose,
     Tab(usize),
+    ToggleLangDropdown,
+    SelectLanguage(LanguagePref),
     UiThemeSel(UiTheme),
     ThemeToneSel(ThemeTone),
     DynWallpaperPrev,
@@ -212,6 +209,7 @@ struct PillDraw {
     press_amt: f32,
     style: BtnStyle,
     seg_track: Option<usize>,
+    is_muted_none: bool,
 }
 
 #[derive(Clone)]
@@ -261,6 +259,7 @@ struct LabelDraw {
     title: bool,
     para: bool,
     ellipsis: bool,
+    align_right: bool,
     outer_chrome: bool,
 }
 
@@ -285,6 +284,7 @@ struct CardDraw {
 
 struct PrefsFonts {
     dpi_key: u32,
+    lang: UiLang,
     fmt_header: IDWriteTextFormat,
     fmt_title: IDWriteTextFormat,
     fmt_body: IDWriteTextFormat,
@@ -292,6 +292,7 @@ struct PrefsFonts {
     fmt_small: IDWriteTextFormat,
     fmt_para: IDWriteTextFormat,
     fmt_ellipsis: IDWriteTextFormat,
+    fmt_right: IDWriteTextFormat,
     fmt_center: IDWriteTextFormat,
     fmt_center_bold: IDWriteTextFormat,
     fmt_tab: IDWriteTextFormat,
@@ -303,10 +304,11 @@ impl PrefsFonts {
         (s.clamp(1.0, 2.5) * 100.0).round() as u32
     }
 
-    fn create(dw: &IDWriteFactory, s: f32) -> Option<Self> {
+    fn create(dw: &IDWriteFactory, s: f32, lang: UiLang) -> Option<Self> {
         let mk = |sz: f32, weight, center: bool, near_v: bool, ellipsis: bool| unsafe {
-            create_text_format(
+            create_text_format_for_lang(
                 dw,
+                lang,
                 sz * s,
                 weight,
                 if center {
@@ -324,6 +326,7 @@ impl PrefsFonts {
         };
         Some(Self {
             dpi_key: Self::dpi_key_for(s),
+            lang,
             fmt_header: mk(14.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, false, true)?,
             fmt_title: mk(13.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, false, true)?,
             fmt_body: mk(12.2, DWRITE_FONT_WEIGHT_NORMAL, false, false, false)?,
@@ -331,6 +334,17 @@ impl PrefsFonts {
             fmt_small: mk(11.2, DWRITE_FONT_WEIGHT_NORMAL, false, false, false)?,
             fmt_para: mk(11.4, DWRITE_FONT_WEIGHT_NORMAL, false, true, false)?,
             fmt_ellipsis: mk(11.6, DWRITE_FONT_WEIGHT_NORMAL, false, false, true)?,
+            fmt_right: unsafe {
+                create_text_format_for_lang(
+                    dw,
+                    lang,
+                    11.6 * s,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_TEXT_ALIGNMENT_TRAILING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                    true,
+                )?
+            },
             fmt_center: mk(11.3, DWRITE_FONT_WEIGHT_NORMAL, true, false, true)?,
             fmt_center_bold: mk(11.3, DWRITE_FONT_WEIGHT_SEMI_BOLD, true, false, true)?,
             fmt_tab: mk(12.8, DWRITE_FONT_WEIGHT_NORMAL, true, false, true)?,
@@ -345,6 +359,7 @@ struct DropdownItemDraw {
     label: String,
     selected: bool,
     hovered: bool,
+    is_muted_none: bool,
 }
 
 #[derive(Clone)]
@@ -422,6 +437,7 @@ pub struct EmbeddedPrefs {
     shell_thumbs_on: bool,
     capturing_action: Option<Action>,
     open_mouse_dropdown: Option<usize>,
+    open_lang_dropdown: bool,
     hotkey_scroll: i32,
     hotkey_scroll_spring: Spring1D,
     status_note: String,
@@ -494,7 +510,7 @@ fn tab_bar_metrics(ox: f32, oy: f32, pw: f32, s: f32) -> (D2D_RECT_F, f32) {
         oy + 90.0 * s,
     );
     let inner_w = (bar.right - bar.left - 10.0 * s).max(60.0);
-    let slot_w = inner_w / TAB_LABELS.len() as f32;
+    let slot_w = inner_w / TAB_COUNT as f32;
     (bar, slot_w)
 }
 
@@ -581,6 +597,7 @@ impl EmbeddedPrefs {
             shell_thumbs_on: false,
             capturing_action: None,
             open_mouse_dropdown: None,
+            open_lang_dropdown: false,
             hotkey_scroll: 0,
             hotkey_scroll_spring: Spring1D::new(0.0),
             status_note: String::new(),
@@ -597,6 +614,14 @@ impl EmbeddedPrefs {
     pub fn set_tab_and_props(&mut self, tab: PrefsTab, props: StructuredProps) {
         self.props = props;
         self.switch_tab(tab as usize);
+    }
+
+    pub fn set_props(&mut self, props: StructuredProps) {
+        self.props = props;
+    }
+
+    fn lang(&self) -> UiLang {
+        self.draft.general.effective_language()
     }
 
     pub fn panel_rect(&self) -> D2D_RECT_F {
@@ -756,29 +781,39 @@ impl EmbeddedPrefs {
     }
 
     fn apply_config_to_disk(&mut self) {
+        let lang = self.lang();
+        let loc = strings(lang);
         if let Err(e) = self.draft.save(&self.exe_dir) {
-            self.status_note = format!("保存配置失败: {e}");
+            self.status_note = format!("{}{e}", loc.st_save_failed);
             return;
         }
+        // Keep Explorer context menu verb in sync with the chosen UI language if enabled
+        if is_context_menu_enabled() {
+            let _ = set_context_menu_enabled_for_lang(true, &self.exe_path, lang);
+        } else if is_default_app_registered() {
+            let _ = set_default_app_registered_for_lang(true, &self.exe_path, lang);
+        }
         self.refresh_system_states();
-        self.status_note = "已保存配置并生效".to_string();
+        self.status_note = loc.st_saved.to_string();
     }
 
     fn mouse_slot_mut(&mut self, slot: usize) -> (&'static str, &mut Action) {
+        let names = strings(self.lang()).mouse_slots;
         match slot {
-            0 => ("左键单击", &mut self.draft.mouse.left_click),
-            1 => ("左键双击", &mut self.draft.mouse.left_double_click),
-            2 => ("右键单击", &mut self.draft.mouse.right_click),
-            3 => ("中键单击", &mut self.draft.mouse.middle_click),
-            4 => ("滚轮向上", &mut self.draft.mouse.wheel_up),
-            5 => ("滚轮向下", &mut self.draft.mouse.wheel_down),
-            6 => ("上侧键", &mut self.draft.mouse.side_up),
-            _ => ("下侧键", &mut self.draft.mouse.side_down),
+            0 => (names[0], &mut self.draft.mouse.left_click),
+            1 => (names[1], &mut self.draft.mouse.left_double_click),
+            2 => (names[2], &mut self.draft.mouse.right_click),
+            3 => (names[3], &mut self.draft.mouse.middle_click),
+            4 => (names[4], &mut self.draft.mouse.wheel_up),
+            5 => (names[5], &mut self.draft.mouse.wheel_down),
+            6 => (names[6], &mut self.draft.mouse.side_up),
+            _ => (names[7], &mut self.draft.mouse.side_down),
         }
     }
 
     fn switch_tab(&mut self, i: usize) {
         self.open_mouse_dropdown = None;
+        self.open_lang_dropdown = false;
         let old_idx = self.tab as usize;
         let new_tab = match i {
             0 => PrefsTab::General,
@@ -880,7 +915,7 @@ impl EmbeddedPrefs {
             self.lens_tx = (x - self.lens_w * 0.5).clamp(min_x, max_x);
             self.lens_pulse_t = 0.90;
             let idx = (((x - (bar.left + 5.0 * self.dpi_scale)) / slot_w).floor() as isize)
-                .clamp(0, TAB_LABELS.len() as isize - 1) as usize;
+                .clamp(0, TAB_COUNT as isize - 1) as usize;
             if idx != self.tab as usize {
                 self.switch_tab(idx);
                 self.lens_tx = (x - self.lens_w * 0.5).clamp(min_x, max_x);
@@ -905,8 +940,9 @@ impl EmbeddedPrefs {
 
     pub fn on_lbutton_down(&mut self, x: f32, y: f32, has_image: bool) -> PrefsOutcome {
         let panel_r = self.panel_rect();
-        if self.open_mouse_dropdown.is_some() && !pt_in(&panel_r, x, y) {
+        if (self.open_mouse_dropdown.is_some() || self.open_lang_dropdown) && !pt_in(&panel_r, x, y) {
             self.open_mouse_dropdown = None;
+            self.open_lang_dropdown = false;
             return PrefsOutcome::Stay;
         }
         // Clicking outside the centered 860x620 settings panel over an opened image dismisses Settings cleanly!
@@ -918,8 +954,15 @@ impl EmbeddedPrefs {
             .iter()
             .find(|h| pt_in(&h.rect, x, y))
             .map(|h| (h.id.clone(), h.rect));
+        if let Some((HitId::ToggleLangDropdown, _)) = hit_opt {
+            self.capturing_action = None;
+            self.open_mouse_dropdown = None;
+            self.open_lang_dropdown = !self.open_lang_dropdown;
+            return PrefsOutcome::Stay;
+        }
         if let Some((HitId::ToggleMouseDropdown(slot), _)) = hit_opt {
             self.capturing_action = None;
+            self.open_lang_dropdown = false;
             self.open_mouse_dropdown = if self.open_mouse_dropdown == Some(slot) {
                 None
             } else {
@@ -929,6 +972,7 @@ impl EmbeddedPrefs {
         }
         if let Some((HitId::DismissMouseDropdown, _)) = hit_opt {
             self.open_mouse_dropdown = None;
+            self.open_lang_dropdown = false;
             return PrefsOutcome::Stay;
         }
         if let Some((HitId::MouseDropdownBg, _)) = hit_opt {
@@ -997,17 +1041,19 @@ impl EmbeddedPrefs {
     pub fn on_rbutton_up(&mut self, x: f32, y: f32) -> bool {
         if let Some(hit) = self.hits.iter().find(|h| pt_in(&h.rect, x, y)).map(|h| h.id.clone()) {
             self.capturing_action = None;
+            let lang = self.lang();
+            let loc = strings(lang);
             match hit {
                 HitId::CaptureKey(act) => {
                     self.draft.clear_key_for_action(act);
-                    self.status_note = format!("已停用「{}」快捷键（左键可重新绑定）", act.display_zh());
+                    self.status_note = format!("{}{}", loc.st_key_disabled, act.display(lang));
                     return true;
                 }
                 HitId::ToggleMouseDropdown(slot) => {
                     self.open_mouse_dropdown = None;
                     let (lbl, target) = self.mouse_slot_mut(slot);
                     *target = Action::None;
-                    self.status_note = format!("已将「{lbl}」设为无动作");
+                    self.status_note = format!("{}{lbl}", loc.st_mouse_cleared);
                     return true;
                 }
                 _ => {}
@@ -1017,7 +1063,7 @@ impl EmbeddedPrefs {
     }
 
     pub fn on_mouse_wheel(&mut self, _x: f32, _y: f32, delta: i16) -> bool {
-        if self.open_mouse_dropdown.is_some() {
+        if self.open_mouse_dropdown.is_some() || self.open_lang_dropdown {
             return true;
         }
         if self.tab == PrefsTab::InputHotkeys {
@@ -1031,19 +1077,22 @@ impl EmbeddedPrefs {
     }
 
     pub fn on_key_down(&mut self, vk: u16) -> PrefsOutcome {
+        let lang = self.lang();
+        let loc = strings(lang);
         if let Some(act) = self.capturing_action {
             if vk == VK_ESCAPE.0 {
                 self.capturing_action = None;
-                self.status_note = "已取消快捷键捕获".into();
+                self.status_note = loc.st_key_cancelled.into();
             } else if let Some(combo) = format_vk_combo(vk) {
                 self.draft.set_key_for_action(act, combo.clone());
                 self.capturing_action = None;
-                self.status_note = format!("已将「{}」绑定为 {combo}", act.display_zh());
+                self.status_note = format!("{}{} -> {combo}", loc.st_key_bound, act.display(lang));
             }
             return PrefsOutcome::Stay;
         }
         if vk == VK_ESCAPE.0 {
-            if self.open_mouse_dropdown.take().is_some() {
+            if self.open_mouse_dropdown.take().is_some() || self.open_lang_dropdown {
+                self.open_lang_dropdown = false;
                 return PrefsOutcome::Stay;
             }
             return PrefsOutcome::CloseCancelled;
@@ -1054,24 +1103,35 @@ impl EmbeddedPrefs {
     fn handle_click(&mut self, id: HitId) -> PrefsOutcome {
         self.capturing_action = None;
         let mut live_preview = false;
+        let lang = self.lang();
+        let loc = strings(lang);
         match id {
             HitId::HeaderClose | HitId::Cancel => return PrefsOutcome::CloseCancelled,
             HitId::Tab(i) => self.switch_tab(i),
+            HitId::ToggleLangDropdown => {}
+            HitId::SelectLanguage(pref) => {
+                self.draft.general.language = pref;
+                self.open_lang_dropdown = false;
+                let new_lang = self.draft.general.effective_language();
+                let new_loc = strings(new_lang);
+                self.status_note = format!("{}{}", new_loc.st_lang_changed, pref.selector_label(new_lang));
+                live_preview = true;
+            }
             HitId::UiThemeSel(theme) => {
                 self.draft.general.ui_theme = theme;
                 live_preview = true;
                 self.status_note = match theme {
-                    UiTheme::LightCard => "已切换至「清爽卡片」主题".into(),
-                    UiTheme::LiquidGlass => "已切换至「液态玻璃」主题".into(),
+                    UiTheme::LightCard => loc.st_theme_light.into(),
+                    UiTheme::LiquidGlass => loc.st_theme_glass.into(),
                 };
             }
             HitId::ThemeToneSel(tone) => {
                 self.draft.general.theme_tone = tone;
                 live_preview = true;
                 self.status_note = match tone {
-                    ThemeTone::Auto => "明暗：自动".into(),
-                    ThemeTone::Light => "明暗：浅色".into(),
-                    ThemeTone::Dark => "明暗：深色".into(),
+                    ThemeTone::Auto => loc.st_tone_auto.into(),
+                    ThemeTone::Light => loc.st_tone_light.into(),
+                    ThemeTone::Dark => loc.st_tone_dark.into(),
                 };
             }
             HitId::DynWallpaperPrev | HitId::DynWallpaperNext => {
@@ -1086,8 +1146,9 @@ impl EmbeddedPrefs {
                 self.draft.general.wallpaper_path.clear();
                 live_preview = true;
                 self.status_note = format!(
-                    "动态壁纸：{}（{}/{}）",
-                    DYNAMIC_WALLPAPERS[next].1,
+                    "{}{} ({}/{})",
+                    loc.st_dyn_wp,
+                    loc.dyn_wp_names[next],
                     next + 1,
                     n
                 );
@@ -1097,17 +1158,17 @@ impl EmbeddedPrefs {
                 self.draft.general.card_bg_preset = idx as u8;
                 self.draft.general.wallpaper_path.clear();
                 live_preview = true;
-                self.status_note = format!("卡片背景：{}", CARD_BG_PRESETS[idx].1);
+                self.status_note = format!("{}{}", loc.st_card_bg, loc.card_bg_names[idx]);
             }
             HitId::PickWallpaper => {
-                if let Some(picked) = crate::window::open_image_file_dialog(self.hwnd) {
+                if let Some(picked) = crate::window::open_image_file_dialog(self.hwnd, lang) {
                     self.draft.general.wallpaper_path = picked.to_string_lossy().to_string();
                     live_preview = true;
                     let name = picked
                         .file_name()
                         .and_then(|s| s.to_str())
-                        .unwrap_or("自定义壁纸");
-                    self.status_note = format!("已选用壁纸「{name}」（自动铺满并自适应文字对比度）");
+                        .unwrap_or(loc.lbl_custom_wallpaper);
+                    self.status_note = format!("{}{name}", loc.st_wp_picked);
                 }
             }
             HitId::ResetWallpaper => {
@@ -1115,13 +1176,14 @@ impl EmbeddedPrefs {
                 self.draft.general.card_bg_preset = 0;
                 self.draft.general.dynamic_wallpaper = DYNAMIC_WALLPAPERS[0].0.to_string();
                 live_preview = true;
-                self.status_note = "已恢复默认背景壁纸".into();
+                self.status_note = loc.st_wp_reset.into();
             }
             HitId::AccentPreset(idx) => {
-                if let Some(&(zh, hex)) = ACCENT_PRESETS.get(idx) {
+                if let Some(&(_, hex)) = ACCENT_PRESETS.get(idx) {
                     self.draft.general.accent_hex = hex.to_string();
                     live_preview = true;
-                    self.status_note = format!("主题配色：{zh} ({hex})");
+                    let name = loc.accent_names.get(idx).copied().unwrap_or(hex);
+                    self.status_note = format!("{}{name} ({hex})", loc.st_accent_set);
                 }
             }
             HitId::PickCustomAccent => {
@@ -1137,13 +1199,13 @@ impl EmbeddedPrefs {
                 if let Some(hex) = pick_accent_color_dialog(self.hwnd, cur) {
                     self.draft.general.accent_hex = hex.clone();
                     live_preview = true;
-                    self.status_note = format!("已应用自定义主题色：{hex}");
+                    self.status_note = format!("{}{hex}", loc.st_accent_custom);
                 }
             }
             HitId::ResetAccent => {
                 self.draft.general.accent_hex.clear();
                 live_preview = true;
-                self.status_note = "已恢复主题默认配色".into();
+                self.status_note = loc.st_accent_reset.into();
             }
             HitId::GlassSlider(_) => {}
             HitId::ResetGlassOptics => {
@@ -1153,7 +1215,7 @@ impl EmbeddedPrefs {
                 self.draft.general.glass_frost = def.frost_pct;
                 self.draft.general.glass_tint = def.tint_pct;
                 live_preview = true;
-                self.status_note = "已恢复液态玻璃默认光学参数（无雾通透）".into();
+                self.status_note = loc.st_optics_reset.into();
             }
             HitId::AutoHide(m) => {
                 self.draft.general.auto_hide_osc = m;
@@ -1169,9 +1231,9 @@ impl EmbeddedPrefs {
                 self.draft.general.remember_window = !self.draft.general.remember_window;
                 if !self.draft.general.remember_window {
                     self.draft.general.clear_window_memory();
-                    self.status_note = "已关闭位置记忆（下次启动默认屏幕居中）".into();
+                    self.status_note = loc.st_mem_off.into();
                 } else {
-                    self.status_note = "已开启窗口位置记忆".into();
+                    self.status_note = loc.st_mem_on.into();
                 }
             }
             HitId::ToggleAlwaysOnTop => {
@@ -1206,7 +1268,7 @@ impl EmbeddedPrefs {
                 let (lbl, target) = self.mouse_slot_mut(slot);
                 *target = act;
                 self.open_mouse_dropdown = None;
-                self.status_note = format!("已将「{lbl}」设为「{}」", act.display_zh());
+                self.status_note = format!("{}{lbl} -> {}", loc.st_mouse_set, act.display(lang));
             }
             HitId::ToggleSwapSide => {
                 self.open_mouse_dropdown = None;
@@ -1215,7 +1277,7 @@ impl EmbeddedPrefs {
             HitId::CaptureKey(act) => {
                 self.open_mouse_dropdown = None;
                 self.capturing_action = Some(act);
-                self.status_note = format!("请按下「{}」的新快捷键（Esc 取消 · 右键停用）", act.display_zh());
+                self.status_note = format!("{}{}", loc.st_key_capture, act.display(lang));
             }
             HitId::HotkeyScrollbar => {}
             HitId::ResetHotkeys => {
@@ -1224,17 +1286,17 @@ impl EmbeddedPrefs {
                 self.draft.mouse = def.mouse;
                 self.draft.keyboard = def.keyboard;
                 self.draft.general.swap_side_buttons = false;
-                self.status_note = "已恢复默认键鼠配置".to_string();
+                self.status_note = loc.st_hotkeys_reset.to_string();
             }
             HitId::ToggleCtxMenu => {
                 let next = !self.ctx_menu_on;
-                match set_context_menu_enabled(next, &self.exe_path) {
+                match set_context_menu_enabled_for_lang(next, &self.exe_path, lang) {
                     Ok(()) => {
                         self.refresh_system_states();
                         self.status_note = if next {
-                            "已启用右键菜单「在 Zero 中打开」".into()
+                            loc.st_ctx_on.into()
                         } else {
-                            "已卸载右键菜单（零残留）".into()
+                            loc.st_ctx_off.into()
                         };
                     }
                     Err(e) => self.status_note = e,
@@ -1242,13 +1304,13 @@ impl EmbeddedPrefs {
             }
             HitId::ToggleDefaultApp => {
                 let next = !self.default_app_on;
-                match set_default_app_registered(next, &self.exe_path) {
+                match set_default_app_registered_for_lang(next, &self.exe_path, lang) {
                     Ok(()) => {
                         self.refresh_system_states();
                         self.status_note = if next {
-                            "已注册至系统默认应用列表并补全缺失缩略图".into()
+                            loc.st_def_on.into()
                         } else {
-                            "已移除默认应用与缩略图注册（零残留）".into()
+                            loc.st_def_off.into()
                         };
                     }
                     Err(e) => self.status_note = e,
@@ -1265,9 +1327,9 @@ impl EmbeddedPrefs {
                     Ok(count) => {
                         self.refresh_system_states();
                         self.status_note = if next {
-                            format!("已补全 {count} 种系统缺失格式的资源管理器缩略图")
+                            format!("{}{count}{}", loc.st_thumb_on_prefix, loc.st_thumb_on_suffix)
                         } else {
-                            "已卸载 Zero 缩略图扩展（保留系统原生缩略图）".into()
+                            loc.st_thumb_off.into()
                         };
                     }
                     Err(e) => self.status_note = e,
@@ -1277,9 +1339,12 @@ impl EmbeddedPrefs {
                 Ok(count) => {
                     self.refresh_system_states();
                     self.status_note = if count > 0 {
-                        format!("已同步 {count} 种扩展格式并通知资源管理器刷新缩略图")
+                        format!(
+                            "{}{count}{}",
+                            loc.st_thumb_refreshed_prefix, loc.st_thumb_refreshed_suffix
+                        )
                     } else {
-                        "已通知资源管理器刷新缩略图显示".into()
+                        loc.st_thumb_notified.into()
                     };
                 }
                 Err(e) => self.status_note = e,
@@ -1291,7 +1356,7 @@ impl EmbeddedPrefs {
             }
             HitId::CopyPropsText => {
                 crate::window::copy_text_to_clipboard_pub(self.hwnd, &self.props.plain_text);
-                self.status_note = "已复制图片属性".into();
+                self.status_note = loc.st_props_copied.into();
             }
             HitId::RevealPropFile => {
                 if let Some(ref p) = self.props.file_path {
@@ -1304,14 +1369,14 @@ impl EmbeddedPrefs {
                 let _ = std::process::Command::new("explorer.exe").arg(&self.exe_dir).spawn();
             }
             HitId::ExportConfig => {
-                if let Some(dest) = crate::window::save_config_file_dialog(self.hwnd) {
+                if let Some(dest) = crate::window::save_config_file_dialog(self.hwnd, lang) {
                     match self.draft.export_to_file(&dest) {
                         Ok(()) => {
                             let name = dest
                                 .file_name()
                                 .and_then(|s| s.to_str())
                                 .unwrap_or("zero-config.toml");
-                            self.status_note = format!("已导出全局配置至：{name}");
+                            self.status_note = format!("{}{name}", loc.st_exported);
                         }
                         Err(e) => self.status_note = e,
                     }
@@ -1319,16 +1384,26 @@ impl EmbeddedPrefs {
             }
             HitId::ImportConfig => {
                 self.open_mouse_dropdown = None;
-                if let Some(src) = crate::window::open_config_file_dialog(self.hwnd) {
+                self.open_lang_dropdown = false;
+                if let Some(src) = crate::window::open_config_file_dialog(self.hwnd, lang) {
                     match ZeroConfig::import_from_file(&src, &self.exe_dir) {
                         Ok((imported, summary)) => {
+                            let fname = src
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("zero.toml");
                             self.draft = imported;
+                            let new_loc = strings(self.lang());
                             if let Err(e) = self.draft.save(&self.exe_dir) {
-                                self.status_note = format!("导入成功但写入失败：{e}");
+                                self.status_note = format!("{}{e}", new_loc.st_import_write_err);
                                 return PrefsOutcome::LivePreview(self.draft.clone());
                             }
                             self.refresh_system_states();
-                            self.status_note = summary;
+                            self.status_note = if summary.contains("壁纸") {
+                                format!("{}{fname}{}", new_loc.st_imported, new_loc.st_imported_wp_fallback)
+                            } else {
+                                format!("{}{fname}", new_loc.st_imported)
+                            };
                             return PrefsOutcome::ApplySaved(self.draft.clone());
                         }
                         Err(e) => self.status_note = e,
@@ -1337,10 +1412,11 @@ impl EmbeddedPrefs {
             }
             HitId::ResetAllDefaults => {
                 self.open_mouse_dropdown = None;
+                self.open_lang_dropdown = false;
                 self.draft = ZeroConfig::default();
                 self.refresh_system_states();
                 live_preview = true;
-                self.status_note = "已恢复默认设置（点确定或应用生效）".into();
+                self.status_note = strings(self.lang()).st_defaults_restored.into();
             }
             HitId::Apply => {
                 self.apply_config_to_disk();
@@ -1400,6 +1476,8 @@ impl EmbeddedPrefs {
         let mut priority_hits: Vec<HitZone> = Vec::new();
 
         let glass_light = is_glass && backdrop_is_light;
+        let lang = self.lang();
+        let loc = strings(lang);
 
         // 1. Header Close Button
         let close_r = rect(ox + pw - 46.0 * s, oy + 10.0 * s, ox + pw - 18.0 * s, oy + 38.0 * s);
@@ -1431,7 +1509,7 @@ impl EmbeddedPrefs {
         }
 
         let mut hovered_tab: Option<usize> = None;
-        for idx in 0..TAB_LABELS.len() {
+        for idx in 0..TAB_COUNT {
             let tr = tab_slot_rect(ox, oy, pw, s, idx);
             if pt_in(&tr, hx, hy) {
                 hovered_tab = Some(idx);
@@ -1500,6 +1578,7 @@ impl EmbeddedPrefs {
                 title: true,
                 para: false,
                 ellipsis: true,
+                align_right: false,
                 outer_chrome: false,
             });
             *y += 25.0 * s;
@@ -1523,6 +1602,7 @@ impl EmbeddedPrefs {
                 title: false,
                 para: false,
                 ellipsis: false,
+                align_right: false,
                 outer_chrome: false,
             });
         };
@@ -1546,6 +1626,7 @@ impl EmbeddedPrefs {
                 title: false,
                 para: false,
                 ellipsis: true,
+                align_right: false,
                 outer_chrome: outer,
             });
         };
@@ -1567,6 +1648,7 @@ impl EmbeddedPrefs {
                 title: false,
                 para: true,
                 ellipsis: false,
+                align_right: false,
                 outer_chrome: false,
             });
         };
@@ -1629,7 +1711,8 @@ impl EmbeddedPrefs {
             }
             let (h_amt, p_amt) = st.tactile_for(&id);
             let dx = if slide { content_dx } else { 0.0 };
-            let allow_hov = st.open_mouse_dropdown.is_none() || matches!(id, HitId::ToggleMouseDropdown(_));
+            let any_dd = st.open_mouse_dropdown.is_some() || st.open_lang_dropdown;
+            let allow_hov = !any_dd || matches!(id, HitId::ToggleMouseDropdown(_) | HitId::ToggleLangDropdown);
             pills.push(PillDraw {
                 rect: shift_rect(r, dx),
                 label: label.to_string(),
@@ -1639,6 +1722,7 @@ impl EmbeddedPrefs {
                 press_amt: if allow_hov { p_amt } else { 0.0 },
                 style,
                 seg_track,
+                is_muted_none: false,
             });
             st.hits.push(HitZone { rect: r, id });
         };
@@ -1654,7 +1738,92 @@ impl EmbeddedPrefs {
 
         match self.tab {
             PrefsTab::General => {
-                add_heading(&mut labels, "外观与窗口", &mut y);
+                let heading_y = y;
+                labels.push(LabelDraw {
+                    rect: shift_rect(rect(cx0, heading_y, cx0 + cw - 270.0 * s, heading_y + 21.0 * s), content_dx),
+                    text: loc.heading_appearance.to_string(),
+                    muted: false,
+                    ok: false,
+                    title: true,
+                    para: false,
+                    ellipsis: true,
+                    align_right: false,
+                    outer_chrome: false,
+                });
+                let lang_trig_r = rect(cx0 + cw - 192.0 * s, heading_y - 2.0 * s, cx0 + cw, heading_y + 22.0 * s);
+                labels.push(LabelDraw {
+                    rect: shift_rect(
+                        rect(lang_trig_r.left - 80.0 * s, heading_y - 2.0 * s, lang_trig_r.left - 8.0 * s, heading_y + 22.0 * s),
+                        content_dx,
+                    ),
+                    text: loc.lbl_language.to_string(),
+                    muted: true,
+                    ok: false,
+                    title: false,
+                    para: false,
+                    ellipsis: true,
+                    align_right: true,
+                    outer_chrome: false,
+                });
+                let cur_lang_pref = self.draft.general.language;
+                let cur_lang_label = cur_lang_pref.selector_label(lang);
+                push_btn(
+                    self,
+                    &mut pills,
+                    &cur_lang_label,
+                    lang_trig_r,
+                    self.open_lang_dropdown,
+                    BtnStyle::Dropdown { open: self.open_lang_dropdown },
+                    HitId::ToggleLangDropdown,
+                    None,
+                    true,
+                );
+                if self.open_lang_dropdown {
+                    let trig = shift_rect(lang_trig_r, content_dx);
+                    let pad = 6.0 * s;
+                    let gap_y = 2.0 * s;
+                    let item_h = 26.0 * s;
+                    let n = LanguagePref::ALL.len();
+                    let menu_w = (trig.right - trig.left).max(198.0 * s);
+                    let menu_h = pad * 2.0 + n as f32 * item_h + (n.saturating_sub(1)) as f32 * gap_y;
+                    let menu_r = (trig.right).min(sheet_r.right - 6.0 * s);
+                    let menu_l = (menu_r - menu_w).max(sheet_r.left + 6.0 * s);
+                    let menu_t = trig.bottom + 4.0 * s;
+                    let menu_rect = rect(menu_l, menu_t, menu_l + menu_w, menu_t + menu_h);
+                    let mut dd_items = Vec::with_capacity(n);
+                    for (i, &pref) in LanguagePref::ALL.iter().enumerate() {
+                        let iy = menu_t + pad + i as f32 * (item_h + gap_y);
+                        let ir = rect(menu_l + pad, iy, menu_l + menu_w - pad, iy + item_h);
+                        dd_items.push(DropdownItemDraw {
+                            rect: ir,
+                            label: pref.selector_label(lang),
+                            selected: pref == cur_lang_pref,
+                            hovered: pt_in(&ir, hx, hy),
+                            is_muted_none: false,
+                        });
+                        priority_hits.push(HitZone {
+                            rect: ir,
+                            id: HitId::SelectLanguage(pref),
+                        });
+                    }
+                    priority_hits.push(HitZone {
+                        rect: menu_rect,
+                        id: HitId::MouseDropdownBg,
+                    });
+                    priority_hits.push(HitZone {
+                        rect: lang_trig_r,
+                        id: HitId::ToggleLangDropdown,
+                    });
+                    priority_hits.push(HitZone {
+                        rect: rect(0.0, 0.0, self.vp_w, self.vp_h),
+                        id: HitId::DismissMouseDropdown,
+                    });
+                    dropdown = Some(DropdownDraw {
+                        menu_rect,
+                        items: dd_items,
+                    });
+                }
+                y += 26.0 * s;
 
                 // Card 1: Theme + Tone + Dynamic/Card Wallpaper + Accent Swatches + (LiquidGlass Optics Sliders) + 2x2 Switches
                 let theme_lc = self.draft.general.ui_theme == UiTheme::LightCard;
@@ -1664,17 +1833,19 @@ impl EmbeddedPrefs {
                 add_card(&mut cards, rect(cx0, c1_top, cx0 + cw, c1_top + c1_h), 16.0 * s, false);
                 let in_l = cx0 + 14.0 * s;
                 let in_w = cw - 28.0 * s;
+                let lbl_w1 = 58.0 * s;
+                let ctrl_x1 = in_l + 62.0 * s;
                 y += if theme_lg { 8.0 * s } else { 10.0 * s };
 
                 // Row 1: Theme + Light/Dark Tone on one clean row
-                add_label(&mut labels, "主题", in_l, y, 48.0 * s, 30.0 * s, false, false, true);
-                let theme_bar = rect(in_l + 52.0 * s, y, in_l + 248.0 * s, y + 30.0 * s);
+                add_ellipsis_label(&mut labels, loc.lbl_theme, in_l, y, lbl_w1, 30.0 * s, false, false, true, false);
+                let theme_bar = rect(ctrl_x1, y, ctrl_x1 + 216.0 * s, y + 30.0 * s);
                 add_card(&mut cards, theme_bar, 15.0 * s, true);
                 let tw = (theme_bar.right - theme_bar.left - 8.0 * s) * 0.5;
                 push_btn(
                     self,
                     &mut pills,
-                    "清爽卡片",
+                    loc.theme_light_card,
                     rect(theme_bar.left + 3.0 * s, theme_bar.top + 3.0 * s, theme_bar.left + 3.0 * s + tw, theme_bar.bottom - 3.0 * s),
                     theme_lc,
                     BtnStyle::Segment,
@@ -1685,7 +1856,7 @@ impl EmbeddedPrefs {
                 push_btn(
                     self,
                     &mut pills,
-                    "液态玻璃",
+                    loc.theme_liquid_glass,
                     rect(theme_bar.left + 5.0 * s + tw, theme_bar.top + 3.0 * s, theme_bar.right - 3.0 * s, theme_bar.bottom - 3.0 * s),
                     theme_lg,
                     BtnStyle::Segment,
@@ -1695,14 +1866,26 @@ impl EmbeddedPrefs {
                 );
                 push_seg_slider(self, &mut seg_sliders, 0, theme_bar.top + 3.0 * s, theme_bar.bottom - 3.0 * s);
 
-                let tone_lbl_x = in_l + in_w - 284.0 * s;
-                add_label(&mut labels, "明暗", tone_lbl_x, y, 48.0 * s, 30.0 * s, false, false, true);
-                let tone_bar = rect(in_l + in_w - 232.0 * s, y, in_l + in_w, y + 30.0 * s);
+                let tone_bar = rect(in_l + in_w - 238.0 * s, y, in_l + in_w, y + 30.0 * s);
+                labels.push(LabelDraw {
+                    rect: shift_rect(
+                        rect(tone_bar.left - 66.0 * s, y, tone_bar.left - 10.0 * s, y + 30.0 * s),
+                        content_dx,
+                    ),
+                    text: loc.lbl_tone.to_string(),
+                    muted: false,
+                    ok: false,
+                    title: false,
+                    para: false,
+                    ellipsis: true,
+                    align_right: true,
+                    outer_chrome: false,
+                });
                 add_card(&mut cards, tone_bar, 15.0 * s, true);
                 let tones = [
-                    ("自动", ThemeTone::Auto),
-                    ("浅色", ThemeTone::Light),
-                    ("深色", ThemeTone::Dark),
+                    (loc.tone_auto, ThemeTone::Auto),
+                    (loc.tone_light, ThemeTone::Light),
+                    (loc.tone_dark, ThemeTone::Dark),
                 ];
                 let tnw = (tone_bar.right - tone_bar.left - 10.0 * s) / 3.0;
                 let cur_tone = self.draft.general.theme_tone;
@@ -1725,37 +1908,37 @@ impl EmbeddedPrefs {
 
                 // Row 2: Contextual Wallpaper Picker (16 dynamic shaders in LiquidGlass, 6 studio backgrounds in LightCard)
                 let has_custom_wp = !self.draft.general.wallpaper_path.trim().is_empty();
-                let pick_btn_r = rect(in_l + in_w - 144.0 * s, y + 1.0 * s, in_l + in_w - 64.0 * s, y + 27.0 * s);
-                let reset_btn_r = rect(in_l + in_w - 58.0 * s, y + 1.0 * s, in_l + in_w, y + 27.0 * s);
+                let pick_btn_r = rect(in_l + in_w - 152.0 * s, y + 1.0 * s, in_l + in_w - 66.0 * s, y + 27.0 * s);
+                let reset_btn_r = rect(in_l + in_w - 60.0 * s, y + 1.0 * s, in_l + in_w, y + 27.0 * s);
                 if theme_lg {
-                    add_label(&mut labels, "壁纸", in_l, y, 48.0 * s, 28.0 * s, false, false, true);
+                    add_ellipsis_label(&mut labels, loc.lbl_wallpaper, in_l, y, lbl_w1, 28.0 * s, false, false, true, false);
                     let dyn_idx = dynamic_wallpaper_index(&self.draft.general.dynamic_wallpaper);
                     let dyn_name = if has_custom_wp {
                         Path::new(self.draft.general.wallpaper_path.trim())
                             .file_name()
                             .and_then(|n| n.to_str())
-                            .map(|n| format!("自定义：{n}"))
-                            .unwrap_or_else(|| "自定义壁纸".to_string())
+                            .map(|n| format!("{}{n}", loc.lbl_custom_prefix))
+                            .unwrap_or_else(|| loc.lbl_custom_wallpaper.to_string())
                     } else {
                         format!(
                             "{}  ({}/{})",
-                            DYNAMIC_WALLPAPERS[dyn_idx].1,
+                            loc.dyn_wp_names[dyn_idx],
                             dyn_idx + 1,
                             DYNAMIC_WALLPAPERS.len()
                         )
                     };
-                    let prev_r = rect(in_l + 52.0 * s, y + 1.0 * s, in_l + 84.0 * s, y + 27.0 * s);
-                    let mid_r = rect(in_l + 90.0 * s, y + 1.0 * s, in_l + 294.0 * s, y + 27.0 * s);
-                    let next_r = rect(in_l + 300.0 * s, y + 1.0 * s, in_l + 332.0 * s, y + 27.0 * s);
+                    let prev_r = rect(ctrl_x1, y + 1.0 * s, ctrl_x1 + 30.0 * s, y + 27.0 * s);
+                    let mid_r = rect(ctrl_x1 + 36.0 * s, y + 1.0 * s, ctrl_x1 + 240.0 * s, y + 27.0 * s);
+                    let next_r = rect(ctrl_x1 + 246.0 * s, y + 1.0 * s, ctrl_x1 + 276.0 * s, y + 27.0 * s);
                     push_btn(self, &mut pills, "◀", prev_r, false, BtnStyle::Action, HitId::DynWallpaperPrev, None, true);
                     push_btn(self, &mut pills, &dyn_name, mid_r, !has_custom_wp, BtnStyle::Chip, HitId::DynWallpaperNext, None, true);
                     push_btn(self, &mut pills, "▶", next_r, false, BtnStyle::Action, HitId::DynWallpaperNext, None, true);
                     add_ellipsis_label(
                         &mut labels,
-                        "16 款内置",
-                        in_l + 344.0 * s,
+                        loc.lbl_builtin_16,
+                        ctrl_x1 + 286.0 * s,
                         y,
-                        (pick_btn_r.left - (in_l + 352.0 * s)).max(40.0),
+                        (pick_btn_r.left - (ctrl_x1 + 294.0 * s)).max(40.0),
                         28.0 * s,
                         true,
                         false,
@@ -1763,20 +1946,20 @@ impl EmbeddedPrefs {
                         false,
                     );
                 } else {
-                    add_label(&mut labels, "背景", in_l, y, 48.0 * s, 28.0 * s, false, false, true);
-                    let chip_area_l = in_l + 52.0 * s;
+                    add_ellipsis_label(&mut labels, loc.lbl_background, in_l, y, lbl_w1, 28.0 * s, false, false, true, false);
+                    let chip_area_l = ctrl_x1;
                     let chip_area_w = (pick_btn_r.left - chip_area_l - 10.0 * s).max(180.0);
                     let gap = 5.0 * s;
                     let n = CARD_BG_PRESETS.len();
                     let cw_each = (chip_area_w - gap * (n as f32 - 1.0)) / n as f32;
                     let cur_preset = self.draft.general.card_bg_preset as usize;
-                    for (i, &(_, zh, _)) in CARD_BG_PRESETS.iter().enumerate() {
+                    for i in 0..n {
                         let rx = chip_area_l + i as f32 * (cw_each + gap);
                         let active = !has_custom_wp && cur_preset == i;
                         push_btn(
                             self,
                             &mut pills,
-                            zh,
+                            loc.card_bg_names[i],
                             rect(rx, y + 2.0 * s, rx + cw_each, y + 26.0 * s),
                             active,
                             BtnStyle::Chip,
@@ -1786,19 +1969,19 @@ impl EmbeddedPrefs {
                         );
                     }
                 }
-                push_btn(self, &mut pills, "自定义...", pick_btn_r, has_custom_wp, if has_custom_wp { BtnStyle::Chip } else { BtnStyle::Action }, HitId::PickWallpaper, None, true);
-                push_btn(self, &mut pills, "默认", reset_btn_r, false, BtnStyle::Action, HitId::ResetWallpaper, None, true);
+                push_btn(self, &mut pills, loc.btn_custom_dots, pick_btn_r, has_custom_wp, if has_custom_wp { BtnStyle::Chip } else { BtnStyle::Action }, HitId::PickWallpaper, None, true);
+                push_btn(self, &mut pills, loc.btn_default, reset_btn_r, false, BtnStyle::Action, HitId::ResetWallpaper, None, true);
                 y += if theme_lg { 34.0 * s } else { 37.0 * s };
 
                 // Row 3: Professional Accent Color Swatches + Win32 ChooseColorW Picker
-                add_label(&mut labels, "配色", in_l, y, 48.0 * s, 28.0 * s, false, false, true);
+                add_ellipsis_label(&mut labels, loc.lbl_accent, in_l, y, lbl_w1, 28.0 * s, false, false, true, false);
                 let cur_hex = self.draft.general.accent_hex.trim().to_string();
                 let mut matched_name: Option<(&str, &str)> = None;
-                let sw_x0 = in_l + 64.0 * s;
+                let sw_x0 = ctrl_x1 + 12.0 * s;
                 let sw_cy = y + 14.0 * s;
-                let sw_step = 30.0 * s;
+                let sw_step = 29.0 * s;
                 let sw_rad = 9.5 * s;
-                for (i, &(zh, hex)) in ACCENT_PRESETS.iter().enumerate() {
+                for (i, &(_, hex)) in ACCENT_PRESETS.iter().enumerate() {
                     let rgb = parse_hex_color(hex).unwrap_or([235, 69, 125]);
                     let selected = if cur_hex.is_empty() {
                         (theme_lc && i == 0) || (theme_lg && i == 1)
@@ -1806,7 +1989,7 @@ impl EmbeddedPrefs {
                         cur_hex.eq_ignore_ascii_case(hex)
                     };
                     if selected {
-                        matched_name = Some((zh, hex));
+                        matched_name = Some((loc.accent_names[i], hex));
                     }
                     let scx = sw_x0 + i as f32 * sw_step;
                     let hr = rect(scx - 13.0 * s, sw_cy - 13.0 * s, scx + 13.0 * s, sw_cy + 13.0 * s);
@@ -1818,64 +2001,64 @@ impl EmbeddedPrefs {
                         radius: sw_rad,
                         rgb,
                         selected,
-                        hovered: pt_in(&hr, hx, hy),
+                        hovered: !self.open_lang_dropdown && pt_in(&hr, hx, hy),
                         hover_amt: h_amt,
                     });
                     self.hits.push(HitZone { rect: hr, id });
                 }
-                let tag_x = sw_x0 + ACCENT_PRESETS.len() as f32 * sw_step + 6.0 * s;
-                let acc_desc = if let Some((zh, hex)) = matched_name {
-                    format!("{zh} · {hex}")
+                let tag_x = sw_x0 + ACCENT_PRESETS.len() as f32 * sw_step + 4.0 * s;
+                let acc_desc = if let Some((name, hex)) = matched_name {
+                    format!("{name} · {hex}")
                 } else if !cur_hex.is_empty() {
-                    format!("自定义 · {}", cur_hex.to_ascii_uppercase())
+                    format!("{} · {}", loc.lbl_custom_word, cur_hex.to_ascii_uppercase())
                 } else {
-                    "默认配色".to_string()
+                    loc.lbl_default_accent.to_string()
                 };
-                let pick_acc_r = rect(in_l + in_w - 144.0 * s, y + 1.0 * s, in_l + in_w - 64.0 * s, y + 27.0 * s);
-                let rst_acc_r = rect(in_l + in_w - 58.0 * s, y + 1.0 * s, in_l + in_w, y + 27.0 * s);
+                let pick_acc_r = rect(in_l + in_w - 152.0 * s, y + 1.0 * s, in_l + in_w - 66.0 * s, y + 27.0 * s);
+                let rst_acc_r = rect(in_l + in_w - 60.0 * s, y + 1.0 * s, in_l + in_w, y + 27.0 * s);
                 add_ellipsis_label(
                     &mut labels,
                     &acc_desc,
                     tag_x,
                     y,
-                    (pick_acc_r.left - tag_x - 8.0 * s).max(40.0),
+                    (pick_acc_r.left - tag_x - 6.0 * s).max(40.0),
                     28.0 * s,
                     true,
                     false,
                     true,
                     false,
                 );
-                push_btn(self, &mut pills, "自定义...", pick_acc_r, false, BtnStyle::Action, HitId::PickCustomAccent, None, true);
-                push_btn(self, &mut pills, "默认", rst_acc_r, false, BtnStyle::Action, HitId::ResetAccent, None, true);
+                push_btn(self, &mut pills, loc.btn_custom_dots, pick_acc_r, false, BtnStyle::Action, HitId::PickCustomAccent, None, true);
+                push_btn(self, &mut pills, loc.btn_default, rst_acc_r, false, BtnStyle::Action, HitId::ResetAccent, None, true);
                 y += if theme_lg { 34.0 * s } else { 38.0 * s };
 
-                // Row 3.5 (LiquidGlass only): 2x2 Optical Sliders (折射 / 色散 / 磨砂 / 浓度 + 重置)
+                // Row 3.5 (LiquidGlass only): 2x2 Optical Sliders
                 if theme_lg {
                     let gopt = self.draft.general.glass_optics();
-                    let rst_w = 58.0 * s;
+                    let rst_w = 60.0 * s;
                     let slider_area_w = (in_w - rst_w - 10.0 * s).max(260.0);
-                    let s_gap = 18.0 * s;
+                    let s_gap = 16.0 * s;
                     let scol_w = (slider_area_w - s_gap) * 0.5;
                     let sl_defs: [(usize, usize, &str, u8, GlassSliderKind); 4] = [
-                        (0, 0, "折射", gopt.refraction_pct, GlassSliderKind::Refraction),
-                        (1, 0, "色散", gopt.dispersion_pct, GlassSliderKind::Dispersion),
-                        (0, 1, "磨砂", gopt.frost_pct, GlassSliderKind::Frost),
-                        (1, 1, "浓度", gopt.tint_pct, GlassSliderKind::Tint),
+                        (0, 0, loc.slider_refraction, gopt.refraction_pct, GlassSliderKind::Refraction),
+                        (1, 0, loc.slider_dispersion, gopt.dispersion_pct, GlassSliderKind::Dispersion),
+                        (0, 1, loc.slider_frost, gopt.frost_pct, GlassSliderKind::Frost),
+                        (1, 1, loc.slider_tint, gopt.tint_pct, GlassSliderKind::Tint),
                     ];
                     let srow_h = 26.0 * s;
                     for (col, row, lbl, pct, kind) in sl_defs {
                         let sx = in_l + col as f32 * (scol_w + s_gap);
                         let sy = y + row as f32 * srow_h;
-                        let lbl_r = rect(sx, sy, sx + 42.0 * s, sy + 24.0 * s);
+                        let lbl_r = rect(sx, sy, sx + 56.0 * s, sy + 24.0 * s);
                         let val_w = 38.0 * s;
-                        let tr_l = sx + 46.0 * s;
+                        let tr_l = sx + 60.0 * s;
                         let tr_r = (sx + scol_w - val_w - 4.0 * s).max(tr_l + 40.0 * s);
                         let tr_cy = sy + 12.0 * s;
                         let track_r = rect(tr_l, tr_cy - 3.0 * s, tr_r, tr_cy + 3.0 * s);
                         let hit_r = rect(tr_l - 6.0 * s, sy + 1.0 * s, tr_r + 6.0 * s, sy + 23.0 * s);
                         let val_r = rect(tr_r + 4.0 * s, sy, sx + scol_w, sy + 24.0 * s);
                         let is_drag = matches!(self.dragging_glass_slider, Some((k, _)) if k == kind);
-                        let is_hov = pt_in(&hit_r, hx, hy) || is_drag;
+                        let is_hov = (!self.open_lang_dropdown && pt_in(&hit_r, hx, hy)) || is_drag;
                         glass_sliders.push(SliderDraw {
                             track: shift_rect(track_r, content_dx),
                             fill_frac: (pct as f32 / 100.0).clamp(0.0, 1.0),
@@ -1886,7 +2069,6 @@ impl EmbeddedPrefs {
                             hovered: is_hov,
                             dragging: is_drag,
                         });
-                        // Store exact track horizontal bounds in HitZone so click/drag maps 1:1
                         self.hits.push(HitZone {
                             rect: rect(tr_l, sy + 1.0 * s, tr_r, sy + 23.0 * s),
                             id: HitId::GlassSlider(kind),
@@ -1901,7 +2083,7 @@ impl EmbeddedPrefs {
                     push_btn(
                         self,
                         &mut pills,
-                        "重置",
+                        loc.btn_reset,
                         rst_opt_r,
                         false,
                         BtnStyle::Action,
@@ -1912,8 +2094,8 @@ impl EmbeddedPrefs {
                     y += 55.0 * s;
                 }
 
-                // Row 4 & 5: 4 compact switches in balanced 2x2 grid (including Remember Window!)
-                let col_gap = 24.0 * s;
+                // Row 4 & 5: 4 compact switches in balanced 2x2 grid
+                let col_gap = 20.0 * s;
                 let col_w = (in_w - col_gap) * 0.5;
                 let v_rez = self.draft.general.resize_window_on_zoom;
                 let v_asp = self.draft.general.lock_aspect_on_resize;
@@ -1924,7 +2106,7 @@ impl EmbeddedPrefs {
                 push_switch_in_rect(
                     self,
                     &mut switches,
-                    "滚轮整窗缩放",
+                    loc.sw_resize_on_zoom,
                     v_rez,
                     HitId::ToggleResizeOnZoom,
                     rect(in_l, y, in_l + col_w, y + sw_h),
@@ -1932,7 +2114,7 @@ impl EmbeddedPrefs {
                 push_switch_in_rect(
                     self,
                     &mut switches,
-                    "缩放锁定比例",
+                    loc.sw_lock_aspect,
                     v_asp,
                     HitId::ToggleLockAspect,
                     rect(in_l + col_w + col_gap, y, in_l + in_w, y + sw_h),
@@ -1941,7 +2123,7 @@ impl EmbeddedPrefs {
                 push_switch_in_rect(
                     self,
                     &mut switches,
-                    "记住窗口位置",
+                    loc.sw_remember_window,
                     v_mem,
                     HitId::ToggleRememberWindow,
                     rect(in_l, y, in_l + col_w, y + sw_h),
@@ -1949,7 +2131,7 @@ impl EmbeddedPrefs {
                 push_switch_in_rect(
                     self,
                     &mut switches,
-                    "启动默认置顶",
+                    loc.sw_always_on_top,
                     v_top,
                     HitId::ToggleAlwaysOnTop,
                     rect(in_l + col_w + col_gap, y, in_l + in_w, y + sw_h),
@@ -1962,14 +2144,16 @@ impl EmbeddedPrefs {
                 add_card(&mut cards, rect(cx0, c2_top, cx0 + cw, c2_top + c2_h), 16.0 * s, false);
                 y += if theme_lg { 10.0 * s } else { 12.0 * s };
                 let c2_step = if theme_lg { 40.0 * s } else { 42.0 * s };
+                let lbl_w2 = 88.0 * s;
+                let bar_x2 = in_l + 94.0 * s;
 
-                add_label(&mut labels, "控制栏", in_l, y, 78.0 * s, 30.0 * s, false, false, true);
-                let osc_bar = rect(in_l + 84.0 * s, y, in_l + in_w, y + 30.0 * s);
+                add_ellipsis_label(&mut labels, loc.lbl_controls, in_l, y, lbl_w2, 30.0 * s, false, false, true, false);
+                let osc_bar = rect(bar_x2, y, in_l + in_w, y + 30.0 * s);
                 add_card(&mut cards, osc_bar, 15.0 * s, true);
                 let modes = [
-                    ("边缘唤出", AutoHideMode::EdgeOnly),
-                    ("移入显示", AutoHideMode::MoveShow),
-                    ("始终隐藏", AutoHideMode::AlwaysHidden),
+                    (loc.ah_edge_only, AutoHideMode::EdgeOnly),
+                    (loc.ah_move_show, AutoHideMode::MoveShow),
+                    (loc.ah_always_hidden, AutoHideMode::AlwaysHidden),
                 ];
                 let bw = (osc_bar.right - osc_bar.left - 10.0 * s) / 3.0;
                 let cur_ah = self.draft.general.auto_hide_osc;
@@ -1990,8 +2174,8 @@ impl EmbeddedPrefs {
                 push_seg_slider(self, &mut seg_sliders, 1, osc_bar.top + 3.0 * s, osc_bar.bottom - 3.0 * s);
                 y += c2_step;
 
-                add_label(&mut labels, "不透明度", in_l, y, 78.0 * s, 30.0 * s, false, false, true);
-                let op_bar = rect(in_l + 84.0 * s, y, in_l + in_w, y + 30.0 * s);
+                add_ellipsis_label(&mut labels, loc.lbl_opacity, in_l, y, lbl_w2, 30.0 * s, false, false, true, false);
+                let op_bar = rect(bar_x2, y, in_l + in_w, y + 30.0 * s);
                 add_card(&mut cards, op_bar, 15.0 * s, true);
                 let ops = [100u8, 90, 80, 70, 50];
                 let obw = (op_bar.right - op_bar.left - 14.0 * s) / ops.len() as f32;
@@ -2013,15 +2197,15 @@ impl EmbeddedPrefs {
                 push_seg_slider(self, &mut seg_sliders, 2, op_bar.top + 3.0 * s, op_bar.bottom - 3.0 * s);
                 y += c2_step;
 
-                add_label(&mut labels, "透明底图", in_l, y, 78.0 * s, 30.0 * s, false, false, true);
-                let bg_bar = rect(in_l + 84.0 * s, y, in_l + in_w, y + 30.0 * s);
+                add_ellipsis_label(&mut labels, loc.lbl_backdrop, in_l, y, lbl_w2, 30.0 * s, false, false, true, false);
+                let bg_bar = rect(bar_x2, y, in_l + in_w, y + 30.0 * s);
                 add_card(&mut cards, bg_bar, 15.0 * s, true);
                 let bgs = [
-                    ("透明", BackdropStyle::Transparent),
-                    ("棋盘格", BackdropStyle::Checkerboard),
-                    ("深灰", BackdropStyle::DarkGray),
-                    ("纯黑", BackdropStyle::PureBlack),
-                    ("纯白", BackdropStyle::PureWhite),
+                    (loc.bg_transparent, BackdropStyle::Transparent),
+                    (loc.bg_checker, BackdropStyle::Checkerboard),
+                    (loc.bg_dark_gray, BackdropStyle::DarkGray),
+                    (loc.bg_pure_black, BackdropStyle::PureBlack),
+                    (loc.bg_pure_white, BackdropStyle::PureWhite),
                 ];
                 let bbw = (bg_bar.right - bg_bar.left - 14.0 * s) / 5.0;
                 let cur_bg = self.draft.general.backdrop_style;
@@ -2043,20 +2227,20 @@ impl EmbeddedPrefs {
             }
 
             PrefsTab::BrowseImage => {
-                add_heading(&mut labels, "浏览与色彩", &mut y);
+                add_heading(&mut labels, loc.heading_browse, &mut y);
 
                 let c1_top = y;
                 let c1_h = 104.0 * s;
                 add_card(&mut cards, rect(cx0, c1_top, cx0 + cw, c1_top + c1_h), 16.0 * s, false);
                 y += 14.0 * s;
 
-                add_label(&mut labels, "排序方式", cx0 + 14.0 * s, y, 78.0 * s, 32.0 * s, false, false, true);
-                let sbar = rect(cx0 + 98.0 * s, y, cx0 + cw - 12.0 * s, y + 32.0 * s);
+                add_ellipsis_label(&mut labels, loc.lbl_sort, cx0 + 14.0 * s, y, 88.0 * s, 32.0 * s, false, false, true, false);
+                let sbar = rect(cx0 + 108.0 * s, y, cx0 + cw - 12.0 * s, y + 32.0 * s);
                 add_card(&mut cards, sbar, 16.0 * s, true);
                 let sorts = [
-                    ("按名称", SortOrder::NaturalName),
-                    ("按时间", SortOrder::ModifiedTime),
-                    ("按大小", SortOrder::FileSize),
+                    (loc.menu_sort_name, SortOrder::NaturalName),
+                    (loc.menu_sort_time, SortOrder::ModifiedTime),
+                    (loc.menu_sort_size, SortOrder::FileSize),
                 ];
                 let sbw = (sbar.right - sbar.left - 10.0 * s) / 3.0;
                 let cur_sort = self.draft.general.sort_order;
@@ -2077,8 +2261,8 @@ impl EmbeddedPrefs {
                 push_seg_slider(self, &mut seg_sliders, 4, sbar.top + 3.0 * s, sbar.bottom - 3.0 * s);
                 y += 46.0 * s;
 
-                add_label(&mut labels, "缩放步进", cx0 + 14.0 * s, y, 78.0 * s, 32.0 * s, false, false, true);
-                let zbar = rect(cx0 + 98.0 * s, y, cx0 + cw - 12.0 * s, y + 32.0 * s);
+                add_ellipsis_label(&mut labels, loc.lbl_zoom_step, cx0 + 14.0 * s, y, 88.0 * s, 32.0 * s, false, false, true, false);
+                let zbar = rect(cx0 + 108.0 * s, y, cx0 + cw - 12.0 * s, y + 32.0 * s);
                 add_card(&mut cards, zbar, 16.0 * s, true);
                 let cur_pct = (self.draft.general.zoom_step * 100.0).round() as u32;
                 let steps = [(110u32, "10%"), (115, "15%"), (120, "20%"), (125, "25%")];
@@ -2109,58 +2293,72 @@ impl EmbeddedPrefs {
                 let v_pre = self.draft.general.prefetch_neighbors;
                 let v_icc = self.draft.general.enable_icc;
                 let v_exif = self.draft.general.enable_exif_orient;
-                push_switch(self, &mut switches, "切换图片保持窗口大小", v_keep_win, HitId::ToggleKeepWinSizeOnSwitch, &mut y);
-                push_switch(self, &mut switches, "首尾循环浏览", v_loop, HitId::ToggleLoopFolder, &mut y);
-                push_switch(self, &mut switches, "预加载相邻图片", v_pre, HitId::TogglePrefetch, &mut y);
-                push_switch(self, &mut switches, "启用 ICC 色彩配置", v_icc, HitId::ToggleIcc, &mut y);
-                push_switch(self, &mut switches, "自动旋转 EXIF 方向", v_exif, HitId::ToggleExifOrient, &mut y);
+                push_switch(self, &mut switches, loc.sw_keep_win_size, v_keep_win, HitId::ToggleKeepWinSizeOnSwitch, &mut y);
+                push_switch(self, &mut switches, loc.sw_loop_folder, v_loop, HitId::ToggleLoopFolder, &mut y);
+                push_switch(self, &mut switches, loc.sw_prefetch, v_pre, HitId::TogglePrefetch, &mut y);
+                push_switch(self, &mut switches, loc.sw_icc, v_icc, HitId::ToggleIcc, &mut y);
+                push_switch(self, &mut switches, loc.sw_exif_orient, v_exif, HitId::ToggleExifOrient, &mut y);
             }
 
             PrefsTab::InputHotkeys => {
                 let heading_y = y;
-                add_heading(&mut labels, "鼠标与快捷键", &mut y);
-                add_label(
+                labels.push(LabelDraw {
+                    rect: shift_rect(rect(cx0, heading_y, cx0 + 190.0 * s, heading_y + 21.0 * s), content_dx),
+                    text: loc.heading_controls.to_string(),
+                    muted: false,
+                    ok: false,
+                    title: true,
+                    para: false,
+                    ellipsis: true,
+                    align_right: false,
+                    outer_chrome: false,
+                });
+                add_ellipsis_label(
                     &mut labels,
-                    "左键下拉选择 · 右键设为无动作",
-                    cx0 + 112.0 * s,
+                    loc.hint_mouse,
+                    cx0 + 196.0 * s,
                     heading_y,
-                    cw - 112.0 * s,
+                    (cw - 196.0 * s).max(80.0),
                     21.0 * s,
                     true,
                     false,
                     true,
+                    false,
                 );
+                y += 25.0 * s;
                 let m_top = y;
                 let m_h = 136.0 * s;
                 add_card(&mut cards, rect(cx0, m_top, cx0 + cw, m_top + m_h), 16.0 * s, false);
                 y += 9.0 * s;
 
+                let ms = loc.mouse_slots;
                 let mouse_rows: [(usize, &str, Action); 8] = [
-                    (0, "左键单击", self.draft.mouse.left_click),
-                    (4, "滚轮向上", self.draft.mouse.wheel_up),
-                    (1, "左键双击", self.draft.mouse.left_double_click),
-                    (5, "滚轮向下", self.draft.mouse.wheel_down),
-                    (2, "右键单击", self.draft.mouse.right_click),
-                    (6, "上侧键", self.draft.mouse.side_up),
-                    (3, "中键单击", self.draft.mouse.middle_click),
-                    (7, "下侧键", self.draft.mouse.side_down),
+                    (0, ms[0], self.draft.mouse.left_click),
+                    (4, ms[4], self.draft.mouse.wheel_up),
+                    (1, ms[1], self.draft.mouse.left_double_click),
+                    (5, ms[5], self.draft.mouse.wheel_down),
+                    (2, ms[2], self.draft.mouse.right_click),
+                    (6, ms[6], self.draft.mouse.side_up),
+                    (3, ms[3], self.draft.mouse.middle_click),
+                    (7, ms[7], self.draft.mouse.side_down),
                 ];
                 let inner_w = cw - 24.0 * s;
                 let col_w = (inner_w - 18.0 * s) * 0.5;
+                let mlbl_w = 110.0 * s;
                 let mut mouse_triggers: Vec<(usize, D2D_RECT_F, Action)> = Vec::with_capacity(8);
                 for (grid_i, (slot_id, lbl, act)) in mouse_rows.iter().enumerate() {
                     let col = grid_i % 2;
                     let row = grid_i / 2;
                     let rx = cx0 + 12.0 * s + col as f32 * (col_w + 18.0 * s);
                     let ry = y + row as f32 * 30.0 * s;
-                    let trig_r = rect(rx + 74.0 * s, ry, rx + col_w, ry + 26.0 * s);
+                    let trig_r = rect(rx + mlbl_w + 4.0 * s, ry, rx + col_w, ry + 26.0 * s);
                     let is_open = self.open_mouse_dropdown == Some(*slot_id);
                     mouse_triggers.push((*slot_id, trig_r, *act));
-                    add_label(&mut labels, lbl, rx, ry, 72.0 * s, 26.0 * s, true, false, true);
+                    add_ellipsis_label(&mut labels, lbl, rx, ry, mlbl_w, 26.0 * s, true, false, true, false);
                     push_btn(
                         self,
                         &mut pills,
-                        act.display_zh(),
+                        act.display(lang),
                         trig_r,
                         is_open,
                         BtnStyle::Dropdown { open: is_open },
@@ -2168,6 +2366,9 @@ impl EmbeddedPrefs {
                         None,
                         true,
                     );
+                    if let Some(last_pill) = pills.last_mut() {
+                        last_pill.is_muted_none = *act == Action::None;
+                    }
                 }
                 y = m_top + m_h + 10.0 * s;
 
@@ -2180,7 +2381,7 @@ impl EmbeddedPrefs {
                         let item_h = 25.0 * s;
                         let cols = 2usize;
                         let rows = (MOUSE_ACTION_CHOICES.len() + cols - 1) / cols;
-                        let menu_w = (trig.right - trig.left).max(220.0 * s);
+                        let menu_w = (trig.right - trig.left).max(296.0 * s);
                         let menu_h = pad * 2.0 + rows as f32 * item_h + (rows.saturating_sub(1)) as f32 * gap_y;
                         let menu_l = trig.left.clamp(
                             sheet_r.left + 6.0 * s,
@@ -2203,9 +2404,10 @@ impl EmbeddedPrefs {
                             let ir = rect(ix, iy, ix + cell_w, iy + item_h);
                             dd_items.push(DropdownItemDraw {
                                 rect: ir,
-                                label: choice.display_zh().to_string(),
+                                label: choice.display(lang).to_string(),
                                 selected: choice == cur_act,
                                 hovered: pt_in(&ir, hx, hy),
+                                is_muted_none: choice == Action::None,
                             });
                             priority_hits.push(HitZone {
                                 rect: ir,
@@ -2233,23 +2435,24 @@ impl EmbeddedPrefs {
                     }
                 }
 
-                add_label(
+                add_ellipsis_label(
                     &mut labels,
-                    "快捷键（左键修改 · 右键停用）",
+                    loc.lbl_hotkeys_hint,
                     cx0 + 4.0 * s,
                     y,
-                    cw - 210.0 * s,
+                    cw - 216.0 * s,
                     26.0 * s,
                     true,
                     false,
                     true,
+                    false,
                 );
                 let sw_side = self.draft.general.swap_side_buttons;
                 push_btn(
                     self,
                     &mut pills,
-                    if sw_side { "侧键已互换" } else { "互换侧键" },
-                    rect(cx0 + cw - 190.0 * s, y, cx0 + cw - 100.0 * s, y + 26.0 * s),
+                    if sw_side { loc.btn_side_swapped } else { loc.btn_swap_side },
+                    rect(cx0 + cw - 204.0 * s, y, cx0 + cw - 106.0 * s, y + 26.0 * s),
                     sw_side,
                     if sw_side { BtnStyle::Chip } else { BtnStyle::Action },
                     HitId::ToggleSwapSide,
@@ -2259,8 +2462,8 @@ impl EmbeddedPrefs {
                 push_btn(
                     self,
                     &mut pills,
-                    "默认键位",
-                    rect(cx0 + cw - 92.0 * s, y, cx0 + cw, y + 26.0 * s),
+                    loc.btn_reset_hotkeys,
+                    rect(cx0 + cw - 98.0 * s, y, cx0 + cw, y + 26.0 * s),
                     false,
                     BtnStyle::Action,
                     HitId::ResetHotkeys,
@@ -2301,13 +2504,13 @@ impl EmbeddedPrefs {
                     let bound = self.draft.key_for_action(act);
                     let disabled = bound.is_none() && !is_cap;
                     let key_str = if is_cap {
-                        "请按下新按键...".to_string()
+                        loc.key_press_new.to_string()
                     } else {
-                        bound.unwrap_or_else(|| "已停用".to_string())
+                        bound.unwrap_or_else(|| loc.key_disabled.to_string())
                     };
                     hotkey_rows.push((
                         shift_rect(rr, content_dx),
-                        act.display_zh().to_string(),
+                        act.display(lang).to_string(),
                         key_str,
                         is_cap,
                         hov,
@@ -2339,7 +2542,7 @@ impl EmbeddedPrefs {
             }
 
             PrefsTab::Associations => {
-                add_heading(&mut labels, "系统集成", &mut y);
+                add_heading(&mut labels, loc.heading_system, &mut y);
                 let c1_top = y;
                 let c1_h = 124.0 * s;
                 add_card(&mut cards, rect(cx0, c1_top, cx0 + cw, c1_top + c1_h), 16.0 * s, false);
@@ -2347,16 +2550,16 @@ impl EmbeddedPrefs {
                 let v_ctx = self.ctx_menu_on;
                 let v_def = self.default_app_on;
                 let v_th = self.shell_thumbs_on;
-                push_switch(self, &mut switches, "右键菜单「在 Zero 中打开」", v_ctx, HitId::ToggleCtxMenu, &mut y);
-                push_switch(self, &mut switches, "注册到系统默认应用列表", v_def, HitId::ToggleDefaultApp, &mut y);
-                push_switch(self, &mut switches, "补全资源管理器缺失格式缩略图", v_th, HitId::ToggleShellThumbs, &mut y);
+                push_switch(self, &mut switches, loc.sw_ctx_menu, v_ctx, HitId::ToggleCtxMenu, &mut y);
+                push_switch(self, &mut switches, loc.sw_default_app, v_def, HitId::ToggleDefaultApp, &mut y);
+                push_switch(self, &mut switches, loc.sw_shell_thumbs, v_th, HitId::ToggleShellThumbs, &mut y);
                 y = c1_top + c1_h + 16.0 * s;
 
                 push_btn(
                     self,
                     &mut pills,
-                    "系统默认应用设置...",
-                    rect(cx0, y, cx0 + 188.0 * s, y + 34.0 * s),
+                    loc.btn_win_default_apps,
+                    rect(cx0, y, cx0 + 216.0 * s, y + 34.0 * s),
                     false,
                     BtnStyle::Primary,
                     HitId::OpenWinDefaultApps,
@@ -2366,8 +2569,8 @@ impl EmbeddedPrefs {
                 push_btn(
                     self,
                     &mut pills,
-                    "刷新缩略图显示",
-                    rect(cx0 + 198.0 * s, y, cx0 + 356.0 * s, y + 34.0 * s),
+                    loc.btn_refresh_thumbs,
+                    rect(cx0 + 226.0 * s, y, cx0 + 408.0 * s, y + 34.0 * s),
                     false,
                     BtnStyle::Action,
                     HitId::RefreshShellThumbs,
@@ -2376,21 +2579,21 @@ impl EmbeddedPrefs {
                 );
                 y += 50.0 * s;
 
-                add_card(&mut cards, rect(cx0, y, cx0 + cw, y + 86.0 * s), 16.0 * s, false);
+                add_card(&mut cards, rect(cx0, y, cx0 + cw, y + 92.0 * s), 16.0 * s, false);
                 add_para(
                     &mut labels,
-                    "自动搭配 Windows 自带缩略图，仅接管系统缺失格式（APNG / JXL / SVG / SVGZ / PSD / PSB / CUR / TGA / DDS / EXR / HDR / QOI / PNM / FF / HDP / CBZ 及扩展 RAW），全量实现 55+ 图片格式缩略图直显。\n仅写入当前用户（HKCU）注册表，按需由系统代理加载、无后台常驻、零文件占用；关闭开关即彻底清理无残留。",
+                    loc.system_desc,
                     cx0 + 14.0 * s,
-                    y + 12.0 * s,
+                    y + 11.0 * s,
                     cw - 28.0 * s,
-                    66.0 * s,
+                    72.0 * s,
                     true,
                     true,
                 );
             }
 
             PrefsTab::PropertiesAbout => {
-                add_heading(&mut labels, "图片属性与关于", &mut y);
+                add_heading(&mut labels, loc.heading_props_about, &mut y);
 
                 if self.props.has_image && !self.props.groups.is_empty() {
                     let row_h = 24.0 * s;
@@ -2412,8 +2615,8 @@ impl EmbeddedPrefs {
                             if ri > 0 {
                                 prop_dividers.push((cx0 + 14.0 * s + content_dx, cx0 + cw - 14.0 * s + content_dx, ry));
                             }
-                            add_label(&mut labels, k, cx0 + 14.0 * s, ry, 72.0 * s, row_h, true, false, true);
-                            add_ellipsis_label(&mut labels, v, cx0 + 90.0 * s, ry, cw - 104.0 * s, row_h, false, false, true, false);
+                            add_ellipsis_label(&mut labels, k, cx0 + 14.0 * s, ry, 86.0 * s, row_h, true, false, true, false);
+                            add_ellipsis_label(&mut labels, v, cx0 + 104.0 * s, ry, cw - 118.0 * s, row_h, false, false, true, false);
                             ry += row_h;
                         }
                         y += card_h + 9.0 * s;
@@ -2423,7 +2626,7 @@ impl EmbeddedPrefs {
                     add_card(&mut cards, rect(cx0, y, cx0 + cw, y + empty_h), 16.0 * s, false);
                     add_para(
                         &mut labels,
-                        "当前未打开图片。\n拖入图片、文件夹或压缩包即可查看文件信息、图片规格与拍摄信息。",
+                        loc.prop_empty_long,
                         cx0 + 16.0 * s,
                         y + 22.0 * s,
                         cw - 32.0 * s,
@@ -2436,24 +2639,32 @@ impl EmbeddedPrefs {
 
                 let act_y = y.min(sheet_r.bottom - 86.0 * s);
                 let mut bx = cx0;
+                let abw = 122.0 * s;
                 if self.props.has_image {
-                    push_btn(self, &mut pills, "复制属性", rect(bx, act_y, bx + 98.0 * s, act_y + 30.0 * s), false, BtnStyle::Action, HitId::CopyPropsText, None, true);
-                    bx += 106.0 * s;
+                    push_btn(self, &mut pills, loc.btn_copy_props, rect(bx, act_y, bx + abw, act_y + 30.0 * s), false, BtnStyle::Action, HitId::CopyPropsText, None, true);
+                    bx += abw + 8.0 * s;
                 }
                 if self.props.file_path.is_some() {
-                    push_btn(self, &mut pills, "定位文件", rect(bx, act_y, bx + 98.0 * s, act_y + 30.0 * s), false, BtnStyle::Action, HitId::RevealPropFile, None, true);
-                    bx += 106.0 * s;
+                    push_btn(self, &mut pills, loc.btn_reveal_file, rect(bx, act_y, bx + abw, act_y + 30.0 * s), false, BtnStyle::Action, HitId::RevealPropFile, None, true);
+                    bx += abw + 8.0 * s;
                 }
-                push_btn(self, &mut pills, "打开目录", rect(bx, act_y, bx + 98.0 * s, act_y + 30.0 * s), false, BtnStyle::Action, HitId::OpenExeDir, None, true);
+                push_btn(self, &mut pills, loc.btn_open_exe_dir, rect(bx, act_y, bx + abw, act_y + 30.0 * s), false, BtnStyle::Action, HitId::OpenExeDir, None, true);
 
-                let about_y = (act_y + 38.0 * s).min(sheet_r.bottom - 42.0 * s);
+                let about_y = (act_y + 38.0 * s).min(sheet_r.bottom - 44.0 * s);
+                let about_txt = format!(
+                    "{} v{} · {}\n{}",
+                    loc.app_title_blank,
+                    env!("CARGO_PKG_VERSION"),
+                    loc.about_line1_tail,
+                    loc.about_line2
+                );
                 add_para(
                     &mut labels,
-                    "Zero（零）v1.0.4 · MIT 开源 · Rust + DirectComposition + Direct3D 11\n原片直出 · 即开即用 · 零后台零占用 · 双主题与 16 款动态壁纸",
+                    &about_txt,
                     cx0 + 2.0 * s,
                     about_y,
                     cw - 4.0 * s,
-                    40.0 * s,
+                    42.0 * s,
                     true,
                     true,
                 );
@@ -2465,16 +2676,16 @@ impl EmbeddedPrefs {
         let b_top = foot_y + 10.0 * s;
         let b_bot = foot_y + 40.0 * s;
         let status_copy = self.status_note.clone();
-        push_btn(self, &mut pills, "恢复默认", rect(ox + 20.0 * s, b_top, ox + 98.0 * s, b_bot), false, BtnStyle::Action, HitId::ResetAllDefaults, None, false);
-        push_btn(self, &mut pills, "导入配置", rect(ox + 104.0 * s, b_top, ox + 182.0 * s, b_bot), false, BtnStyle::Action, HitId::ImportConfig, None, false);
-        push_btn(self, &mut pills, "导出配置", rect(ox + 188.0 * s, b_top, ox + 266.0 * s, b_bot), false, BtnStyle::Action, HitId::ExportConfig, None, false);
+        push_btn(self, &mut pills, loc.btn_defaults, rect(ox + 20.0 * s, b_top, ox + 104.0 * s, b_bot), false, BtnStyle::Action, HitId::ResetAllDefaults, None, false);
+        push_btn(self, &mut pills, loc.btn_import, rect(ox + 110.0 * s, b_top, ox + 194.0 * s, b_bot), false, BtnStyle::Action, HitId::ImportConfig, None, false);
+        push_btn(self, &mut pills, loc.btn_export, rect(ox + 200.0 * s, b_top, ox + 284.0 * s, b_bot), false, BtnStyle::Action, HitId::ExportConfig, None, false);
         if !status_copy.is_empty() {
             add_ellipsis_label(
                 &mut labels,
                 &status_copy,
-                ox + 276.0 * s,
+                ox + 292.0 * s,
                 b_top,
-                (pw - 566.0 * s).max(60.0),
+                (pw - 596.0 * s).max(60.0),
                 30.0 * s,
                 true,
                 false,
@@ -2482,9 +2693,9 @@ impl EmbeddedPrefs {
                 true,
             );
         }
-        push_btn(self, &mut pills, "确定", rect(ox + pw - 282.0 * s, b_top, ox + pw - 200.0 * s, b_bot), false, BtnStyle::Primary, HitId::Ok, None, false);
-        push_btn(self, &mut pills, "取消", rect(ox + pw - 192.0 * s, b_top, ox + pw - 110.0 * s, b_bot), false, BtnStyle::Action, HitId::Cancel, None, false);
-        push_btn(self, &mut pills, "应用", rect(ox + pw - 102.0 * s, b_top, ox + pw - 20.0 * s, b_bot), false, BtnStyle::Action, HitId::Apply, None, false);
+        push_btn(self, &mut pills, loc.btn_ok, rect(ox + pw - 294.0 * s, b_top, ox + pw - 208.0 * s, b_bot), false, BtnStyle::Primary, HitId::Ok, None, false);
+        push_btn(self, &mut pills, loc.btn_cancel, rect(ox + pw - 200.0 * s, b_top, ox + pw - 114.0 * s, b_bot), false, BtnStyle::Action, HitId::Cancel, None, false);
+        push_btn(self, &mut pills, loc.btn_apply, rect(ox + pw - 106.0 * s, b_top, ox + pw - 20.0 * s, b_bot), false, BtnStyle::Action, HitId::Apply, None, false);
 
         if !priority_hits.is_empty() {
             priority_hits.append(&mut self.hits);
@@ -2535,9 +2746,11 @@ impl EmbeddedPrefs {
         let Some(ref p) = self.prepared else {
             return;
         };
+        let lang = self.lang();
+        let loc = strings(lang);
         let need_key = PrefsFonts::dpi_key_for(p.s);
-        if self.fonts.as_ref().map(|f| f.dpi_key) != Some(need_key) {
-            self.fonts = PrefsFonts::create(dw, p.s);
+        if self.fonts.as_ref().map(|f| (f.dpi_key, f.lang)) != Some((need_key, lang)) {
+            self.fonts = PrefsFonts::create(dw, p.s, lang);
         }
         let Some(ref fonts) = self.fonts else {
             return;
@@ -2705,7 +2918,7 @@ impl EmbeddedPrefs {
             // Header Title
             draw_glass_text(
                 rt,
-                "Zero · 设置",
+                loc.prefs_header,
                 &fonts.fmt_header,
                 &rect(p.ox + 24.0 * s, p.oy + 10.0 * s, p.ox + p.pw - 64.0 * s, p.oy + 38.0 * s),
                 &outer_br,
@@ -2733,7 +2946,7 @@ impl EmbeddedPrefs {
             rt.DrawLine(D2D_POINT_2F { x: ccx + cd, y: ccy - cd }, D2D_POINT_2F { x: ccx - cd, y: ccy + cd }, x_br, 1.5 * s, None);
 
             // Tab Labels
-            for (idx, lbl) in TAB_LABELS.iter().enumerate() {
+            for (idx, lbl) in loc.tabs.iter().enumerate() {
                 let tr = tab_slot_rect(p.ox, p.oy, p.pw, s, idx);
                 let active = idx == tab_active_idx;
                 let hov = p.hovered_tab == Some(idx);
@@ -2804,6 +3017,8 @@ impl EmbeddedPrefs {
                     &fonts.fmt_title
                 } else if l.para {
                     &fonts.fmt_para
+                } else if l.align_right {
+                    &fonts.fmt_right
                 } else if l.ellipsis {
                     &fonts.fmt_ellipsis
                 } else if l.muted {
@@ -3043,7 +3258,7 @@ impl EmbeddedPrefs {
                             if open { 1.4 * s } else { 1.0 },
                             None,
                         );
-                        let is_none = pl.label == "无动作";
+                        let is_none = pl.is_muted_none;
                         draw_glass_text(
                             rt,
                             &pl.label,
@@ -3252,7 +3467,7 @@ impl EmbeddedPrefs {
                             item.rect.right - 5.0 * s,
                             item.rect.bottom,
                         ),
-                        if item.selected { &ink_br } else if item.label == "无动作" { &muted_br } else { &ink_br },
+                        if item.selected { &ink_br } else if item.is_muted_none { &muted_br } else { &ink_br },
                         0.0,
                         s,
                     );

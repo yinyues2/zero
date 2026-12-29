@@ -1,75 +1,205 @@
+<div align="center">
+
 # Zero（零）
 
-<p align="center">
-  <strong>Windows 11 原生极速无边框图片查看器（v1.0.10）</strong><br/>
-  Rust + DirectComposition + Direct3D 11 · 55+ 格式原片直出 & 资源管理器缩略图全补全 · 零后台 · 零文件占用 · 无边框原比例 macOS Dock 缩略图栏 · 双主题液态玻璃光学引擎
-</p>
+**Windows 11 原生极速无边框图片查看器**
+
+[![Release](https://img.shields.io/badge/Release-v1.1.0-eb457d?style=flat-square)](https://github.com/yinyues2/zero/releases/latest)
+[![Platform](https://img.shields.io/badge/Windows%2011-x64-0078d4?style=flat-square&logo=windows11&logoColor=white)](https://github.com/yinyues2/zero/releases/latest)
+[![Built with Rust](https://img.shields.io/badge/Rust-Direct3D%2011%20%2B%20DComp-dea584?style=flat-square&logo=rust&logoColor=white)](./Cargo.toml)
+[![Formats](https://img.shields.io/badge/Formats-55%2B%20Native%20%2B%20Shell%20Thumbs-16a34a?style=flat-square)](#支持格式全景55-格式原片直出--资源管理器缩略图)
+[![Languages](https://img.shields.io/badge/i18n-7%20Languages-6366f1?style=flat-square)](#7-国语言原生适配与实时热切换)
+[![License: MIT](https://img.shields.io/badge/License-MIT-334155?style=flat-square)](./LICENSE)
+
+**简体中文** · [English](./README.en.md)
+
+[⬇️ 下载 v1.1.0 便携绿色版](https://github.com/yinyues2/zero/releases/latest) · [✨ 界面预览](#界面预览) · [🌐 多语言支持](#7-国语言原生适配与实时热切换) · [⌨️ 键鼠操作](#默认键鼠操作) · [🛠️ 从源码构建](#从源码构建)
+
+<br/>
+
+<img src="./docs/screenshots/viewer_dock_hud_zh.jpg" alt="Zero 无边框看图界面：底部控制胶囊、无边框原比例 macOS Dock 缩略图栏、F6 文件列表与 Tab 元数据浮层" width="100%" />
+
+<sub>实机截图（Windows 11）：无边框 100% 原片直出 · 无外框不裁剪 macOS Dock 缩略图栏（支持悬停滚轮切图）· F6 文件列表自动分栏避让 · Tab 元数据浮层</sub>
+
+</div>
+
+---
+
+## 为什么选择 Zero？
+
+Zero 专为追求**极致画质、瞬间启动、零干扰、零残留**的 Windows 11 用户打造。以纯 **Rust + DirectComposition + Direct3D 11 + Direct2D** 原生编写，无 Electron、无 WebView、无后台驻留服务，不做多余的修图滤镜，把「看图」这一件事做到商业级水准。
+
+| 维度 | 实测表现 / 特性 |
+| :--- | :--- |
+| **启动与退出** | 即开即用，无后台常驻；中键单击或 `Esc` 立即释放全部内存与显存退出（实测退出 `~17–20 ms`） |
+| **资源占用** | 常规看图内存 `~45–53 MB`，静置自动回落 `GetMessageW` 阻塞，**CPU `0.00%` / GPU `0.00%`** |
+| **零文件占用** | 全程 `FILE_SHARE_READ \| WRITE \| DELETE` 毫秒级读入内存后立刻关闭句柄；**看图期间可直接删除、重命名或移动图片与所在文件夹** |
+| **高刷零闪屏零啸叫** | DirectComposition 常驻舞台画布 + `DwmFlush()` & Win11 高精度物理 VBlank 1:1 锁帧（`60~540 Hz`），彻底消除缩放闪屏、抖动与显卡电感啸叫 |
+| **画质与解码** | 1:1 像素零误差直出、无分支 Horner Mitchell-Netravali 4×4 重采样、SVG 任意倍率矢量实时重栅格化、`>8192px` 巨图 GPU 自动分块、ICC 广色域与完整 EXIF 旋转 |
+| **便携与隐私** | 单文件绿色便携，默认零注册表写入、零配置文件生成、零遥测联网；系统集成均为可选 `HKCU` 开关，关闭即彻底清理 |
+
+---
+
+## 界面预览
+
+### 双主题视觉引擎：清爽卡片 × 液态玻璃
+
+内置两套独立设计的视觉体系，均支持明暗自动自适应（BT.709 亮度探测）与自定义无留白 `cover` 壁纸：
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="./docs/screenshots/hero_lightcard_zh.png" alt="清爽卡片主题欢迎页" width="100%" />
+      <br/><sub><strong>清爽卡片（默认）</strong>：6 款精选渐变背景 + 8 款专业配色与自定义取色器</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="./docs/screenshots/hero_liquidglass_zh.png" alt="液态玻璃主题欢迎页" width="100%" />
+      <br/><sub><strong>液态玻璃</strong>：16 款原生 HLSL 实时动态壁纸 + 无雾光学折射玻璃（折射/色散/磨砂/浓度实时可调）</sub>
+    </td>
+  </tr>
+</table>
+
+### 真透明直透桌面 × Windows 11 资源管理器 55+ 格式缩略图全补全
+
+<table>
+  <tr>
+    <td width="42%" align="center">
+      <img src="./docs/screenshots/viewer_transparent.png" alt="真透明 PNG 直透桌面演示" width="100%" />
+      <br/><sub><strong>真透明直透桌面</strong>：PNG / WebP / SVG / ICO 透明区域默认完全通透无黑框（不穿透点击），支持一键切换棋盘格/纯黑/纯白底图</sub>
+    </td>
+    <td width="58%" align="center">
+      <img src="./docs/screenshots/explorer_thumbnails.png" alt="Windows 11 资源管理器 55+ 格式全缩略图直显" width="100%" />
+      <br/><sub><strong>资源管理器 55+ 格式缩略图全补全</strong>：内置原生 COM <code>IThumbnailProvider</code>，保留系统自带缩略图并精准补齐 APNG / JXL / SVG / SVGZ / PSD / PSB / CUR / TGA / DDS / EXR / HDR / QOI / PNM / FF / HDP / CBZ / RAW 等缺失格式</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
+## 7 国语言原生适配与实时热切换
+
+Zero 首次启动自动识别 Windows 系统显示语言（`GetUserDefaultUILanguage()`），完整适配 **7 国语言**，并可在 **`F5 → 设置 → 常规`** 右上角下拉框中一键实时热切换（无需重启，含欢迎页、控制栏、文件列表、HUD、右键菜单、设置全分页、文件对话框及资源管理器右键菜单）。
+
+- **全语种零乱码排版**：中 / 英 / 西 / 法 / 俄采用便携无锁内置开源字体 **HarmonyOS Sans SC**；日语自动启用 **Yu Gothic UI**（`ja-JP` 原生字形）；韩语自动启用 **Malgun Gothic**（`ko-KR`）并通过 DirectWrite `IDWriteFontFallback` 挂接系统回退链，确保任意语言下语言列表中的 `한국어` 与多语种文件名均锐利清晰、零 `□□□` 方块。
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="./docs/screenshots/settings_i18n_dropdown_zh.png" alt="设置面板语言切换下拉框" width="100%" />
+      <br/><sub><strong>跟随系统自动识别 + 实时热切换</strong>（仅在 <code>F5 → 设置 → 常规</code> 切换，保持右键与主界面极简）</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="./docs/screenshots/settings_liquidglass_en.png" alt="英文版液态玻璃光学滑块设置界面" width="100%" />
+      <br/><sub><strong>English + Liquid Glass</strong>：实时调节折射 / 色散 / 磨砂 / 浓度 4 条光学滑块</sub>
+    </td>
+  </tr>
+</table>
+
+<table>
+  <tr>
+    <td width="33.3%" align="center">
+      <img src="./docs/screenshots/i18n_ja.png" alt="日本語 UI" width="100%" />
+      <br/><sub><strong>日本語</strong>（Yu Gothic UI 原生字形）</sub>
+    </td>
+    <td width="33.3%" align="center">
+      <img src="./docs/screenshots/i18n_ko.png" alt="한국어 UI" width="100%" />
+      <br/><sub><strong>한국어</strong>（Malgun Gothic 零乱码）</sub>
+    </td>
+    <td width="33.3%" align="center">
+      <img src="./docs/screenshots/i18n_ru.png" alt="Русский UI" width="100%" />
+      <br/><sub><strong>Русский</strong>（西里尔宽距自适应排版）</sub>
+    </td>
+  </tr>
+</table>
+
+| 语言 | 配置值 (`zero.toml`) | 系统自动匹配 | 渲染字体 |
+| :--- | :--- | :--- | :--- |
+| **跟随系统（默认）** | `auto` | 自动识别 Windows 显示语言（未收录语种默认回退 `en`） | 按实际语种自动切换 |
+| **简体中文** | `zh_cn` | 中文 (`0x04`) | HarmonyOS Sans SC（内置无锁） |
+| **English** | `en` | 英语 (`0x09`) 及默认回退 | HarmonyOS Sans SC |
+| **日本語** | `ja` | 日语 (`0x11`) | Yu Gothic UI (`ja-JP`) |
+| **한국어** | `ko` | 韩语 (`0x12`) | Malgun Gothic (`ko-KR`) |
+| **Español** | `es` | 西班牙语 (`0x0A`) | HarmonyOS Sans SC |
+| **Français** | `fr` | 法语 (`0x0C`) | HarmonyOS Sans SC |
+| **Русский** | `ru` | 俄语 (`0x19`) | HarmonyOS Sans SC |
+
+---
+
+## 核心特性一览
+
+- **极致交互细节**
+  - **底栏置底 + 无边框原比例 macOS Dock 缩略图栏**：打开图片默认 100% 纯净无遮挡；鼠标移至顶部仅唤出顶栏，移至底部显示紧凑控制胶囊，上方紧贴悬浮**无外框、无描边、不裁剪原比例**的 macOS Dock 缩略图栏（余弦钟形平滑放大、**悬停 Dock 滚动滚轮/横滑自动切换上下张照片**且后台异步无缝解码、首尾缩略图完整显示、边缘整卡缩放渐隐绝不半截裁切）。
+  - **切图默认锁定窗口大小**：通过底栏按钮、`F6` 文件列表、Dock、快捷键或鼠标侧键连续切图时保持窗口尺寸与菜单位置不变，方便连续操作（按 `0` 键重新适应原图比例，或在 `F5 → 浏览` 开关）。
+  - **按场景圆角与磁吸贴边**：空白欢迎页采用 `10px` 抗锯齿圆角，打开图片自动切换 `0px` 纯直角；窗口拖拽支持 `8px` 屏幕边缘磁吸（按住 `Shift` 临时跳过）；超长图（如 `960×9600`）放大时顶边不裁切，自由拖拽浏览全图。
+  - **单窗内嵌设置 & 一键配置迁移**：`F5` 设置与欢迎页统一为 `860×620` 单窗 5 页结构，支持记住窗口位置与 `zero.toml` 一键导出/导入（兼容命令行 `--export-config` / `--import-config`）。
+- **键鼠全自定义**
+  - 支持对左键单击/双击、右键单击、中键单击、滚轮上下、鼠标上下侧键（含侧键互换）及 21 项常用快捷键进行可视化下拉定制，右键单击单项即可快速清空/停用。
 
 <p align="center">
-  <a href="https://github.com/yinyues2/zero/releases/latest">⬇️ 下载 v1.0.10 便携版</a> ·
-  <a href="./LICENSE">📄 MIT License</a>
+  <img src="./docs/screenshots/settings_controls_zh.png" alt="F5 键鼠可视化下拉定制界面" width="76%" />
 </p>
+
+---
+
+## 支持格式全景（55+ 格式原片直出 + 资源管理器缩略图）
+
+| 类别 | 支持扩展名 | 解码与缩略图策略 |
+| :--- | :--- | :--- |
+| **常见与现代 Web** | `jpg` `jpeg` `jfif` `jpe` `jfi` `png` `apng` `webp`（静/动）`gif` `jxl` `avif` `avifs` `heic` `heif` `hif` | 原生解码 + Win11 WIC 内存流；系统已有格式保留原生缩略图，`apng`/`jxl` 等由 ZeroThumb 补全 |
+| **矢量与设计工程** | `svg` `svgz` `psd` `psb` | SVG 缩放任意倍率后台矢量重栅格化锐利无锯齿；PSD/PSB 纯 Rust 极速合成层解码 + 全量缩略图 |
+| **图标、印刷与 HDR** | `bmp` `dib` `rle` `ico` `cur` `tif` `tiff` `tga` `dds`（BC1~3/无压缩/DX10）`exr` `hdr` `rgbe` `qoi` `pnm` `pam` `pbm` `pgm` `ppm` `ff` `jxr` `wdp` `hdp` | 原生高动态浮点转 sRGB / 16-bit 支持；补齐全部缺失格式资源管理器缩略图 |
+| **相机 RAW（24+ 种）** | `cr2` `cr3` `crw` `nef` `nrw` `arw` `srf` `sr2` `dng` `raf` `orf` `rw2` `rwl` `pef` `srw` `3fr` `fff` `iiq` `mef` `mos` `erf` `kdc` `dcr` `mrw` `x3f` | 规范分段提取全尺寸内嵌 JPEG 预览 + 完整 EXIF 自动旋转（含奥林巴斯 `ORF` / 松下 `RW2`）+ WIC 回退 |
+| **免解压漫画图包** | `cbz` `zip` | 毫秒级整包读入内存直接翻页浏览，零临时文件落地、零文件锁定，并支持 `.cbz` 封面缩略图 |
 
 ---
 
 ## 快速上手
 
-1. 前往 [Releases](https://github.com/yinyues2/zero/releases/latest) 下载 `Zero-v1.0.10-win11-x64.zip`（便携绿色版，无需安装，不写后台服务）。
-2. 解压至任意目录，直接运行 `Zero.exe` 或将图片拖入窗口即可查看。
-3. 如需接入右键菜单「在 Zero 中打开」、设为默认看图程序，或补全 Windows 资源管理器缺失格式缩略图，按 `F5` 打开内置「设置 → 关联」一键开关（仅当前用户 `HKCU`，无需管理员权限，关闭即零残留清理）。
+1. 前往 [GitHub Releases](https://github.com/yinyues2/zero/releases/latest) 下载 `Zero-v1.1.0-win11-x64.zip`（便携绿色版，解压即用，不写后台服务）。
+2. 双击运行 `Zero.exe`，或直接将图片、文件夹、`.cbz`/`.zip` 拖入窗口即可查看。
+3. 如需开启右键菜单「在 Zero 中打开」、设为 Windows 默认看图程序或补全资源管理器缺失格式缩略图，按 `F5` 打开「设置 → 关联」一键开关（仅当前用户 `HKCU`，无需管理员权限，关闭即零残留清理）。
 
-## 核心特性
+---
 
-- **极致干净 · 零后台 · 零文件占用**
-  - 单一原生可执行文件（`Zero.exe`，`~7.2 MB`），无托盘常驻、无后台进程、无遥测联网。
-  - 启动瞬间脱离所在目录句柄；图片、壁纸与内置鸿蒙字体均按 `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE` 毫秒级读入内存后**立即关闭文件句柄**（禁用 `mmap`）。**即使图片正在查看中，也可直接删除、重命名或移动图片及其所在文件夹，绝不提示“文件被占用”**。
-  - 中键单击或 `Esc` 关闭后立刻释放全部内存与显存退出（实测退出 `~17 ms`，常规运行内存 `~45 MB`，静置 CPU/GPU `0.00%`）。
-- **无边框精简交互 · 零闪屏常驻舞台画布缩放**
-  - **DirectComposition 常驻工作区透明舞台画布 & 零啸叫严格物理 VBlank 节拍**：DirectComposition 窗口模式下画布常驻当前显示器工作区（窗口外像素 `alpha = 0` 完全透明且硬件鼠标穿透桌面），连续滚轮缩放、拖拽、切图与打开内置设置期间**零 `SetWindowPos`、零换链、零坐标偏移**；采用 `DwmFlush()` 物理合成器垂直同步 + Windows 11 高精度内核定时器（自动探测当前显示器 `60~540 Hz` 真实刷新率）双保险节拍 + `FLIP_DISCARD` 双缓冲与事件合并，严格按显示器原生刷新率 `1:1` 同步提交，彻底消除 DirectComposition 异步提交触发千帧空跑导致的显卡供电电感啸叫，并配合 `NonRudeHWND` 与恒定缩放联合区域彻底根治大面积闪屏、抖动与任务栏误闪；并在画面正中柔和浮现当前倍率（`%`）。
-  - **高刷顺滑交互 & 静置零开销**：UI 弹簧、macOS Dock 缩放波与滚轮切图期间锁定原生硬件刷新率丝滑渲染，动画收口后立即回落 `GetMessageW` 阻塞（实测静置 `0.00%` CPU/GPU）；超长图（如 `960×9600`）放大时按光标与顶边精准锚定不丢顶部细节，搭配自由拖拽与 `8px` 边缘磁吸贴边（按住 `Shift` 临时跳过）。
-  - **切图默认锁定窗口大小 · 菜单与 Dock 零位移连点**：通过底栏 `|<` / `>|`、`F6` 文件列表、macOS Dock、快捷键或鼠标侧键连续切图（及旋转）时，默认保持当前窗口尺寸与位置不变，顶栏/底栏/Dock/文件列表像素级不动方便连续点选（可在 `F5 → 浏览` 随时切换「切换图片保持窗口大小」，按 `0` 键或重新打开新文件即可重新贴合图片比例）。
-  - **底栏置底 + 无边框原比例 macOS Dock 缩略图栏 + 悬停滚轮自动切图**：打开图片默认 100% 纯净无遮挡；移至顶部仅显顶栏，移至底部在最底端显示紧凑控制胶囊，上方紧贴悬浮**无外框、无描边、不裁剪原比例**的 macOS Dock 缩略图栏（支持余弦钟形平滑放大、**鼠标悬停 Dock 滚动滚轮/触摸板横滑自动切换上下张照片**并后台异步无缝解码不卡动画、拖拽甩动与点击秒切；首张与末张默认留白完整显示、放大不裁边，滚动溢出边缘采用原比例整卡缩放渐隐，绝无半截裁切；全部缩略图在后台线程纯内存无锁解码，零磁盘缓存、零文件句柄占用）；打开 `F6` 文件列表或 `Tab` 信息卡片时自动分栏避让，从小窗到大屏全尺寸均实现零遮挡、零错位。
-  - **按场景圆角 & 真透明画布**：空白欢迎页采用 `10px` 抗锯齿圆角，打开图片自动切换 `0px` 纯直角；PNG / WebP / SVG / ICO 等透明图默认真透明画布直透桌面且不穿透点击。
-  - **直出 100% 原片 & 无损 GPU 管线优化**：D3D11 Flip-Model + 64 位视口子图裁剪 + 无分支 Horner Mitchell-Netravali 4×4 HLSL（不透明图零冗余通道快路径 + 缩小自动抗锯齿 Mip 选择）+ 静态画面毛玻璃背景缓存，不做模糊首屏，不叠加滤镜，不做编辑功能；`.svg` / `.svgz` 矢量图放大时由常驻后台线程按视口实时重栅格化，任意倍率均保持锐利边缘；支持 ICC 广色域、完整 EXIF 自动旋转（含奥林巴斯 `.orf` / 松下 `.rw2`）与 `>8192px` 巨图 GPU 自动分块。
-- **双主题视觉体系 · 16 款 HLSL 动态壁纸 · 可调通透液态玻璃**
-  - **鸿蒙开源字体便携排版**：随包携带 `HarmonyOS Sans SC`（`fonts\`），经 DirectWrite 内存无锁加载。
-  - **清爽卡片（默认）**：内置 6 款背景 + 自定义无留白 `cover` 壁纸 + 8 款专业配色与自定义取色器（WCAG 自动对比度适配）。
-  - **液态玻璃（一键切换）**：中央玻璃默认零雾化通透（`磨砂 = 0%`），在 `F5 → 常规` 提供「折射 / 色散 / 磨砂 / 浓度」4 条实时滑块；内置 16 款 8 大引擎原生 HLSL 动态壁纸（移窗与打开菜单期间均不暂停），BT.709 亮度探测自动适配明暗文字对比度。
-  - **统一单窗内嵌设置 & 一键配置迁移**：`F5` 设置与空白页统一为 `860×620` 单窗内嵌 5 页结构（常规 / 浏览 / 键鼠 / 关联 / 关于），支持记忆窗口位置与 `zero.toml` 一键导出/导入（亦支持 CLI `--export-config` / `--import-config`）。
-- **55+ 格式全支持 & Windows 11 资源管理器全格式缩略图补全**
-  - 原生解码 JPEG（`.jpg/.jpeg/.jfif/.jpe/.jfi`）、PNG、APNG、WebP（静/动）、GIF、JPEG XL (`.jxl`)、SVG/SVGZ、Photoshop (`.psd`/`.psb`)、OpenEXR (`.exr`)、Radiance HDR (`.hdr`/`.rgbe`)、DDS（BC1~BC3 及无压缩/DX10）、TGA、QOI、TIFF、BMP/DIB/RLE、ICO、CUR、PNM/PAM/PBM/PGM/PPM、Farbfeld (`.ff`)、24 种相机 RAW（CR2/CR3/CRW/NEF/NRW/ARW/SRF/SR2/DNG/RAF/ORF/RW2/RWL/PEF/SRW/3FR/FFF/IIQ/MEF/MOS/Erf/KDC/DCR/MRW/X3F）+ Windows 11 WIC（HEIC/HEIF/HIF/AVIF/AVIFS/JXR/WDP/HDP）+ `.cbz`/`.zip` 内存无锁直看。
-  - **搭配 Windows 自带缩略图实现全量直显**：内置原生 COM `IThumbnailProvider`（`IInitializeWithStream` 按需由系统 `DllHost.exe` 隔离加载，直接复用 Windows 原生缩略图缓存、零后台进程、零文件占用），保持 JPG/PNG/WebP/HEIC/AVIF/标准 RAW 使用系统自带缩略图，仅精准补全系统缺失格式（APNG / JXL / SVG / SVGZ / PSD / PSB / CUR / TGA / DDS / EXR / HDR / RGBE / QOI / PNM / PAM / PBM / PGM / PPM / FF / HDP / CBZ 及扩展 RAW），在 `F5 → 关联` 中可随时一键开关与刷新（纯 `HKCU`，关闭即零残留卸载）。
+## 默认键鼠操作
 
-## 默认键鼠操作（均可在 `F5 → 键鼠` 下拉选择自定义，右键单项停用）
+所有键鼠动作均可在 **`F5 → 键鼠`** 中通过下拉菜单自由改绑或右键单项停用：
 
 | 操作 | 默认功能 |
 | :--- | :--- |
-| **滚轮上 / 下** | 画面上：中心锚定无闪屏整窗放大 / 缩小（居中显示 `%`）；悬停底栏 Dock 缩略图上：自动切换上一张 / 下一张照片 |
-| **滚轮中键单击** | 立即关闭并释放 |
-| **鼠标上侧键 / 下侧键** | 下一张 / 上一张（支持互换或改绑） |
+| **滚轮上 / 下** | 画面上：中心锚定无闪屏整窗放大 / 缩小（居中柔和显示 `%`）；悬停 Dock 缩略图：自动切换上一张 / 下一张照片 |
+| **滚轮中键单击** | 立即关闭并释放退出 |
+| **鼠标上侧键 / 下侧键** | 下一张 / 上一张（支持一键互换或改绑） |
 | **左键按住拖动** | 窗口模式零顿挫拖动（`8px` 磁吸，`Shift` 跳过）；全屏/超屏内平移 |
 | **左键单击** | 自动收起已打开的浮层/文件列表，否则默认留空（可自定义） |
 | **左键双击** | 全屏 / 退出全屏 |
-| **右键单击** | 右键菜单（支持在 `F5 → 键鼠` 自由改绑或停用） |
+| **右键单击** | 打开右键菜单（可改绑或停用） |
 | **`F5` / `F6` / `Ctrl+F1`** | 设置 / 文件列表 / 图片属性 |
 | **`F2` / `F3` / `F4`** | 打开文件夹 / 打开图片 / 关闭图片 |
 | **`1` / `2` / `3` / `4` / `0` / `6`** | 50% / 原分辨率 / 150% / 200% / 适应屏幕 / 最大化 |
-| **`R` / `L` / `H` / `V`** | 顺时针 / 逆时针旋转 90° / 水平翻转 / 垂直翻转（纯视图只读） |
-| **`Tab`** | 显隐左上角分组图片信息浮层 |
+| **`R` / `L` / `H` / `V`** | 顺时针 / 逆时针旋转 90° / 水平翻转 / 垂直翻转（纯视图只读不改原图） |
+| **`Tab`** | 显隐左上角分组图片信息浮层（HUD） |
 | **`Space` / `,` / `.`** | 动图播放暂停 / 上一帧 / 下一帧（仅动图生效） |
 | **`Esc`** | 优先关闭设置/浮层/文件列表，无浮层时立即退出 |
-| **`Ctrl+T` / `Ctrl+C` / `Ctrl+Shift+C` / `Ctrl+E`** | 窗口置顶 / 复制图片 / 复制路径 / 定位文件 |
+| **`Ctrl+T` / `Ctrl+C` / `Ctrl+Shift+C` / `Ctrl+E`** | 窗口置顶 / 复制图片 / 复制路径 / 资源管理器定位文件 |
+
+---
 
 ## 从源码构建
 
-需要 Windows 11 SDK（含 `fxc.exe` 与 `rc.exe`）、Visual Studio Build Tools（MSVC）及 Rust `stable-x86_64-pc-windows-msvc`：
+构建环境要求：Windows 11 SDK（含 `fxc.exe` 与 `rc.exe`）、Visual Studio Build Tools（MSVC）及 Rust `stable-x86_64-pc-windows-msvc`。
 
 ```powershell
+# 1. 编译 ZeroThumb.dll 并内嵌构建单文件 Zero.exe 至 dist\
 .\scripts\build_dist.ps1
+
+# 2. 运行全套单元/集成测试、GPU 1:1 零误差与巨图分块自检、零文件锁定与缩略图回归验证
 .\scripts\verify_all.ps1
 ```
 
 产物输出至 `dist\Zero.exe`、`dist\fonts\HarmonyOS_Sans_SC_*.ttf` 与 `dist\zero.example.toml`。
+
+---
 
 ## 开源许可 (License)
 

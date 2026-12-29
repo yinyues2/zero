@@ -14,7 +14,9 @@ mod window;
 
 use std::path::PathBuf;
 
-use zero_core::{decode_file_unlocked, detach_working_directory, DecodedFrame, ZeroConfig};
+use zero_core::{
+    decode_file_unlocked, detach_working_directory, DecodedFrame, LanguagePref, ZeroConfig,
+};
 
 fn main() {
     // 1. Parse CLI arguments and canonicalize path BEFORE detaching CWD
@@ -22,6 +24,7 @@ fn main() {
     let mut no_activate = false;
     let mut self_test_gpu = false;
     let mut self_test_prefs_ms: Option<u32> = None;
+    let mut lang_override: Option<LanguagePref> = None;
     let mut export_cfg_path: Option<PathBuf> = None;
     let mut import_cfg_path: Option<PathBuf> = None;
     let mut reg_ctx: Option<bool> = None;
@@ -39,6 +42,11 @@ fn main() {
                     let _ = it.next();
                 }
                 self_test_prefs_ms = Some(parsed.unwrap_or(350));
+            }
+            "--lang" => {
+                if let Some(code) = it.next() {
+                    lang_override = LanguagePref::from_cli_str(&code);
+                }
             }
             "--export-config" => {
                 if let Some(p_str) = it.next() {
@@ -114,7 +122,13 @@ fn main() {
 
     if let Some(enable) = reg_ctx {
         if let Ok(exe) = std::env::current_exe() {
-            let code = if integration::set_context_menu_enabled(enable, &exe).is_ok() {
+            let exe_dir = integration::get_current_exe_dir();
+            let cfg = ZeroConfig::load_or_default(&exe_dir);
+            let lang = lang_override
+                .map(|p| p.resolve())
+                .unwrap_or_else(|| cfg.general.effective_language());
+            let code = if integration::set_context_menu_enabled_for_lang(enable, &exe, lang).is_ok()
+            {
                 0
             } else {
                 1
@@ -133,6 +147,7 @@ fn main() {
             None,
             true,
             Some((prefs_window::PrefsTab::General, Some(ms))),
+            lang_override,
         )
         .is_ok()
         {
@@ -146,7 +161,7 @@ fn main() {
     // Automatically deploy/update missing-format Windows Explorer thumbnail handler when already integrated
     integration::auto_sync_shell_thumbnails_if_associated();
 
-    if window::run_viewer(file_arg, no_activate).is_err() {
+    if window::run_viewer(file_arg, no_activate, lang_override).is_err() {
         std::process::exit(1);
     }
 }

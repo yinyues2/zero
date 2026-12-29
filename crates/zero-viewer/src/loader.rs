@@ -18,6 +18,9 @@ static NEXT_LIBRARY_ID: AtomicU64 = AtomicU64::new(1);
 const THUMB_PIXEL_SIZE: u32 = 112;
 const THUMB_RAM_CAPACITY: usize = 384;
 const THUMB_WINDOW_RADIUS: usize = 48;
+/// Soft decoded-RGBA RAM cap for the 5-slot neighbor cache (normal 4K/24MP photos keep all 5 slots;
+/// giant 100MP TIFF/PSD sequences cap gracefully at >=2 slots instead of ballooning gigabytes).
+const LRU_MAX_BYTES: usize = 256 * 1024 * 1024;
 
 pub enum SourceKind {
     Folder {
@@ -386,6 +389,123 @@ impl Drop for AsyncSwitchPool {
     }
 }
 
+/// Single persistent latest-wins neighbor prefetcher (replaces per-keypress thread spawning).
+struct PrefetchWorker {
+    generation: Arc<AtomicU64>,
+    queue_cv: Arc<(Mutex<Option<(u64, Vec<usize>)>>, Condvar)>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl PrefetchWorker {
+    fn spawn(
+        source: &SourceKind,
+        decode_opts: DecodeOptions,
+        cache: Arc<Mutex<LruCache>>,
+    ) -> Option<Self> {
+        let total = match source {
+            SourceKind::Folder { files } => files.len(),
+            SourceKind::Archive { archive, .. } => archive.len(),
+        };
+        if total <= 1 {
+            return None;
+        }
+        let generation = Arc::new(AtomicU64::new(0));
+        let queue_cv = Arc::new((Mutex::new(None::<(u64, Vec<usize>)>), Condvar::new()));
+        let cancelled = Arc::new(AtomicBool::new(false));
+
+        let folder_files: Option<Arc<Vec<PathBuf>>> = match source {
+            SourceKind::Folder { files } => Some(Arc::new(files.clone())),
+            SourceKind::Archive { .. } => None,
+        };
+        let archive_arc: Option<Arc<MemoryArchive>> = match source {
+            SourceKind::Archive { archive, .. } => Some(Arc::clone(archive)),
+            SourceKind::Folder { .. } => None,
+        };
+
+        let gen_w = Arc::clone(&generation);
+        let cv_w = Arc::clone(&queue_cv);
+        let cancel_w = Arc::clone(&cancelled);
+
+        thread::spawn(move || loop {
+            let batch = {
+                let (lock, cvar) = &*cv_w;
+                let mut guard = match lock.lock() {
+                    Ok(g) => g,
+                    Err(_) => break,
+                };
+                loop {
+                    if cancel_w.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if let Some(item) = guard.take() {
+                        break item;
+                    }
+                    guard = match cvar.wait(guard) {
+                        Ok(g) => g,
+                        Err(_) => return,
+                    };
+                }
+            };
+            let (my_gen, targets) = batch;
+            for idx in targets {
+                if cancel_w.load(Ordering::Acquire) || gen_w.load(Ordering::Acquire) != my_gen {
+                    break;
+                }
+                if cache.lock().map(|c| c.contains(idx)).unwrap_or(false) {
+                    continue;
+                }
+                let decoded = if let Some(ref files) = folder_files {
+                    files
+                        .get(idx)
+                        .and_then(|p| decode_file_unlocked_with_opts(p, decode_opts).ok())
+                } else if let Some(ref arc) = archive_arc {
+                    arc.read_entry(idx).ok().and_then(|(name, bytes)| {
+                        let ext = Path::new(&name).extension().and_then(|s| s.to_str());
+                        decode_bytes_with_opts(&bytes, ext, None, decode_opts).ok()
+                    })
+                } else {
+                    None
+                };
+                if cancel_w.load(Ordering::Acquire) || gen_w.load(Ordering::Acquire) != my_gen {
+                    break;
+                }
+                if let Some(img) = decoded {
+                    if let Ok(mut c) = cache.lock() {
+                        c.insert(idx, Arc::new(img));
+                    }
+                }
+            }
+        });
+
+        Some(Self {
+            generation,
+            queue_cv,
+            cancelled,
+        })
+    }
+
+    fn schedule(&self, targets: Vec<usize>) {
+        let next_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let (lock, cvar) = &*self.queue_cv;
+        if let Ok(mut g) = lock.lock() {
+            *g = Some((next_gen, targets));
+            cvar.notify_one();
+        }
+    }
+}
+
+impl Drop for PrefetchWorker {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        let (lock, cvar) = &*self.queue_cv;
+        if let Ok(mut g) = lock.lock() {
+            *g = None;
+            cvar.notify_all();
+        }
+    }
+}
+
 pub struct ImageLibrary {
     library_id: u64,
     source: SourceKind,
@@ -394,7 +514,7 @@ pub struct ImageLibrary {
     prefetch_enabled: bool,
     decode_opts: DecodeOptions,
     cache: Arc<Mutex<LruCache>>,
-    generation: Arc<Mutex<u64>>,
+    prefetch_worker: Option<PrefetchWorker>,
     thumb_pool: Option<ThumbPool>,
     async_switch: Option<AsyncSwitchPool>,
     notify_hwnd: usize,
@@ -403,14 +523,24 @@ pub struct ImageLibrary {
 
 struct LruCache {
     capacity: usize,
+    max_bytes: usize,
+    total_bytes: usize,
     order: VecDeque<usize>,
     map: HashMap<usize, Arc<DecodedImage>>,
+}
+
+fn approx_image_bytes(img: &DecodedImage) -> usize {
+    let frames_bytes: usize = img.frames.iter().map(|f| f.rgba.len()).sum();
+    let vec_bytes = img.vector_svg_data.as_ref().map(|v| v.len()).unwrap_or(0);
+    frames_bytes.saturating_add(vec_bytes)
 }
 
 impl LruCache {
     fn new(capacity: usize) -> Self {
         Self {
             capacity,
+            max_bytes: LRU_MAX_BYTES,
+            total_bytes: 0,
             order: VecDeque::new(),
             map: HashMap::new(),
         }
@@ -429,16 +559,26 @@ impl LruCache {
     }
 
     fn insert(&mut self, idx: usize, img: Arc<DecodedImage>) {
-        if self.map.contains_key(&idx) {
+        let add_bytes = approx_image_bytes(&img);
+        if let Some(old_img) = self.map.remove(&idx) {
+            self.total_bytes = self.total_bytes.saturating_sub(approx_image_bytes(&old_img));
             if let Some(pos) = self.order.iter().position(|&k| k == idx) {
                 self.order.remove(pos);
             }
-        } else if self.order.len() >= self.capacity {
-            if let Some(old) = self.order.pop_front() {
-                self.map.remove(&old);
+        }
+        while self.order.len() >= self.capacity
+            || (self.order.len() >= 2 && self.total_bytes.saturating_add(add_bytes) > self.max_bytes)
+        {
+            if let Some(old_k) = self.order.pop_front() {
+                if let Some(evicted) = self.map.remove(&old_k) {
+                    self.total_bytes = self.total_bytes.saturating_sub(approx_image_bytes(&evicted));
+                }
+            } else {
+                break;
             }
         }
         self.order.push_back(idx);
+        self.total_bytes = self.total_bytes.saturating_add(add_bytes);
         self.map.insert(idx, img);
     }
 
@@ -449,6 +589,7 @@ impl LruCache {
     fn clear(&mut self) {
         self.order.clear();
         self.map.clear();
+        self.total_bytes = 0;
     }
 }
 
@@ -485,6 +626,7 @@ impl ImageLibrary {
         };
         let library_id = NEXT_LIBRARY_ID.fetch_add(1, Ordering::Relaxed);
         let cache = Arc::new(Mutex::new(LruCache::new(5)));
+        let prefetch_worker = PrefetchWorker::spawn(&source, decode_opts, Arc::clone(&cache));
         let thumb_pool = ThumbPool::spawn(&source, index, decode_opts);
         let async_switch = AsyncSwitchPool::spawn(library_id, &source, decode_opts, Arc::clone(&cache));
         Ok(Self {
@@ -495,7 +637,7 @@ impl ImageLibrary {
             prefetch_enabled,
             decode_opts,
             cache,
-            generation: Arc::new(Mutex::new(1)),
+            prefetch_worker,
             thumb_pool,
             async_switch,
             notify_hwnd: 0,
@@ -591,6 +733,7 @@ impl ImageLibrary {
 
     fn respawn_thumb_pool(&mut self) {
         self.library_id = NEXT_LIBRARY_ID.fetch_add(1, Ordering::Relaxed);
+        self.prefetch_worker = PrefetchWorker::spawn(&self.source, self.decode_opts, Arc::clone(&self.cache));
         self.thumb_pool = ThumbPool::spawn(&self.source, self.index, self.decode_opts);
         self.async_switch = AsyncSwitchPool::spawn(
             self.library_id,
@@ -791,53 +934,8 @@ impl ImageLibrary {
         if targets.is_empty() {
             return;
         }
-
-        let gen = {
-            let mut g = self.generation.lock().unwrap();
-            *g += 1;
-            *g
-        };
-        let gen_ref = Arc::clone(&self.generation);
-        let cache_ref = Arc::clone(&self.cache);
-        let opts = self.decode_opts;
-
-        match &self.source {
-            SourceKind::Folder { files } => {
-                let jobs: Vec<(usize, PathBuf)> = targets
-                    .into_iter()
-                    .filter_map(|i| files.get(i).cloned().map(|p| (i, p)))
-                    .collect();
-                thread::spawn(move || {
-                    for (idx, path) in jobs {
-                        if *gen_ref.lock().unwrap() != gen {
-                            break;
-                        }
-                        if let Ok(img) = decode_file_unlocked_with_opts(&path, opts) {
-                            if let Ok(mut c) = cache_ref.lock() {
-                                c.insert(idx, Arc::new(img));
-                            }
-                        }
-                    }
-                });
-            }
-            SourceKind::Archive { archive, .. } => {
-                let arc = Arc::clone(archive);
-                thread::spawn(move || {
-                    for idx in targets {
-                        if *gen_ref.lock().unwrap() != gen {
-                            break;
-                        }
-                        if let Ok((name, bytes)) = arc.read_entry(idx) {
-                            let ext = Path::new(&name).extension().and_then(|s| s.to_str());
-                            if let Ok(img) = decode_bytes_with_opts(&bytes, ext, None, opts) {
-                                if let Ok(mut c) = cache_ref.lock() {
-                                    c.insert(idx, Arc::new(img));
-                                }
-                            }
-                        }
-                    }
-                });
-            }
+        if let Some(ref worker) = self.prefetch_worker {
+            worker.schedule(targets);
         }
     }
 }

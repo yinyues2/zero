@@ -36,10 +36,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP,
 };
-use zero_core::UiTheme;
+use zero_core::{UiLang, UiTheme};
 
 use crate::glass::{capture_screen_bgra, draw_glass_text, GlassQuad, Spring1D, StandaloneGlassSurface};
-use crate::typography::create_text_format;
+use crate::typography::create_text_format_for_lang;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
@@ -100,6 +100,7 @@ impl MenuEntry {
 
 struct MenuShared {
     theme: UiTheme,
+    lang: UiLang,
     card_is_dark: bool,
     accent_rgb: [f32; 3],
     dpi_scale: f32,
@@ -226,33 +227,50 @@ fn measure_panel(entries: &[MenuEntry], s: f32, is_glass: bool) -> (i32, i32, Ve
     y += pad_y;
     let total_w = (30.0 * s + max_label_px + 24.0 * s + max_short_px + 18.0 * s)
         .round()
-        .clamp(188.0 * s, 344.0 * s) as i32;
+        .clamp(188.0 * s, 396.0 * s) as i32;
     (total_w, y.round() as i32, rects)
 }
 
 fn estimate_text_width(text: &str, font_px: f32) -> f32 {
     let mut w = 0.0f32;
     for ch in text.chars() {
-        if ch.is_ascii() {
+        let cp = ch as u32;
+        if cp < 0x80 {
             w += font_px * 0.56;
-        } else {
+        } else if (0x1100..=0x11FF).contains(&cp)
+            || (0x2E80..=0xA4CF).contains(&cp)
+            || (0xAC00..=0xD7AF).contains(&cp)
+            || (0xF900..=0xFAFF).contains(&cp)
+            || (0xFE10..=0xFE6F).contains(&cp)
+            || (0xFF00..=0xFF60).contains(&cp)
+            || (0x20000..=0x2FA1F).contains(&cp)
+        {
             w += font_px * 1.02;
+        } else {
+            // Latin extended (Spanish/French accents), Cyrillic (Russian), Greek, punctuation
+            w += font_px * 0.60;
         }
     }
     w
 }
 
-unsafe fn create_text_formats(dw: &IDWriteFactory, s: f32) -> Option<(IDWriteTextFormat, IDWriteTextFormat)> {
-    let left = create_text_format(
+unsafe fn create_text_formats(
+    dw: &IDWriteFactory,
+    s: f32,
+    lang: UiLang,
+) -> Option<(IDWriteTextFormat, IDWriteTextFormat)> {
+    let left = create_text_format_for_lang(
         dw,
+        lang,
         12.5 * s,
         DWRITE_FONT_WEIGHT_NORMAL,
         DWRITE_TEXT_ALIGNMENT_LEADING,
         DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
         true,
     )?;
-    let right = create_text_format(
+    let right = create_text_format_for_lang(
         dw,
+        lang,
         11.0 * s,
         DWRITE_FONT_WEIGHT_NORMAL,
         DWRITE_TEXT_ALIGNMENT_TRAILING,
@@ -302,11 +320,11 @@ unsafe fn spawn_panel(
     is_sub: bool,
     shared: Rc<RefCell<MenuShared>>,
 ) -> Option<HWND> {
-    let (s, is_glass) = {
+    let (s, is_glass, lang) = {
         let sh = shared.borrow();
-        (sh.dpi_scale, sh.theme == UiTheme::LiquidGlass)
+        (sh.dpi_scale, sh.theme == UiTheme::LiquidGlass, sh.lang)
     };
-    let (w, h, row_rects) = measure_panel(&entries, s, true);
+    let (w, h, row_rects) = measure_panel(&entries, s, is_glass);
 
     let hmon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
     let mut mi = MONITORINFO {
@@ -364,7 +382,7 @@ unsafe fn spawn_panel(
             surface.render_silk_backdrop(0.35, 1.0);
         }
     }
-    let (fmt_left, fmt_right) = create_text_formats(&surface.dwrite, s)?;
+    let (fmt_left, fmt_right) = create_text_formats(&surface.dwrite, s, lang)?;
 
     let panel = Box::new(MenuPanel {
         is_sub,
@@ -846,6 +864,7 @@ pub fn show_popup_menu(
     screen_y: i32,
     entries: Vec<MenuEntry>,
     theme: UiTheme,
+    lang: UiLang,
     card_is_dark: bool,
     accent_rgb: [f32; 3],
 ) -> Option<u32> {
@@ -855,6 +874,7 @@ pub fn show_popup_menu(
 
         let shared = Rc::new(RefCell::new(MenuShared {
             theme,
+            lang,
             card_is_dark,
             accent_rgb,
             dpi_scale,

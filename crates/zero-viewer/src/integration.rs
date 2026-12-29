@@ -19,12 +19,12 @@ use windows::Win32::UI::Shell::{
     SHCNE_ASSOCCHANGED, SHCNF_FLUSH, SHCNF_IDLIST, SIGDN_FILESYSPATH,
 };
 
-use zero_core::{parse_hex_color, ACCENT_PRESETS, SUPPORTED_IMAGE_EXTS};
+use zero_core::{detect_system_language, parse_hex_color, strings, UiLang, ACCENT_PRESETS, SUPPORTED_IMAGE_EXTS};
 
 /// Dedicated COM CLSID for `ZeroThumb.dll` (`IThumbnailProvider` + `IInitializeWithStream`).
 pub const ZERO_THUMB_CLSID: &str = "{8F4E29C1-5B73-4D6A-9E18-3A2C7B0F5D41}";
 const SHELLEX_THUMB_IID: &str = "{e357fccd-a995-4576-b01f-234630154e96}";
-const SHELL_THUMB_REV: &str = "1.0.10";
+const SHELL_THUMB_REV: &str = "1.1.0";
 
 /// `ZeroThumb.dll` embedded at release build time so `dist\` remains a single-EXE portable package.
 const EMBEDDED_THUMB_DLL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ZeroThumb.dll"));
@@ -481,27 +481,37 @@ pub fn is_default_app_registered() -> bool {
     reg_key_exists(r"Software\Zero\Capabilities")
 }
 
+#[allow(dead_code)]
 pub fn set_context_menu_enabled(enabled: bool, exe_path: &Path) -> Result<(), String> {
+    set_context_menu_enabled_for_lang(enabled, exe_path, detect_system_language())
+}
+
+pub fn set_context_menu_enabled_for_lang(
+    enabled: bool,
+    exe_path: &Path,
+    lang: UiLang,
+) -> Result<(), String> {
+    let loc = strings(lang);
     let exe_str = exe_path.to_string_lossy();
     let cmd = format!("\"{exe_str}\" \"%1\"");
     let icon = format!("\"{exe_str}\",0");
 
     if enabled {
         let base = r"Software\Classes\SystemFileAssociations\image\shell\ZeroViewer";
-        reg_set_sz(base, None, "在 Zero 中打开")?;
-        reg_set_sz(base, Some("MUIVerb"), "在 Zero 中打开")?;
+        reg_set_sz(base, None, loc.shell_ctx_verb)?;
+        reg_set_sz(base, Some("MUIVerb"), loc.shell_ctx_verb)?;
         reg_set_sz(base, Some("Icon"), &icon)?;
         reg_set_sz(&format!(r"{base}\command"), None, &cmd)?;
 
         for ext in SUPPORTED_IMAGE_EXTS.iter().chain(["cbz"].iter()) {
             let sk = format!(r"Software\Classes\SystemFileAssociations\.{ext}\shell\ZeroViewer");
-            reg_set_sz(&sk, None, "在 Zero 中打开")?;
-            reg_set_sz(&sk, Some("MUIVerb"), "在 Zero 中打开")?;
+            reg_set_sz(&sk, None, loc.shell_ctx_verb)?;
+            reg_set_sz(&sk, Some("MUIVerb"), loc.shell_ctx_verb)?;
             reg_set_sz(&sk, Some("Icon"), &icon)?;
             reg_set_sz(&format!(r"{sk}\command"), None, &cmd)?;
         }
 
-        set_default_app_registered(true, exe_path)?;
+        set_default_app_registered_for_lang(true, exe_path, lang)?;
     } else {
         reg_delete_tree(r"Software\Classes\SystemFileAssociations\image\shell\ZeroViewer");
         for ext in SUPPORTED_IMAGE_EXTS.iter().chain(["cbz"].iter()) {
@@ -511,7 +521,7 @@ pub fn set_context_menu_enabled(enabled: bool, exe_path: &Path) -> Result<(), St
             reg_delete_key_if_empty(&sfa_shell);
             reg_delete_key_if_empty(&sfa_ext);
         }
-        set_default_app_registered(false, exe_path)?;
+        set_default_app_registered_for_lang(false, exe_path, lang)?;
     }
 
     notify_shell();
@@ -519,27 +529,37 @@ pub fn set_context_menu_enabled(enabled: bool, exe_path: &Path) -> Result<(), St
     Ok(())
 }
 
+#[allow(dead_code)]
 pub fn set_default_app_registered(enabled: bool, exe_path: &Path) -> Result<(), String> {
+    set_default_app_registered_for_lang(enabled, exe_path, detect_system_language())
+}
+
+pub fn set_default_app_registered_for_lang(
+    enabled: bool,
+    exe_path: &Path,
+    lang: UiLang,
+) -> Result<(), String> {
+    let loc = strings(lang);
     let exe_str = exe_path.to_string_lossy();
     let cmd = format!("\"{exe_str}\" \"%1\"");
     let icon = format!("\"{exe_str}\",0");
 
     if enabled {
-        reg_set_sz(r"Software\Classes\Zero.ImageFile", None, "Zero (零) 图片")?;
+        reg_set_sz(r"Software\Classes\Zero.ImageFile", None, loc.shell_file_type)?;
         reg_set_sz(r"Software\Classes\Zero.ImageFile\DefaultIcon", None, &icon)?;
-        reg_set_sz(r"Software\Classes\Zero.ImageFile\shell\open", Some("FriendlyAppName"), "Zero (零)")?;
+        reg_set_sz(r"Software\Classes\Zero.ImageFile\shell\open", Some("FriendlyAppName"), loc.app_title_blank)?;
         reg_set_sz(r"Software\Classes\Zero.ImageFile\shell\open\command", None, &cmd)?;
 
         reg_set_sz(
             r"Software\Classes\Applications\Zero.exe",
             Some("FriendlyAppName"),
-            "Zero (零)",
+            loc.app_title_blank,
         )?;
         reg_set_sz(r"Software\Classes\Applications\Zero.exe\DefaultIcon", None, &icon)?;
         reg_set_sz(
             r"Software\Classes\Applications\Zero.exe\shell\open",
             Some("FriendlyAppName"),
-            "Zero (零)",
+            loc.app_title_blank,
         )?;
         reg_set_sz(
             r"Software\Classes\Applications\Zero.exe\shell\open\command",
@@ -547,11 +567,11 @@ pub fn set_default_app_registered(enabled: bool, exe_path: &Path) -> Result<(), 
             &cmd,
         )?;
 
-        reg_set_sz(r"Software\Zero\Capabilities", Some("ApplicationName"), "Zero (零)")?;
+        reg_set_sz(r"Software\Zero\Capabilities", Some("ApplicationName"), loc.app_title_blank)?;
         reg_set_sz(
             r"Software\Zero\Capabilities",
             Some("ApplicationDescription"),
-            "Zero (零) — 极速无边框图片查看器",
+            loc.shell_app_desc,
         )?;
         for ext in SUPPORTED_IMAGE_EXTS.iter().chain(["cbz"].iter()) {
             reg_set_sz(

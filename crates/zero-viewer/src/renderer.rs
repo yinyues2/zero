@@ -54,7 +54,7 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::System::Threading::WaitForSingleObject;
 
-use zero_core::{DecodedFrame, ThemeTone, UiTheme};
+use zero_core::{DecodedFrame, ThemeTone, UiLang, UiTheme};
 
 use crate::glass::{draw_glass_text, GlassPipeline, GlassQuad, SceneBackdropKey};
 use crate::osc::{
@@ -1424,7 +1424,7 @@ impl Renderer {
         let osd_anim = osc.map(|o| o.osd_anim).unwrap_or(1.0);
         let slide_y = -(1.0 - osd_anim) * 10.0 * s;
         let max_val_chars = hud.rows.iter().map(|(_, v)| v.chars().count()).max().unwrap_or(18) as f32;
-        let desired_w = (108.0 * s + max_val_chars * 7.6 * s).clamp(260.0 * s, 386.0 * s);
+        let desired_w = (120.0 * s + max_val_chars * 7.6 * s).clamp(270.0 * s, 404.0 * s);
         let box_w = desired_w.min(avail_w);
         let hdr_h = 38.0 * s;
         let row_h = 23.0 * s;
@@ -1707,17 +1707,19 @@ impl Renderer {
         let vp_w = self.width as f32;
         let vp_h = self.height as f32;
 
-        // Cache OscFonts per DPI so zero DirectWrite CreateTextFormat calls happen per frame!
+        // Cache OscFonts per (DPI, UiLang) so zero DirectWrite CreateTextFormat calls happen per frame,
+        // and hot-switching languages updates typography & fallback instantaneously!
         if osc.is_some() || hud.is_some() || style.zoom_toast.is_some() {
             let need_key = OscFonts::dpi_key_for(s);
+            let need_lang = osc.map(|o| o.lang).unwrap_or(UiLang::ZhCn);
             let refresh = self
                 .cached_osc_fonts
                 .as_ref()
-                .map(|f| f.dpi_key != need_key)
+                .map(|f| f.dpi_key != need_key || f.lang != need_lang)
                 .unwrap_or(true);
             if refresh {
                 if let Some(ref dw) = self.dwrite_factory {
-                    self.cached_osc_fonts = OscFonts::create(dw, s);
+                    self.cached_osc_fonts = OscFonts::create(dw, s, need_lang);
                 }
             }
         }
@@ -1877,7 +1879,7 @@ impl Renderer {
                             None,
                         );
 
-                        let key_w = 72.0 * s;
+                        let key_w = 84.0 * s;
                         let row_h = 23.0 * s;
                         let mut ry = div_y + 7.0 * s;
                         for (k, v) in &hud_data.rows {

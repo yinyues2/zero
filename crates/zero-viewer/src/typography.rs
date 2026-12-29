@@ -1,15 +1,17 @@
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::PathBuf;
 
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::Graphics::DirectWrite::{
-    IDWriteFactory, IDWriteFactory5, IDWriteFontCollection, IDWriteInMemoryFontFileLoader,
-    IDWriteTextFormat, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
+    IDWriteFactory, IDWriteFactory2, IDWriteFactory5, IDWriteFontCollection, IDWriteFontFallback,
+    IDWriteInMemoryFontFileLoader, IDWriteTextFormat, IDWriteTextFormat1,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
     DWRITE_PARAGRAPH_ALIGNMENT, DWRITE_TEXT_ALIGNMENT, DWRITE_TRIMMING,
-    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_UNICODE_RANGE, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
-use zero_core::read_bytes_unlocked;
+use zero_core::{read_bytes_unlocked, UiLang};
 
 use crate::integration::get_current_exe_dir;
 
@@ -21,6 +23,7 @@ struct HarmonyFontCache {
 
 thread_local! {
     static HARMONY_CACHE: RefCell<Option<Option<HarmonyFontCache>>> = const { RefCell::new(None) };
+    static FALLBACK_CACHE: RefCell<HashMap<UiLang, Option<IDWriteFontFallback>>> = RefCell::new(HashMap::new());
 }
 
 fn find_font_dir() -> Option<PathBuf> {
@@ -99,61 +102,165 @@ fn get_harmony_collection(dw: &IDWriteFactory) -> Option<IDWriteFontCollection> 
     })
 }
 
-/// Create a DirectWrite text format using Zero's bundled zero-lock open-source `HarmonyOS Sans SC` font,
-/// with optional single-line character ellipsis trimming (`…`) so titles and list rows never wrap/clip.
-pub unsafe fn create_text_format(
+unsafe fn build_lang_fallback(dw: &IDWriteFactory, lang: UiLang) -> Option<IDWriteFontFallback> {
+    let dw2: IDWriteFactory2 = dw.cast().ok()?;
+    let builder = dw2.CreateFontFallbackBuilder().ok()?;
+
+    // 1. Always map Korean Hangul blocks to Windows 11 native "Malgun Gothic" so Hangul
+    //    (including "한국어" in the language selector when UI is Chinese/English) NEVER renders tofu!
+    let malgun: Vec<u16> = "Malgun Gothic\0".encode_utf16().collect();
+    let malgun_ptrs = [malgun.as_ptr()];
+    let hangul_ranges = [
+        DWRITE_UNICODE_RANGE { first: 0x1100, last: 0x11FF }, // Hangul Jamo
+        DWRITE_UNICODE_RANGE { first: 0x3130, last: 0x318F }, // Hangul Compatibility Jamo
+        DWRITE_UNICODE_RANGE { first: 0xA960, last: 0xA97F }, // Hangul Jamo Extended-A
+        DWRITE_UNICODE_RANGE { first: 0xAC00, last: 0xD7AF }, // Hangul Syllables
+        DWRITE_UNICODE_RANGE { first: 0xD7B0, last: 0xD7FF }, // Hangul Jamo Extended-B
+    ];
+    let _ = builder.AddMapping(
+        &hangul_ranges,
+        &malgun_ptrs,
+        None,
+        PCWSTR::null(),
+        PCWSTR::null(),
+        1.0,
+    );
+
+    // 2. For Japanese UI, prefer native Windows 11 "Yu Gothic UI" for Kana & CJK ideographs.
+    if lang == UiLang::Ja {
+        let yu: Vec<u16> = "Yu Gothic UI\0".encode_utf16().collect();
+        let yu_ptrs = [yu.as_ptr()];
+        let jp_ranges = [
+            DWRITE_UNICODE_RANGE { first: 0x3000, last: 0x30FF }, // CJK Punctuation + Hiragana + Katakana
+            DWRITE_UNICODE_RANGE { first: 0x31F0, last: 0x31FF }, // Katakana Phonetic Extensions
+            DWRITE_UNICODE_RANGE { first: 0x4E00, last: 0x9FFF }, // CJK Unified Ideographs
+            DWRITE_UNICODE_RANGE { first: 0xFF00, last: 0xFFEF }, // Halfwidth/Fullwidth Forms
+        ];
+        let _ = builder.AddMapping(
+            &jp_ranges,
+            &yu_ptrs,
+            None,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            1.0,
+        );
+    }
+
+    // 3. Chain Windows system font fallback for complete Unicode coverage (symbols, arrows, emoji, etc.)
+    if let Ok(sys_fb) = dw2.GetSystemFontFallback() {
+        let _ = builder.AddMappings(&sys_fb);
+    }
+
+    builder.CreateFontFallback().ok()
+}
+
+fn get_lang_fallback(dw: &IDWriteFactory, lang: UiLang) -> Option<IDWriteFontFallback> {
+    FALLBACK_CACHE.with(|cell| {
+        let mut map = cell.borrow_mut();
+        map.entry(lang)
+            .or_insert_with(|| unsafe { build_lang_fallback(dw, lang) })
+            .clone()
+    })
+}
+
+/// Create a DirectWrite text format tailored to `lang`:
+/// - `zh-CN / en / es / fr / ru`: uses Zero's bundled zero-lock open-source `HarmonyOS Sans SC`.
+/// - `ja`: uses native Windows 11 `Yu Gothic UI` with proper `ja-JP` glyph shaping.
+/// - `ko`: uses native Windows 11 `Malgun Gothic` with proper `ko-KR` Hangul metrics.
+/// - Every format attaches a custom `IDWriteFontFallback` (Hangul -> `Malgun Gothic` + system fallback)
+///   so multilingual filenames and the language switcher never display tofu `□□□` boxes.
+pub unsafe fn create_text_format_for_lang(
     dw: &IDWriteFactory,
+    lang: UiLang,
     size_px: f32,
     weight: DWRITE_FONT_WEIGHT,
     text_align: DWRITE_TEXT_ALIGNMENT,
     para_align: DWRITE_PARAGRAPH_ALIGNMENT,
     single_line_ellipsis: bool,
 ) -> Option<IDWriteTextFormat> {
-    let locale: Vec<u16> = "zh-CN\0".encode_utf16().collect();
+    let locale: Vec<u16> = format!("{}\0", lang.bcp47()).encode_utf16().collect();
     let harmony_name: Vec<u16> = "HarmonyOS Sans SC\0".encode_utf16().collect();
-    let fallback_name: Vec<u16> = "Microsoft YaHei UI\0".encode_utf16().collect();
+    let native_fallback_str = match lang {
+        UiLang::Ja => "Yu Gothic UI\0",
+        UiLang::Ko => "Malgun Gothic\0",
+        UiLang::ZhCn => "Microsoft YaHei UI\0",
+        _ => "Segoe UI\0",
+    };
+    let native_name: Vec<u16> = native_fallback_str.encode_utf16().collect();
 
-    let fmt = if let Some(coll) = get_harmony_collection(dw) {
-        dw.CreateTextFormat(
-            PCWSTR(harmony_name.as_ptr()),
-            &coll,
-            weight,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            size_px,
-            PCWSTR(locale.as_ptr()),
-        )
-        .ok()
-    } else {
-        None
-    }
-    .or_else(|| {
-        dw.CreateTextFormat(
-            PCWSTR(harmony_name.as_ptr()),
-            None,
-            weight,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            size_px,
-            PCWSTR(locale.as_ptr()),
-        )
-        .ok()
-    })
-    .or_else(|| {
-        dw.CreateTextFormat(
-            PCWSTR(fallback_name.as_ptr()),
-            None,
-            weight,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            size_px,
-            PCWSTR(locale.as_ptr()),
-        )
-        .ok()
-    })?;
+    let fmt = match lang {
+        UiLang::Ja | UiLang::Ko => dw
+            .CreateTextFormat(
+                PCWSTR(native_name.as_ptr()),
+                None,
+                weight,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size_px,
+                PCWSTR(locale.as_ptr()),
+            )
+            .ok()
+            .or_else(|| {
+                get_harmony_collection(dw).and_then(|coll| {
+                    dw.CreateTextFormat(
+                        PCWSTR(harmony_name.as_ptr()),
+                        &coll,
+                        weight,
+                        DWRITE_FONT_STYLE_NORMAL,
+                        DWRITE_FONT_STRETCH_NORMAL,
+                        size_px,
+                        PCWSTR(locale.as_ptr()),
+                    )
+                    .ok()
+                })
+            }),
+        _ => get_harmony_collection(dw)
+            .and_then(|coll| {
+                dw.CreateTextFormat(
+                    PCWSTR(harmony_name.as_ptr()),
+                    &coll,
+                    weight,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size_px,
+                    PCWSTR(locale.as_ptr()),
+                )
+                .ok()
+            })
+            .or_else(|| {
+                dw.CreateTextFormat(
+                    PCWSTR(harmony_name.as_ptr()),
+                    None,
+                    weight,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size_px,
+                    PCWSTR(locale.as_ptr()),
+                )
+                .ok()
+            })
+            .or_else(|| {
+                dw.CreateTextFormat(
+                    PCWSTR(native_name.as_ptr()),
+                    None,
+                    weight,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size_px,
+                    PCWSTR(locale.as_ptr()),
+                )
+                .ok()
+            }),
+    }?;
 
     let _ = fmt.SetTextAlignment(text_align);
     let _ = fmt.SetParagraphAlignment(para_align);
+
+    if let Some(fb) = get_lang_fallback(dw, lang) {
+        if let Ok(fmt1) = fmt.cast::<IDWriteTextFormat1>() {
+            let _ = fmt1.SetFontFallback(&fb);
+        }
+    }
 
     if single_line_ellipsis {
         let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
@@ -168,4 +275,25 @@ pub unsafe fn create_text_format(
     }
 
     Some(fmt)
+}
+
+/// Backward-compatible wrapper defaulting to Simplified Chinese.
+#[allow(dead_code)]
+pub unsafe fn create_text_format(
+    dw: &IDWriteFactory,
+    size_px: f32,
+    weight: DWRITE_FONT_WEIGHT,
+    text_align: DWRITE_TEXT_ALIGNMENT,
+    para_align: DWRITE_PARAGRAPH_ALIGNMENT,
+    single_line_ellipsis: bool,
+) -> Option<IDWriteTextFormat> {
+    create_text_format_for_lang(
+        dw,
+        UiLang::ZhCn,
+        size_px,
+        weight,
+        text_align,
+        para_align,
+        single_line_ellipsis,
+    )
 }

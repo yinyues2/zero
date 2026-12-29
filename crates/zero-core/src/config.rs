@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::fs_unlock::read_bytes_unlocked;
+use crate::i18n::{action_display, LanguagePref, UiLang};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -47,45 +48,12 @@ pub enum Action {
 }
 
 impl Action {
+    pub fn display(&self, lang: UiLang) -> &'static str {
+        action_display(*self, lang)
+    }
+
     pub fn display_zh(&self) -> &'static str {
-        match self {
-            Self::Exit => "退出",
-            Self::CloseMedia => "关闭图片",
-            Self::ToggleFullscreen => "全屏",
-            Self::ToggleMaximize => "最大化",
-            Self::ZoomIn => "放大",
-            Self::ZoomOut => "缩小",
-            Self::ZoomResetFit => "适应屏幕",
-            Self::ZoomActual100 => "原分辨率",
-            Self::ZoomScale50 => "50%",
-            Self::ZoomScale150 => "150%",
-            Self::ZoomScale200 => "200%",
-            Self::CenterWindow => "窗口居中",
-            Self::NextImage => "下一张",
-            Self::PrevImage => "上一张",
-            Self::FirstImage => "第一张",
-            Self::LastImage => "最后一张",
-            Self::RotateCw => "顺时针旋转",
-            Self::RotateCcw => "逆时针旋转",
-            Self::FlipHorizontal => "水平翻转",
-            Self::FlipVertical => "垂直翻转",
-            Self::ToggleAlwaysOnTop => "窗口置顶",
-            Self::ToggleOsd => "图片信息",
-            Self::TogglePlaylist => "文件列表",
-            Self::OpenPreferences => "设置",
-            Self::OpenProperties => "图片属性",
-            Self::PlayPause => "播放 / 暂停",
-            Self::NextFrame => "下一帧",
-            Self::PrevFrame => "上一帧",
-            Self::CopyImage => "复制图片",
-            Self::CopyPath => "复制路径",
-            Self::RevealInExplorer => "定位文件",
-            Self::OpenFile => "打开图片",
-            Self::OpenFolder => "打开文件夹",
-            Self::ReopenCurrent => "重新加载",
-            Self::ContextMenu => "右键菜单",
-            Self::None => "无动作",
-        }
+        action_display(*self, UiLang::ZhCn)
     }
 }
 
@@ -292,6 +260,7 @@ impl Default for GlassOptics {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GeneralConfig {
+    pub language: LanguagePref,
     pub ui_theme: UiTheme,
     pub theme_tone: ThemeTone,
     pub dynamic_wallpaper: String,
@@ -329,6 +298,7 @@ pub struct GeneralConfig {
 impl Default for GeneralConfig {
     fn default() -> Self {
         Self {
+            language: LanguagePref::Auto,
             ui_theme: UiTheme::LightCard,
             theme_tone: ThemeTone::Auto,
             dynamic_wallpaper: "warp_default".to_string(),
@@ -366,6 +336,10 @@ impl Default for GeneralConfig {
 }
 
 impl GeneralConfig {
+    pub fn effective_language(&self) -> UiLang {
+        self.language.resolve()
+    }
+
     pub fn glass_optics(&self) -> GlassOptics {
         GlassOptics {
             refraction_pct: self.glass_refraction.min(100),

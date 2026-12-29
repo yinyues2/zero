@@ -1501,6 +1501,7 @@ pub struct StandaloneGlassSurface {
     // Keep pristine base scene separate so multi-layer feedback on each frame starts from clean backdrop
     base_backdrop: Option<ID3D11Texture2D>,
     backdrop_ready: bool,
+    scene_mips_dirty: bool,
 }
 
 impl StandaloneGlassSurface {
@@ -1582,6 +1583,7 @@ impl StandaloneGlassSurface {
                 height: h,
                 base_backdrop: None,
                 backdrop_ready: false,
+                scene_mips_dirty: false,
             };
             s.rebuild_rtv()?;
             Ok(s)
@@ -1644,6 +1646,7 @@ impl StandaloneGlassSurface {
             self.height = h;
             self.base_backdrop = None;
             self.backdrop_ready = false;
+            self.scene_mips_dirty = false;
             self.rebuild_rtv()?;
         }
         Ok(())
@@ -1662,6 +1665,7 @@ impl StandaloneGlassSurface {
                 }
             }
             self.backdrop_ready = true;
+            self.scene_mips_dirty = false;
         }
     }
 
@@ -1686,6 +1690,7 @@ impl StandaloneGlassSurface {
                 }
             }
             self.backdrop_ready = true;
+            self.scene_mips_dirty = false;
         }
     }
 
@@ -1711,6 +1716,7 @@ impl StandaloneGlassSurface {
                     }
                 }
                 self.backdrop_ready = true;
+                self.scene_mips_dirty = false;
             }
         }
     }
@@ -1750,19 +1756,23 @@ impl StandaloneGlassSurface {
             if let Some(clear) = flat_clear_rgba {
                 self.context.ClearRenderTargetView(rtv, &clear);
             } else if let Ok(bb) = self.swap_chain.GetBuffer::<ID3D11Texture2D>(0) {
-                // Restore clean base backdrop into backbuffer; only rebuild scene mips if glass quads need refraction/blur
+                // Restore clean base backdrop into backbuffer; only rebuild scene mips if a previous Layer-1
+                // feedback pass actually overwrote mip 0 of `sc.tex` (saves per-frame GenerateMips on popup menus!).
                 if let (Some(ref base), Some(ref sc)) = (&self.base_backdrop, &self.glass.scene) {
                     self.context
                         .CopySubresourceRegion(&bb, 0, 0, 0, 0, base, 0, None);
-                    if !glass_quads.is_empty() {
+                    if !glass_quads.is_empty() && self.scene_mips_dirty {
                         self.context
                             .CopySubresourceRegion(&sc.tex, 0, 0, 0, 0, base, 0, None);
                         self.context.GenerateMips(&sc.srv);
+                        self.scene_mips_dirty = false;
                     }
                 } else {
                     self.glass.copy_scene_to(&self.context, &bb);
                 }
                 if !glass_quads.is_empty() {
+                    let has_l0 = glass_quads.iter().any(|q| q.layer == 0);
+                    let has_l1 = glass_quads.iter().any(|q| q.layer >= 1);
                     self.glass.draw_glass_quads(
                         &self.context,
                         &bb,
@@ -1772,6 +1782,9 @@ impl StandaloneGlassSurface {
                         dpr,
                         glass_quads,
                     );
+                    if has_l0 && has_l1 {
+                        self.scene_mips_dirty = true;
+                    }
                 }
             }
 

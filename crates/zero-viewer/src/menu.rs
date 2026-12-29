@@ -2,8 +2,7 @@ use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
 use zero_core::{
-    dynamic_wallpaper_index, BackdropStyle, SortOrder, UiTheme, CARD_BG_PRESETS,
-    DYNAMIC_WALLPAPERS,
+    dynamic_wallpaper_index, strings, BackdropStyle, SortOrder, UiLang, UiTheme,
 };
 
 use crate::popup_menu::{show_popup_menu, MenuEntry};
@@ -71,6 +70,7 @@ pub enum MenuKind {
 }
 
 pub struct MenuState {
+    pub lang: UiLang,
     pub has_image: bool,
     pub ui_theme: UiTheme,
     pub card_is_dark: bool,
@@ -92,46 +92,58 @@ pub struct MenuState {
 }
 
 fn build_theme_submenu(st: &MenuState) -> Vec<MenuEntry> {
+    let t = strings(st.lang);
     let mut items = vec![
-        MenuEntry::radio(CMD_THEME_LIGHT_CARD, "清爽卡片", "", st.ui_theme == UiTheme::LightCard),
-        MenuEntry::radio(CMD_THEME_LIQUID_GLASS, "液态玻璃", "", st.ui_theme == UiTheme::LiquidGlass),
+        MenuEntry::radio(
+            CMD_THEME_LIGHT_CARD,
+            t.theme_light_card,
+            "",
+            st.ui_theme == UiTheme::LightCard,
+        ),
+        MenuEntry::radio(
+            CMD_THEME_LIQUID_GLASS,
+            t.theme_liquid_glass,
+            "",
+            st.ui_theme == UiTheme::LiquidGlass,
+        ),
         MenuEntry::Separator,
     ];
     match st.ui_theme {
         UiTheme::LiquidGlass => {
             let active_dyn = dynamic_wallpaper_index(&st.dynamic_wallpaper);
             for &idx in &[0usize, 1, 12, 8, 14] {
-                let (_, zh, _) = DYNAMIC_WALLPAPERS[idx];
+                let name = t.dyn_wp_names[idx];
                 let active = !st.has_custom_wallpaper && active_dyn == idx;
-                items.push(MenuEntry::radio(CMD_DYN_WALLPAPER_BASE + idx as u32, zh, "", active));
+                items.push(MenuEntry::radio(CMD_DYN_WALLPAPER_BASE + idx as u32, name, "", active));
             }
         }
         UiTheme::LightCard => {
             for &idx in &[0usize, 1, 2, 5] {
-                let (_, zh, _) = CARD_BG_PRESETS[idx];
+                let name = t.card_bg_names[idx];
                 let active = !st.has_custom_wallpaper && st.card_bg_preset as usize == idx;
-                items.push(MenuEntry::radio(CMD_CARD_BG_BASE + idx as u32, zh, "", active));
+                items.push(MenuEntry::radio(CMD_CARD_BG_BASE + idx as u32, name, "", active));
             }
         }
     }
     items.push(MenuEntry::Separator);
-    items.push(MenuEntry::item(CMD_NEXT_WALLPAPER, "切换壁纸", ""));
-    items.push(MenuEntry::item(CMD_PICK_WALLPAPER, "自定义壁纸...", ""));
+    items.push(MenuEntry::item(CMD_NEXT_WALLPAPER, t.menu_next_wallpaper, ""));
+    items.push(MenuEntry::item(CMD_PICK_WALLPAPER, t.menu_custom_wallpaper, ""));
     if st.has_custom_wallpaper {
-        items.push(MenuEntry::item(CMD_CLEAR_WALLPAPER, "默认壁纸", ""));
+        items.push(MenuEntry::item(CMD_CLEAR_WALLPAPER, t.menu_default_wallpaper, ""));
     }
     items.push(MenuEntry::Separator);
-    items.push(MenuEntry::item(CMD_OPEN_PREFS, "更多外观...", ""));
+    items.push(MenuEntry::item(CMD_OPEN_PREFS, t.menu_more_appearance, ""));
     items
 }
 
-/// Concise cascading menu for Zero (distinct App Dropdown vs Context Menu, state-aware for Blank vs Image).
+/// Concise cascading menu for Zero (distinct App Dropdown vs Context Menu, localized across 7 languages).
 pub fn show_context_menu(
     hwnd: HWND,
     st: &MenuState,
     kind: MenuKind,
     anchor: Option<(i32, i32)>,
 ) -> Option<u32> {
+    let t = strings(st.lang);
     let (sx, sy) = if let Some(pt) = anchor {
         pt
     } else {
@@ -146,113 +158,122 @@ pub fn show_context_menu(
         MenuKind::AppDropdown => {
             if st.has_image {
                 vec![
-                    MenuEntry::item(CMD_OPEN_FILE, "打开图片...", "F3"),
-                    MenuEntry::item(CMD_OPEN_FOLDER, "打开文件夹...", "F2"),
-                    MenuEntry::item(CMD_REOPEN_CURRENT, "重新加载", "Ctrl+Y"),
-                    MenuEntry::item(CMD_CLOSE_MEDIA, "关闭图片", "F4"),
+                    MenuEntry::item(CMD_OPEN_FILE, t.menu_open_file, "F3"),
+                    MenuEntry::item(CMD_OPEN_FOLDER, t.menu_open_folder, "F2"),
+                    MenuEntry::item(CMD_REOPEN_CURRENT, t.menu_reopen, "Ctrl+Y"),
+                    MenuEntry::item(CMD_CLOSE_MEDIA, t.menu_close_image, "F4"),
                     MenuEntry::Separator,
-                    MenuEntry::item(CMD_OPEN_PROPERTIES, "图片属性...", "Ctrl+F1"),
-                    MenuEntry::item(CMD_OPEN_PREFS, "设置...", "F5"),
+                    MenuEntry::item(CMD_OPEN_PROPERTIES, t.menu_properties, "Ctrl+F1"),
+                    MenuEntry::item(CMD_OPEN_PREFS, t.menu_settings, "F5"),
                     MenuEntry::Separator,
-                    MenuEntry::item(CMD_EXIT, "退出", "Esc"),
+                    MenuEntry::item(CMD_EXIT, t.menu_exit, "Esc"),
                 ]
             } else {
                 vec![
-                    MenuEntry::item(CMD_OPEN_FILE, "打开图片...", "F3"),
-                    MenuEntry::item(CMD_OPEN_FOLDER, "打开文件夹...", "F2"),
+                    MenuEntry::item(CMD_OPEN_FILE, t.menu_open_file, "F3"),
+                    MenuEntry::item(CMD_OPEN_FOLDER, t.menu_open_folder, "F2"),
                     MenuEntry::Separator,
-                    MenuEntry::item(CMD_OPEN_PREFS, "设置...", "F5"),
-                    MenuEntry::item(CMD_OPEN_ABOUT, "关于 Zero", ""),
+                    MenuEntry::item(CMD_OPEN_PREFS, t.menu_settings, "F5"),
+                    MenuEntry::item(CMD_OPEN_ABOUT, t.menu_about, ""),
                     MenuEntry::Separator,
-                    MenuEntry::item(CMD_EXIT, "退出", "Esc"),
+                    MenuEntry::item(CMD_EXIT, t.menu_exit, "Esc"),
                 ]
             }
         }
         MenuKind::Context if !st.has_image => {
             vec![
-                MenuEntry::item(CMD_OPEN_FILE, "打开图片...", "F3"),
-                MenuEntry::item(CMD_OPEN_FOLDER, "打开文件夹...", "F2"),
+                MenuEntry::item(CMD_OPEN_FILE, t.menu_open_file, "F3"),
+                MenuEntry::item(CMD_OPEN_FOLDER, t.menu_open_folder, "F2"),
                 MenuEntry::Separator,
-                MenuEntry::sub("主题", build_theme_submenu(st)),
-                MenuEntry::check(CMD_ALWAYS_ON_TOP, "窗口置顶", "Ctrl+T", st.always_on_top),
-                MenuEntry::check(CMD_FULLSCREEN, "全屏", "Enter", st.is_fullscreen),
-                MenuEntry::item(CMD_OPEN_PREFS, "设置...", "F5"),
+                MenuEntry::sub(t.menu_sub_theme, build_theme_submenu(st)),
+                MenuEntry::check(CMD_ALWAYS_ON_TOP, t.menu_always_on_top, "Ctrl+T", st.always_on_top),
+                MenuEntry::check(CMD_FULLSCREEN, t.menu_fullscreen, "Enter", st.is_fullscreen),
+                MenuEntry::item(CMD_OPEN_PREFS, t.menu_settings, "F5"),
                 MenuEntry::Separator,
-                MenuEntry::item(CMD_EXIT, "退出", "Esc"),
+                MenuEntry::item(CMD_EXIT, t.menu_exit, "Esc"),
             ]
         }
         MenuKind::Context => {
             let mut browse_items = vec![
-                MenuEntry::item(CMD_PREV_IMAGE, "上一张", "PgUp"),
-                MenuEntry::item(CMD_NEXT_IMAGE, "下一张", "PgDn"),
-                MenuEntry::item(CMD_FIRST_IMAGE, "第一张", "Home"),
-                MenuEntry::item(CMD_LAST_IMAGE, "最后一张", "End"),
+                MenuEntry::item(CMD_PREV_IMAGE, t.menu_prev, "PgUp"),
+                MenuEntry::item(CMD_NEXT_IMAGE, t.menu_next, "PgDn"),
+                MenuEntry::item(CMD_FIRST_IMAGE, t.menu_first, "Home"),
+                MenuEntry::item(CMD_LAST_IMAGE, t.menu_last, "End"),
             ];
             if st.is_animated {
                 browse_items.push(MenuEntry::Separator);
-                browse_items.push(MenuEntry::item(CMD_PLAY_PAUSE, "播放 / 暂停", "Space"));
-                browse_items.push(MenuEntry::item(CMD_PREV_FRAME, "上一帧", ","));
-                browse_items.push(MenuEntry::item(CMD_NEXT_FRAME, "下一帧", "."));
+                browse_items.push(MenuEntry::item(CMD_PLAY_PAUSE, t.menu_play_pause, "Space"));
+                browse_items.push(MenuEntry::item(CMD_PREV_FRAME, t.menu_prev_frame, ","));
+                browse_items.push(MenuEntry::item(CMD_NEXT_FRAME, t.menu_next_frame, "."));
             }
             browse_items.extend([
                 MenuEntry::Separator,
-                MenuEntry::radio(CMD_SORT_NAME, "按名称", "", st.sort_order == SortOrder::NaturalName),
-                MenuEntry::radio(CMD_SORT_TIME, "按时间", "", st.sort_order == SortOrder::ModifiedTime),
-                MenuEntry::radio(CMD_SORT_SIZE, "按大小", "", st.sort_order == SortOrder::FileSize),
-                MenuEntry::check(CMD_TOGGLE_LOOP, "循环浏览", "", st.loop_folder),
+                MenuEntry::radio(CMD_SORT_NAME, t.menu_sort_name, "", st.sort_order == SortOrder::NaturalName),
+                MenuEntry::radio(CMD_SORT_TIME, t.menu_sort_time, "", st.sort_order == SortOrder::ModifiedTime),
+                MenuEntry::radio(CMD_SORT_SIZE, t.menu_sort_size, "", st.sort_order == SortOrder::FileSize),
+                MenuEntry::check(CMD_TOGGLE_LOOP, t.menu_loop_folder, "", st.loop_folder),
             ]);
 
             let mut view_items = vec![
-                MenuEntry::item(CMD_ZOOM_FIT, "适应屏幕", "0"),
-                MenuEntry::item(CMD_SCALE_100, "原分辨率", "2"),
+                MenuEntry::item(CMD_ZOOM_FIT, t.menu_zoom_fit, "0"),
+                MenuEntry::item(CMD_SCALE_100, t.menu_scale_100, "2"),
                 MenuEntry::item(CMD_SCALE_50, "50%", "1"),
                 MenuEntry::item(CMD_SCALE_200, "200%", "4"),
                 MenuEntry::Separator,
-                MenuEntry::item(CMD_ROTATE_CW, "顺时针 90°", "R"),
-                MenuEntry::item(CMD_ROTATE_CCW, "逆时针 90°", "L"),
-                MenuEntry::check(CMD_FLIP_H, "水平翻转", "H", st.flip_h),
-                MenuEntry::check(CMD_FLIP_V, "垂直翻转", "V", st.flip_v),
+                MenuEntry::item(CMD_ROTATE_CW, t.menu_rotate_cw, "R"),
+                MenuEntry::item(CMD_ROTATE_CCW, t.menu_rotate_ccw, "L"),
+                MenuEntry::check(CMD_FLIP_H, t.menu_flip_h, "H", st.flip_h),
+                MenuEntry::check(CMD_FLIP_V, t.menu_flip_v, "V", st.flip_v),
             ];
             if st.rotation_quarters != 0 || st.flip_h || st.flip_v {
-                view_items.push(MenuEntry::item(CMD_ROTATE_0, "重置方向", ""));
+                view_items.push(MenuEntry::item(CMD_ROTATE_0, t.menu_reset_orient, ""));
             }
             view_items.extend([
                 MenuEntry::Separator,
-                MenuEntry::radio(CMD_BG_TRANSPARENT, "透明底", "", st.backdrop == BackdropStyle::Transparent),
-                MenuEntry::radio(CMD_BG_CHECKER, "棋盘格", "", st.backdrop == BackdropStyle::Checkerboard),
-                MenuEntry::radio(CMD_BG_BLACK, "纯黑底", "", st.backdrop == BackdropStyle::PureBlack),
-                MenuEntry::radio(CMD_BG_WHITE, "纯白底", "", st.backdrop == BackdropStyle::PureWhite),
+                MenuEntry::radio(CMD_BG_TRANSPARENT, t.menu_bg_transparent, "", st.backdrop == BackdropStyle::Transparent),
+                MenuEntry::radio(CMD_BG_CHECKER, t.menu_bg_checker, "", st.backdrop == BackdropStyle::Checkerboard),
+                MenuEntry::radio(CMD_BG_BLACK, t.menu_bg_black, "", st.backdrop == BackdropStyle::PureBlack),
+                MenuEntry::radio(CMD_BG_WHITE, t.menu_bg_white, "", st.backdrop == BackdropStyle::PureWhite),
             ]);
 
             let window_items = vec![
-                MenuEntry::check(CMD_FULLSCREEN, "全屏", "Enter", st.is_fullscreen),
-                MenuEntry::item(CMD_TOGGLE_MAX, "最大化", "6"),
-                MenuEntry::item(CMD_CENTER_WIN, "窗口居中", ""),
-                MenuEntry::item(CMD_MINIMIZE, "最小化", ""),
+                MenuEntry::check(CMD_FULLSCREEN, t.menu_fullscreen, "Enter", st.is_fullscreen),
+                MenuEntry::item(CMD_TOGGLE_MAX, t.menu_maximize, "6"),
+                MenuEntry::item(CMD_CENTER_WIN, t.menu_center_win, ""),
+                MenuEntry::item(CMD_MINIMIZE, t.menu_minimize, ""),
                 MenuEntry::Separator,
-                MenuEntry::check(CMD_ALWAYS_ON_TOP, "窗口置顶", "Ctrl+T", st.always_on_top),
+                MenuEntry::check(CMD_ALWAYS_ON_TOP, t.menu_always_on_top, "Ctrl+T", st.always_on_top),
             ];
 
             vec![
-                MenuEntry::item(CMD_OPEN_FILE, "打开图片...", "F3"),
-                MenuEntry::item(CMD_COPY_IMAGE, "复制图片", "Ctrl+C"),
-                MenuEntry::item(CMD_REVEAL_EXPLORER, "定位文件", "Ctrl+E"),
+                MenuEntry::item(CMD_OPEN_FILE, t.menu_open_file, "F3"),
+                MenuEntry::item(CMD_COPY_IMAGE, t.menu_copy_image, "Ctrl+C"),
+                MenuEntry::item(CMD_REVEAL_EXPLORER, t.menu_reveal_file, "Ctrl+E"),
                 MenuEntry::Separator,
-                MenuEntry::sub("浏览", browse_items),
-                MenuEntry::sub("画面", view_items),
-                MenuEntry::sub("窗口", window_items),
-                MenuEntry::sub("主题", build_theme_submenu(st)),
+                MenuEntry::sub(t.menu_sub_browse, browse_items),
+                MenuEntry::sub(t.menu_sub_view, view_items),
+                MenuEntry::sub(t.menu_sub_window, window_items),
+                MenuEntry::sub(t.menu_sub_theme, build_theme_submenu(st)),
                 MenuEntry::Separator,
-                MenuEntry::check(CMD_TOGGLE_PLAYLIST, "文件列表", "F6", st.playlist_visible),
-                MenuEntry::check(CMD_TOGGLE_OSD, "图片信息", "Tab", st.show_osd),
-                MenuEntry::item(CMD_OPEN_PROPERTIES, "图片属性...", "Ctrl+F1"),
-                MenuEntry::item(CMD_OPEN_PREFS, "设置...", "F5"),
+                MenuEntry::check(CMD_TOGGLE_PLAYLIST, t.menu_file_list, "F6", st.playlist_visible),
+                MenuEntry::check(CMD_TOGGLE_OSD, t.menu_image_info, "Tab", st.show_osd),
+                MenuEntry::item(CMD_OPEN_PROPERTIES, t.menu_properties, "Ctrl+F1"),
+                MenuEntry::item(CMD_OPEN_PREFS, t.menu_settings, "F5"),
                 MenuEntry::Separator,
-                MenuEntry::item(CMD_CLOSE_MEDIA, "关闭图片", "F4"),
-                MenuEntry::item(CMD_EXIT, "退出", "Esc"),
+                MenuEntry::item(CMD_CLOSE_MEDIA, t.menu_close_image, "F4"),
+                MenuEntry::item(CMD_EXIT, t.menu_exit, "Esc"),
             ]
         }
     };
 
-    show_popup_menu(hwnd, sx, sy, entries, st.ui_theme, st.card_is_dark, st.accent_rgb)
+    show_popup_menu(
+        hwnd,
+        sx,
+        sy,
+        entries,
+        st.ui_theme,
+        st.lang,
+        st.card_is_dark,
+        st.accent_rgb,
+    )
 }

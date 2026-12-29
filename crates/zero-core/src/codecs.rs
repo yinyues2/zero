@@ -565,7 +565,11 @@ fn decode_png_or_apng(bytes: &[u8], opts: DecodeOptions) -> Result<DecodedImage,
                 let fh = out_info.height;
                 let (fx, fy, delay_ms, dispose, blend) = if let Some(fc) = fctl {
                     let den = if fc.delay_den == 0 { 100 } else { fc.delay_den };
-                    let ms = ((fc.delay_num as u32) * 1000 / (den as u32)).max(16);
+                    let ms = if fc.delay_num == 0 {
+                        100
+                    } else {
+                        ((fc.delay_num as u32) * 1000 / (den as u32)).max(16)
+                    };
                     (
                         fc.x_offset,
                         fc.y_offset,
@@ -927,9 +931,20 @@ fn decode_psd(bytes: &[u8]) -> Result<DecodedImage, String> {
     let depth = u16::from_be_bytes([bytes[22], bytes[23]]);
     let color_mode = u16::from_be_bytes([bytes[24], bytes[25]]);
 
-    if width == 0 || height == 0 || channels == 0 || (depth != 8 && depth != 16) {
+    if width == 0
+        || height == 0
+        || width > 32768
+        || height > 32768
+        || channels == 0
+        || channels > 64
+        || (depth != 8 && depth != 16)
+    {
         return Err("不支持的 PSD 像素参数".to_string());
     }
+    let count = width
+        .checked_mul(height)
+        .filter(|&c| c <= 128_000_000)
+        .ok_or("PSD 像素尺寸溢出")?;
 
     let mut pos = 26usize;
     // Skip Color Mode Data
@@ -972,8 +987,8 @@ fn decode_psd(bytes: &[u8]) -> Result<DecodedImage, String> {
     pos += 2;
 
     let bytes_per_sample = (depth / 8) as usize;
-    let row_bytes = width * bytes_per_sample;
-    let plane_bytes = row_bytes * height;
+    let row_bytes = width.checked_mul(bytes_per_sample).ok_or("PSD 行宽溢出")?;
+    let plane_bytes = row_bytes.checked_mul(height).ok_or("PSD 平面大小溢出")?;
     let needed_planes = channels.min(4);
     let mut planes = vec![vec![0u8; plane_bytes]; needed_planes];
 
@@ -991,8 +1006,8 @@ fn decode_psd(bytes: &[u8]) -> Result<DecodedImage, String> {
         1 => {
             // PackBits RLE
             let count_entry_size = if is_psb { 4 } else { 2 };
-            let total_rows = channels * height;
-            let table_bytes = total_rows * count_entry_size;
+            let total_rows = channels.checked_mul(height).ok_or("PSD RLE 行数溢出")?;
+            let table_bytes = total_rows.checked_mul(count_entry_size).ok_or("PSD RLE 行表溢出")?;
             if pos + table_bytes > bytes.len() {
                 return Err("PSD RLE 行表截断".into());
             }
@@ -1035,7 +1050,6 @@ fn decode_psd(bytes: &[u8]) -> Result<DecodedImage, String> {
         }
     };
 
-    let count = width * height;
     let mut rgba = vec![255u8; count * 4];
     match color_mode {
         1 => {
@@ -1176,13 +1190,69 @@ fn decode_raw_embedded_preview(bytes: &[u8], ext: &str, opts: DecodeOptions) -> 
     Some(decoded)
 }
 
+/// Standards-compliant JPEG EOI locator that walks marker segments (skipping nested EXIF APP1
+/// thumbnail `FF D8 ... FF D9` payloads!) until `SOS (FF DA)` and ignores `FF 00` byte stuffing.
 fn find_jpeg_eoi(slice: &[u8]) -> Option<usize> {
+    if slice.len() < 4 || slice[0] != 0xFF || slice[1] != 0xD8 {
+        return None;
+    }
     let mut i = 2usize;
+    let mut in_entropy = false;
     while i + 1 < slice.len() {
-        if slice[i] == 0xFF && slice[i + 1] == 0xD9 {
-            return Some(i + 2);
+        if !in_entropy {
+            if slice[i] != 0xFF {
+                i += 1;
+                continue;
+            }
+            while i < slice.len() && slice[i] == 0xFF {
+                i += 1;
+            }
+            if i >= slice.len() {
+                break;
+            }
+            let marker = slice[i];
+            i += 1;
+            if marker == 0xD9 {
+                return Some(i);
+            }
+            if marker == 0x00 || marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+                continue;
+            }
+            if i + 2 > slice.len() {
+                break;
+            }
+            let seg_len = u16::from_be_bytes([slice[i], slice[i + 1]]) as usize;
+            if seg_len < 2 || i + seg_len > slice.len() {
+                break;
+            }
+            i += seg_len;
+            if marker == 0xDA {
+                in_entropy = true;
+            }
+        } else {
+            if slice[i] == 0xFF {
+                let mut next = i + 1;
+                while next < slice.len() && slice[next] == 0xFF {
+                    next += 1;
+                }
+                if next >= slice.len() {
+                    break;
+                }
+                let m = slice[next];
+                if m == 0x00 || (0xD0..=0xD7).contains(&m) {
+                    i = next + 1;
+                    continue;
+                }
+                if m == 0xD9 {
+                    return Some(next + 1);
+                }
+                // Progressive/multi-scan JPEG can start another marker segment after entropy scan
+                i = next - 1;
+                in_entropy = false;
+                continue;
+            }
+            i += 1;
         }
-        i += 1;
     }
     None
 }
@@ -1453,18 +1523,36 @@ fn extract_mask_u8(px: u32, mask: u32, default_val: u8) -> u8 {
     }
 }
 
+thread_local! {
+    static TLS_WIC_FACTORY: std::cell::RefCell<Option<IWICImagingFactory>> = const { std::cell::RefCell::new(None) };
+}
+
+fn get_thread_wic_factory() -> Result<IWICImagingFactory, String> {
+    TLS_WIC_FACTORY.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if let Some(ref fac) = *slot {
+            return Ok(fac.clone());
+        }
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let factory: IWICImagingFactory =
+                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+                    .map_err(|e| format!("WIC Factory 创建失败: {e}"))?;
+            *slot = Some(factory.clone());
+            Ok(factory)
+        }
+    })
+}
+
 /// Zero-lock Windows 11 WIC decoder using `SHCreateMemStream` (unlocks HEIC, HEIF, AVIF, JXR, WDP, installed RAW codecs).
 fn decode_via_wic_memstream(bytes: &[u8], ext: &str, opts: DecodeOptions) -> Result<DecodedImage, String> {
     if bytes.is_empty() || bytes.len() > u32::MAX as usize {
         return Err("WIC 输入大小越界".into());
     }
+    let factory = get_thread_wic_factory()?;
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let stream = SHCreateMemStream(Some(bytes))
             .ok_or_else(|| "SHCreateMemStream 失败".to_string())?;
-        let factory: IWICImagingFactory =
-            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
-                .map_err(|e| format!("WIC Factory 创建失败: {e}"))?;
         let decoder = factory
             .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
             .map_err(|e| format!("WIC 解码器打开失败: {e}"))?;
@@ -2052,5 +2140,40 @@ mod tests {
         let t_ff = decode_shell_thumbnail_bytes(&ff, None, 256).expect("shell ff no-ext");
         assert_eq!((t_ff.width, t_ff.height), (80, 60));
         assert_eq!(t_ff.bgra_premul[3], 255);
+    }
+
+    #[test]
+    fn jpeg_eoi_skips_nested_exif_app1_thumbnail_and_byte_stuffing() {
+        // Synthetic JPEG with APP1 containing an embedded FF D8 ... FF D9 thumbnail,
+        // followed by SOS + entropy data containing FF 00 stuffing + true final FF D9.
+        let mut jpg = vec![0xFF, 0xD8];
+        // APP1 segment: length = 2 + 12 = 14 bytes containing nested FF D8 .. FF D9!
+        let app1_payload = [b'E', b'x', b'i', b'f', 0, 0, 0xFF, 0xD8, 0x11, 0x22, 0xFF, 0xD9];
+        jpg.extend_from_slice(&[0xFF, 0xE1]);
+        jpg.extend_from_slice(&((app1_payload.len() + 2) as u16).to_be_bytes());
+        jpg.extend_from_slice(&app1_payload);
+        // SOS segment: length = 4 bytes (2 bytes payload)
+        jpg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x04, 0x01, 0x02]);
+        // Entropy-coded data with FF 00 byte-stuffing and RST0 marker FF D0
+        jpg.extend_from_slice(&[0xAA, 0xFF, 0x00, 0xBB, 0xFF, 0xD0, 0xCC]);
+        // True EOI
+        jpg.extend_from_slice(&[0xFF, 0xD9]);
+        let expected_len = jpg.len();
+        jpg.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+
+        assert_eq!(find_jpeg_eoi(&jpg), Some(expected_len));
+    }
+
+    #[test]
+    fn malformed_psd_dimension_overflow_returns_err_cleanly() {
+        let mut bad = vec![0u8; 64];
+        bad[..4].copy_from_slice(b"8BPS");
+        bad[4..6].copy_from_slice(&1u16.to_be_bytes());
+        bad[12..14].copy_from_slice(&4u16.to_be_bytes());
+        bad[14..18].copy_from_slice(&65000u32.to_be_bytes());
+        bad[18..22].copy_from_slice(&65000u32.to_be_bytes());
+        bad[22..24].copy_from_slice(&8u16.to_be_bytes());
+        bad[24..26].copy_from_slice(&3u16.to_be_bytes());
+        assert!(decode_psd(&bad).is_err());
     }
 }

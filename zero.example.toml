@@ -1,8 +1,10 @@
-# Zero (零) — 便携配置文件示例（v1.0.10）
+# Zero (零) — 便携配置文件示例（v1.1.0）
 # 将本文件重命名为 zero.toml 并放在 Zero.exe 同目录，或直接在程序内按 F5 打开「设置」可视化配置并导出/导入。
 # 默认情况下不创建任何配置文件、不写注册表、不留后台进程。
 
 [general]
+# 界面语言：auto（首次打开自动跟随 Windows 系统语言，默认）| zh_cn | en | ja | ko | es | fr | ru
+language = "auto"
 # 界面主题：light_card（清爽卡片，默认）| liquid_glass（液态玻璃）
 ui_theme = "light_card"
 # 明暗模式：auto（自动，默认）| light（浅色）| dark（深色）
