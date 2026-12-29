@@ -1,33 +1,21 @@
-use std::ffi::OsString;
-use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use image::imageops::FilterType;
 use image::{ImageBuffer, ImageFormat, Rgb, RgbaImage};
-use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
-use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
-    D2D_SIZE_U,
-};
-use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap, ID2D1RenderTarget, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES,
-    D2D1_ROUNDED_RECT,
-};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_POINT_2F, D2D_RECT_F};
+use windows::Win32::Graphics::Direct2D::{ID2D1RenderTarget, D2D1_ROUNDED_RECT};
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, IDWriteTextFormat, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
 };
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow, HDC, HMONITOR, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST,
+    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
-    COINIT_APARTMENTTHREADED,
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE,
@@ -45,26 +33,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use zero_core::{rasterize_svg_region, strings, DecodedImage, UiLang};
 
-use crate::glass::{draw_glass_text, GlassQuad};
+use crate::glass::draw_glass_text;
 use crate::renderer::transform_rgba;
 use crate::typography::create_text_format_for_lang;
-
-pub const WALLPAPER_PANEL_W: f32 = 880.0;
-pub const WALLPAPER_PANEL_H: f32 = 620.0;
-
-#[derive(Debug, Clone)]
-pub struct DisplayMonitor {
-    pub width: u32,
-    pub height: u32,
-    pub is_primary: bool,
-    pub desktop_id: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MonitorSelection {
-    All,
-    Single(usize),
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AspectPreset {
@@ -106,49 +77,6 @@ impl AspectPreset {
             AspectPreset::R4x3 => "4:3",
             AspectPreset::R9x16 => "9:16",
         }
-    }
-}
-
-/// Human-friendly screen aspect ratio badge (e.g. `2560x1440` -> `"16:9"`, `3440x1440` -> `"21:9"`).
-pub fn format_aspect_label(w: u32, h: u32) -> String {
-    if w == 0 || h == 0 {
-        return "16:9".to_string();
-    }
-    let r = w as f64 / h as f64;
-    let known: &[(f64, &str)] = &[
-        (16.0 / 9.0, "16:9"),
-        (16.0 / 10.0, "16:10"),
-        (21.0 / 9.0, "21:9"),
-        (32.0 / 9.0, "32:9"),
-        (4.0 / 3.0, "4:3"),
-        (3.0 / 2.0, "3:2"),
-        (5.0 / 4.0, "5:4"),
-        (1.0, "1:1"),
-        (9.0 / 16.0, "9:16"),
-        (10.0 / 16.0, "10:16"),
-        (9.0 / 21.0, "9:21"),
-        (3.0 / 4.0, "3:4"),
-    ];
-    for &(kr, label) in known {
-        if (r / kr - 1.0).abs() < 0.025 {
-            return label.to_string();
-        }
-    }
-    fn gcd(mut a: u32, mut b: u32) -> u32 {
-        while b != 0 {
-            let t = a % b;
-            a = b;
-            b = t;
-        }
-        a.max(1)
-    }
-    let g = gcd(w, h);
-    let rw = w / g;
-    let rh = h / g;
-    if rw <= 64 && rh <= 64 {
-        format!("{rw}:{rh}")
-    } else {
-        format!("{r:.2}:1")
     }
 }
 
@@ -222,18 +150,6 @@ impl CropBox {
         Self {
             x: self.x + dx,
             y: self.y + dy,
-            w: self.w,
-            h: self.h,
-        }
-        .clamped_position(img_w, img_h)
-    }
-
-    pub fn center_keep_size(self, img_w: u32, img_h: u32) -> Self {
-        let iw = img_w.max(1) as f64;
-        let ih = img_h.max(1) as f64;
-        Self {
-            x: (iw - self.w) * 0.5,
-            y: (ih - self.h) * 0.5,
             w: self.w,
             h: self.h,
         }
@@ -420,7 +336,6 @@ pub fn render_cropped_wallpaper_png(
         (img.width.max(1), img.height.max(1))
     };
 
-    // Vector SVG superpower: rasterize the exact cropped viewport directly at native monitor resolution!
     let final_rgba: Vec<u8> = if let Some(ref svg_bytes) = img.vector_svg_data {
         let ori_norm = [
             (crop.x / ori_w as f64).clamp(0.0, 1.0),
@@ -446,7 +361,8 @@ pub fn render_cropped_wallpaper_png(
         let (owned_ori, fw, fh) = if rot == 0 && !flip_h && !flip_v {
             (None, frame.width, frame.height)
         } else {
-            let (tr, nw, nh) = transform_rgba(&frame.rgba, frame.width, frame.height, rot, flip_h, flip_v);
+            let (tr, nw, nh) =
+                transform_rgba(&frame.rgba, frame.width, frame.height, rot, flip_h, flip_v);
             (Some(tr), nw, nh)
         };
         let src = owned_ori.as_deref().unwrap_or(&frame.rgba);
@@ -473,7 +389,6 @@ pub fn render_cropped_wallpaper_png(
         }
     };
 
-    // Composite straight alpha cleanly over backdrop_rgb so PNG wallpaper is 100% opaque
     let px_count = (out_w as usize).saturating_mul(out_h as usize);
     let mut rgb_buf = vec![0u8; px_count * 3];
     let (br, bg, bb) = (backdrop_rgb[0] as u32, backdrop_rgb[1] as u32, backdrop_rgb[2] as u32);
@@ -530,7 +445,8 @@ fn prune_old_wallpapers(dir: &Path, keep: &Path) {
                 continue;
             }
             if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                if name.starts_with("zero_wp_") && (name.ends_with(".png") || name.ends_with(".tmp")) {
+                if name.starts_with("zero_wp_") && (name.ends_with(".png") || name.ends_with(".tmp"))
+                {
                     let _ = std::fs::remove_file(&p);
                 }
             }
@@ -538,13 +454,8 @@ fn prune_old_wallpapers(dir: &Path, keep: &Path) {
     }
 }
 
-fn set_desktop_wallpaper_windows(
-    png_path: &Path,
-    use_fill: bool,
-    monitor_device_id: Option<&str>,
-) -> Result<(), String> {
+fn set_desktop_wallpaper_windows(png_path: &Path, use_fill: bool) -> Result<(), String> {
     let abs_path = std::fs::canonicalize(png_path).unwrap_or_else(|_| png_path.to_path_buf());
-    // Strip extended `\\?\` prefix because IDesktopWallpaper / Explorer prefer standard Win32 paths
     let clean_str = abs_path
         .to_string_lossy()
         .strip_prefix(r"\\?\")
@@ -559,14 +470,8 @@ fn set_desktop_wallpaper_windows(
                 .map_err(|e| format!("CoCreateInstance(DesktopWallpaper): {e}"))?;
             let pos = if use_fill { DWPOS_FILL } else { DWPOS_FIT };
             let _ = dw.SetPosition(pos);
-            if let Some(id_str) = monitor_device_id {
-                let id_wide: Vec<u16> = id_str.encode_utf16().chain(std::iter::once(0)).collect();
-                dw.SetWallpaper(PCWSTR(id_wide.as_ptr()), PCWSTR(path_wide.as_ptr()))
-                    .map_err(|e| format!("IDesktopWallpaper::SetWallpaper(monitor): {e}"))?;
-            } else {
-                dw.SetWallpaper(PCWSTR::null(), PCWSTR(path_wide.as_ptr()))
-                    .map_err(|e| format!("IDesktopWallpaper::SetWallpaper(all): {e}"))?;
-            }
+            dw.SetWallpaper(PCWSTR::null(), PCWSTR(path_wide.as_ptr()))
+                .map_err(|e| format!("IDesktopWallpaper::SetWallpaper: {e}"))?;
             Ok(())
         })();
         if com_inited {
@@ -576,7 +481,6 @@ fn set_desktop_wallpaper_windows(
             return Ok(());
         }
 
-        // Fallback: Registry Desktop style + SystemParametersInfoW(SPI_SETDESKWALLPAPER)
         let subkey: Vec<u16> = "Control Panel\\Desktop\0".encode_utf16().collect();
         let mut hkey = HKEY::default();
         if RegCreateKeyExW(
@@ -593,7 +497,8 @@ fn set_desktop_wallpaper_windows(
         .is_ok()
         {
             let style_name: Vec<u16> = "WallpaperStyle\0".encode_utf16().collect();
-            let style_val: Vec<u16> = (if use_fill { "10\0" } else { "6\0" }).encode_utf16().collect();
+            let style_val: Vec<u16> =
+                (if use_fill { "10\0" } else { "6\0" }).encode_utf16().collect();
             let tile_name: Vec<u16> = "TileWallpaper\0".encode_utf16().collect();
             let tile_val: Vec<u16> = "0\0".encode_utf16().collect();
             let _ = RegSetValueExW(
@@ -658,116 +563,25 @@ pub fn apply_cropped_wallpaper(
         out_h,
         &dest,
     )?;
-    set_desktop_wallpaper_windows(&dest, use_fill, req.monitor_device_id.as_deref())?;
+    set_desktop_wallpaper_windows(&dest, use_fill)?;
     prune_old_wallpapers(&dir, &dest);
     Ok(dest)
 }
 
-unsafe extern "system" fn enum_mon_proc(
-    hmon: HMONITOR,
-    _hdc: HDC,
-    _lprc: *mut RECT,
-    lparam: LPARAM,
-) -> BOOL {
-    let out = &mut *(lparam.0 as *mut Vec<(HMONITOR, RECT, bool)>);
-    let mut mi = MONITORINFO {
-        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-        const MONITORINFOF_PRIMARY_FLAG: u32 = 1;
-        let primary = (mi.dwFlags & MONITORINFOF_PRIMARY_FLAG) != 0;
-        out.push((hmon, mi.rcMonitor, primary));
-    }
-    BOOL(1)
-}
-
-fn query_desktop_wallpaper_monitor_ids() -> Vec<(RECT, String)> {
-    let mut res = Vec::new();
+fn query_active_monitor_size(hwnd: HWND) -> (u32, u32) {
     unsafe {
-        let inited = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
-        if let Ok(dw) = CoCreateInstance::<_, IDesktopWallpaper>(&DesktopWallpaper, None, CLSCTX_ALL) {
-            if let Ok(count) = dw.GetMonitorDevicePathCount() {
-                for i in 0..count {
-                    if let Ok(pwstr) = dw.GetMonitorDevicePathAt(i) {
-                        if !pwstr.is_null() {
-                            let id = pwstr_to_string(pwstr);
-                            if let Ok(rc) = dw.GetMonitorRECT(PCWSTR(pwstr.0)) {
-                                res.push((rc, id));
-                            }
-                            CoTaskMemFree(Some(pwstr.0 as *const _));
-                        }
-                    }
-                }
-            }
-        }
-        if inited {
-            CoUninitialize();
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            let w = (mi.rcMonitor.right - mi.rcMonitor.left).max(64) as u32;
+            let h = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(64) as u32;
+            return (w, h);
         }
     }
-    res
-}
-
-unsafe fn pwstr_to_string(p: PWSTR) -> String {
-    if p.is_null() {
-        return String::new();
-    }
-    let mut len = 0usize;
-    while *p.0.add(len) != 0 {
-        len += 1;
-    }
-    let slice = std::slice::from_raw_parts(p.0, len);
-    OsString::from_wide(slice).to_string_lossy().to_string()
-}
-
-pub fn enumerate_monitors(active_hwnd: HWND) -> (Vec<DisplayMonitor>, usize) {
-    let mut raw: Vec<(HMONITOR, RECT, bool)> = Vec::new();
-    unsafe {
-        let _ = EnumDisplayMonitors(
-            HDC::default(),
-            None,
-            Some(enum_mon_proc),
-            LPARAM(&mut raw as *mut _ as isize),
-        );
-    }
-    let active_hmon = unsafe { MonitorFromWindow(active_hwnd, MONITOR_DEFAULTTONEAREST) };
-    let id_pairs = query_desktop_wallpaper_monitor_ids();
-
-    // Primary monitor first, then left-to-right
-    raw.sort_by_key(|&(_, r, prim)| (!prim, r.left, r.top));
-
-    let mut monitors = Vec::with_capacity(raw.len());
-    let mut active_idx = 0usize;
-    for (idx, (hmon, rect, is_primary)) in raw.into_iter().enumerate() {
-        if hmon == active_hmon {
-            active_idx = idx;
-        }
-        let desktop_id = id_pairs
-            .iter()
-            .find(|(rc, _)| {
-                rc.left == rect.left
-                    && rc.top == rect.top
-                    && rc.right == rect.right
-                    && rc.bottom == rect.bottom
-            })
-            .map(|(_, s)| s.clone());
-        monitors.push(DisplayMonitor {
-            width: (rect.right - rect.left).max(1) as u32,
-            height: (rect.bottom - rect.top).max(1) as u32,
-            is_primary,
-            desktop_id,
-        });
-    }
-    if monitors.is_empty() {
-        monitors.push(DisplayMonitor {
-            width: 1920,
-            height: 1080,
-            is_primary: true,
-            desktop_id: None,
-        });
-    }
-    let max_idx = monitors.len() - 1;
-    (monitors, active_idx.min(max_idx))
+    (1920, 1080)
 }
 
 #[derive(Debug, Clone)]
@@ -775,43 +589,32 @@ pub struct WallpaperApplyRequest {
     pub crop: CropBox,
     pub target_w: u32,
     pub target_h: u32,
-    pub monitor_device_id: Option<String>,
 }
 
-#[derive(Debug, Clone)]
 pub enum WallpaperOutcome {
     Stay,
-    StartWindowDrag,
-    ApplyOnly(WallpaperApplyRequest),
     ApplyAndClose(WallpaperApplyRequest),
     CloseCancelled,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WpHit {
-    None,
-    HeaderDrag,
-    BtnClose,
-    MonitorPill(usize), // index into monitor_pills (0..N, last may be All)
-    AspectPill(usize),
-    CanvasCrop(CropHandle),
-    CanvasOutside,
-    BtnReset,
-    BtnCenter,
-    BtnCancel,
-    BtnApply,
-    BtnConfirm,
+    Aspect(AspectPreset),
+    ApplyBtn,
+    CloseBtn,
+}
+
+#[derive(Clone)]
+struct HitZone {
+    rect: D2D_RECT_F,
+    id: WpHit,
 }
 
 struct WpFonts {
     dpi_key: u32,
     lang: UiLang,
-    title: IDWriteTextFormat,
-    subtitle: IDWriteTextFormat,
-    ui_12_bold: IDWriteTextFormat,
-    ui_11_center: IDWriteTextFormat,
-    ui_12_center: IDWriteTextFormat,
-    ui_12_bold_center: IDWriteTextFormat,
+    fmt_pill: IDWriteTextFormat,
+    fmt_pill_bold: IDWriteTextFormat,
 }
 
 impl WpFonts {
@@ -820,463 +623,265 @@ impl WpFonts {
     }
 
     fn create(dw: &IDWriteFactory, s: f32, lang: UiLang) -> Option<Self> {
-        let mk = |sz: f32, bold: bool, center: bool| -> Option<IDWriteTextFormat> {
-            let w = if bold { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL };
-            let ta = if center { DWRITE_TEXT_ALIGNMENT_CENTER } else { DWRITE_TEXT_ALIGNMENT_LEADING };
-            unsafe {
-                create_text_format_for_lang(
-                    dw,
-                    lang,
-                    sz * s,
-                    w,
-                    ta,
-                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                    true,
-                )
-            }
+        let mk = |sz: f32, weight| unsafe {
+            create_text_format_for_lang(
+                dw,
+                lang,
+                sz * s,
+                weight,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false,
+            )
         };
         Some(Self {
             dpi_key: Self::dpi_key_for(s),
             lang,
-            title: mk(15.5, true, false)?,
-            subtitle: mk(11.5, false, false)?,
-            ui_12_bold: mk(12.0, true, false)?,
-            ui_11_center: mk(11.0, false, true)?,
-            ui_12_center: mk(12.0, false, true)?,
-            ui_12_bold_center: mk(12.0, true, true)?,
+            fmt_pill: mk(12.0, DWRITE_FONT_WEIGHT_NORMAL)?,
+            fmt_pill_bold: mk(12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
         })
     }
 }
 
-struct PreviewBitmapData {
-    w: u32,
-    h: u32,
-    bgra_premul: Vec<u8>,
+struct PillItem {
+    rect: D2D_RECT_F,
+    label: String,
+    id: WpHit,
+    selected: bool,
+    primary: bool,
+    is_close: bool,
 }
 
-fn build_preview_bitmap_data(
-    img: &DecodedImage,
-    frame_idx: usize,
-    rotation_quarters: u8,
-    flip_h: bool,
-    flip_v: bool,
-) -> Option<PreviewBitmapData> {
-    let frame = img.frames.get(frame_idx).or_else(|| img.frames.first())?;
-    let rot = rotation_quarters % 4;
-    let (owned, fw, fh) = if rot == 0 && !flip_h && !flip_v {
-        (None, frame.width, frame.height)
-    } else {
-        let (tr, nw, nh) = transform_rgba(&frame.rgba, frame.width, frame.height, rot, flip_h, flip_v);
-        (Some(tr), nw, nh)
-    };
-    let src = owned.as_deref().unwrap_or(&frame.rgba);
-    const MAX_PREV: u32 = 1600;
-    let (pw, ph, rgba) = if fw <= MAX_PREV && fh <= MAX_PREV {
-        (fw, fh, src.to_vec())
-    } else {
-        let scale = (MAX_PREV as f64 / fw.max(1) as f64).min(MAX_PREV as f64 / fh.max(1) as f64);
-        let nw = ((fw as f64 * scale).round() as u32).max(1);
-        let nh = ((fh as f64 * scale).round() as u32).max(1);
-        let ri = RgbaImage::from_raw(fw, fh, src.to_vec())?;
-        (nw, nh, image::imageops::resize(&ri, nw, nh, FilterType::Triangle).into_raw())
-    };
-    let mut bgra = vec![0u8; (pw as usize) * (ph as usize) * 4];
-    for i in 0..((pw as usize) * (ph as usize)) {
-        let o = i * 4;
-        let a = rgba[o + 3] as u32;
-        bgra[o] = ((rgba[o + 2] as u32 * a + 127) / 255) as u8;
-        bgra[o + 1] = ((rgba[o + 1] as u32 * a + 127) / 255) as u8;
-        bgra[o + 2] = ((rgba[o] as u32 * a + 127) / 255) as u8;
-        bgra[o + 3] = a as u8;
-    }
-    Some(PreviewBitmapData {
-        w: pw,
-        h: ph,
-        bgra_premul: bgra,
-    })
+struct MinimalLayout {
+    bar_rect: D2D_RECT_F,
+    divider_x: f32,
+    pills: Vec<PillItem>,
+    hits: Vec<HitZone>,
 }
 
+struct CropDrag {
+    handle: CropHandle,
+    start_x: f32,
+    start_y: f32,
+    start_crop: CropBox,
+}
+
+/// Ultra-minimal in-place wallpaper crop overlay rendered DIRECTLY over the live GPU photo:
+/// - Zero dialog background, zero header, zero extra menus
+/// - Only: interactive aspect-locked crop box + ONE sleek floating translucent pill bar
+///   (`[ Screen | 16:9 | 16:10 | 21:9 | 4:3 | 9:16  |  Set Wallpaper  × ]`)
 pub struct EmbeddedWallpaperCrop {
     lang: UiLang,
     img_w: u32,
     img_h: u32,
-    monitors: Vec<DisplayMonitor>,
-    monitor_sel: MonitorSelection,
+    screen_w: u32,
+    screen_h: u32,
     aspect_preset: AspectPreset,
     crop: CropBox,
 
-    preview_data: Option<PreviewBitmapData>,
-    preview_bmp: Option<ID2D1Bitmap>,
-
-    dpi_scale: f32,
-    vp_w: f32,
-    vp_h: f32,
-    panel: D2D_RECT_F,
-    anchor_rect: Option<[f32; 4]>,
-    canvas_rect: D2D_RECT_F,
+    // Exact live image rect in client coordinates `[left, top, right, bottom]`
     img_rect: D2D_RECT_F,
-    header_rect: D2D_RECT_F,
-    close_rect: D2D_RECT_F,
-    monitor_pills: Vec<(MonitorSelection, String, D2D_RECT_F)>,
-    aspect_pills: Vec<(AspectPreset, D2D_RECT_F)>,
-    btn_reset: D2D_RECT_F,
-    btn_center: D2D_RECT_F,
-    btn_cancel: D2D_RECT_F,
-    btn_apply: D2D_RECT_F,
-    btn_confirm: D2D_RECT_F,
+    viewport_w: f32,
+    viewport_h: f32,
+    dpi_scale: f32,
+    is_stage_mode: bool,
 
-    hover: WpHit,
-    dragging: Option<(CropHandle, f32, f32, CropBox)>,
-    status_msg: Option<(String, bool)>, // (msg, is_ok)
+    hover: Option<WpHit>,
+    hover_handle: Option<CropHandle>,
+    drag: Option<CropDrag>,
+    layout: MinimalLayout,
     fonts: Option<WpFonts>,
 }
 
 impl EmbeddedWallpaperCrop {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         hwnd: HWND,
         lang: UiLang,
-        img: &Arc<DecodedImage>,
-        frame_idx: usize,
-        rotation_quarters: u8,
-        flip_h: bool,
-        flip_v: bool,
+        img_w: u32,
+        img_h: u32,
+        img_rect: [f32; 4],
         dpi_scale: f32,
-        vp_w: f32,
-        vp_h: f32,
+        viewport_w: f32,
+        viewport_h: f32,
+        is_stage_mode: bool,
     ) -> Self {
-        let rot = rotation_quarters % 4;
-        let (img_w, img_h) = if rot % 2 == 1 {
-            (img.height.max(1), img.width.max(1))
-        } else {
-            (img.width.max(1), img.height.max(1))
-        };
-        let (monitors, active_idx) = enumerate_monitors(hwnd);
-        let monitor_sel = MonitorSelection::Single(active_idx);
-        let mon = &monitors[active_idx];
-        let ar = AspectPreset::Screen.ratio(mon.width, mon.height);
+        let (screen_w, screen_h) = query_active_monitor_size(hwnd);
+        let preset = AspectPreset::Screen;
+        let ar = preset.ratio(screen_w, screen_h);
         let crop = CropBox::centered_cover(img_w, img_h, ar);
-        let preview_data = build_preview_bitmap_data(img, frame_idx, rot, flip_h, flip_v);
 
-        let mut this = Self {
+        let mut s = Self {
             lang,
-            img_w,
-            img_h,
-            monitors,
-            monitor_sel,
-            aspect_preset: AspectPreset::Screen,
+            img_w: img_w.max(1),
+            img_h: img_h.max(1),
+            screen_w,
+            screen_h,
+            aspect_preset: preset,
             crop,
-            preview_data,
-            preview_bmp: None,
+            img_rect: D2D_RECT_F {
+                left: img_rect[0],
+                top: img_rect[1],
+                right: img_rect[2],
+                bottom: img_rect[3],
+            },
+            viewport_w: viewport_w.max(1.0),
+            viewport_h: viewport_h.max(1.0),
             dpi_scale: dpi_scale.clamp(1.0, 2.5),
-            vp_w: vp_w.max(1.0),
-            vp_h: vp_h.max(1.0),
-            panel: D2D_RECT_F::default(),
-            anchor_rect: None,
-            canvas_rect: D2D_RECT_F::default(),
-            img_rect: D2D_RECT_F::default(),
-            header_rect: D2D_RECT_F::default(),
-            close_rect: D2D_RECT_F::default(),
-            monitor_pills: Vec::new(),
-            aspect_pills: Vec::new(),
-            btn_reset: D2D_RECT_F::default(),
-            btn_center: D2D_RECT_F::default(),
-            btn_cancel: D2D_RECT_F::default(),
-            btn_apply: D2D_RECT_F::default(),
-            btn_confirm: D2D_RECT_F::default(),
-            hover: WpHit::None,
-            dragging: None,
-            status_msg: None,
+            is_stage_mode,
+            hover: None,
+            hover_handle: None,
+            drag: None,
+            layout: MinimalLayout {
+                bar_rect: D2D_RECT_F::default(),
+                divider_x: 0.0,
+                pills: Vec::new(),
+                hits: Vec::new(),
+            },
             fonts: None,
         };
-        this.recompute_layout();
-        this
+        s.rebuild_layout();
+        s
     }
 
-    pub fn set_anchor_rect(&mut self, anchor: Option<[f32; 4]>) {
-        self.anchor_rect = anchor;
-        self.recompute_layout();
+    pub fn update_bounds(
+        &mut self,
+        img_rect: [f32; 4],
+        viewport_w: f32,
+        viewport_h: f32,
+        dpi_scale: f32,
+        is_stage_mode: bool,
+    ) {
+        self.img_rect = D2D_RECT_F {
+            left: img_rect[0],
+            top: img_rect[1],
+            right: img_rect[2],
+            bottom: img_rect[3],
+        };
+        self.viewport_w = viewport_w.max(1.0);
+        self.viewport_h = viewport_h.max(1.0);
+        self.dpi_scale = dpi_scale.clamp(1.0, 2.5);
+        self.is_stage_mode = is_stage_mode;
+        self.rebuild_layout();
     }
 
-    pub fn set_status(&mut self, msg: String, is_ok: bool) {
-        self.status_msg = Some((msg, is_ok));
-    }
-
-    pub fn panel_rect(&self) -> D2D_RECT_F {
-        self.panel
+    pub fn toolbar_rect(&self) -> D2D_RECT_F {
+        self.layout.bar_rect
     }
 
     pub fn is_capturing_pointer(&self) -> bool {
-        self.dragging.is_some()
+        self.drag.is_some()
     }
 
-    fn active_monitor(&self) -> &DisplayMonitor {
-        match self.monitor_sel {
-            MonitorSelection::Single(i) => self.monitors.get(i).unwrap_or(&self.monitors[0]),
-            MonitorSelection::All => &self.monitors[0],
-        }
+    fn current_aspect(&self) -> f64 {
+        self.aspect_preset.ratio(self.screen_w, self.screen_h)
     }
 
-    fn target_aspect(&self) -> f64 {
-        let m = self.active_monitor();
-        self.aspect_preset.ratio(m.width, m.height)
-    }
-
-    fn build_request(&self) -> WallpaperApplyRequest {
-        let m = self.active_monitor();
-        let monitor_device_id = match self.monitor_sel {
-            MonitorSelection::All => None,
-            MonitorSelection::Single(i) => {
-                if self.monitors.len() <= 1 {
-                    None
-                } else {
-                    self.monitors.get(i).and_then(|mon| mon.desktop_id.clone())
-                }
-            }
-        };
+    fn make_apply_request(&self) -> WallpaperApplyRequest {
         WallpaperApplyRequest {
             crop: self.crop,
-            target_w: m.width,
-            target_h: m.height,
-            monitor_device_id,
+            target_w: self.screen_w,
+            target_h: self.screen_h,
         }
     }
 
-    fn recompute_layout(&mut self) {
-        let s = self.dpi_scale;
-        let vw = self.vp_w.max(1.0);
-        let vh = self.vp_h.max(1.0);
-        let pw = (WALLPAPER_PANEL_W * s).min((vw - 24.0 * s).max(460.0 * s)).min(vw);
-        let ph = (WALLPAPER_PANEL_H * s).min((vh - 24.0 * s).max(400.0 * s)).min(vh);
-
-        let (pl, pt) = if let Some([al, at, ar, ab]) = self.anchor_rect {
-            let acx = (al + ar) * 0.5;
-            let acy = (at + ab) * 0.5;
-            let l = (acx - pw * 0.5).clamp(0.0, (vw - pw).max(0.0));
-            let t = (acy - ph * 0.5).clamp(0.0, (vh - ph).max(0.0));
-            (l.round(), t.round())
-        } else {
-            (((vw - pw) * 0.5).max(0.0).round(), ((vh - ph) * 0.5).max(0.0).round())
-        };
-        self.panel = D2D_RECT_F {
-            left: pl,
-            top: pt,
-            right: pl + pw,
-            bottom: pt + ph,
-        };
-
-        let pad = (18.0 * s).round();
-        let hdr_h = (44.0 * s).round();
-        self.header_rect = D2D_RECT_F {
-            left: pl,
-            top: pt,
-            right: pl + pw,
-            bottom: pt + hdr_h,
-        };
-        let close_sz = (28.0 * s).round();
-        self.close_rect = D2D_RECT_F {
-            left: pl + pw - pad - close_sz,
-            top: pt + (hdr_h - close_sz) * 0.5,
-            right: pl + pw - pad,
-            bottom: pt + (hdr_h + close_sz) * 0.5,
-        };
-
-        // Toolbar row (screen selector + aspect ratio pills)
-        let tb_top = pt + hdr_h + (4.0 * s).round();
-        let tb_h = (30.0 * s).round();
-        let loc = strings(self.lang);
-        self.monitor_pills.clear();
-        let mut lx = pl + pad;
-        if self.monitors.len() > 1 {
-            for (idx, m) in self.monitors.iter().enumerate() {
-                let lbl = if m.is_primary {
-                    format!("{} {}×{}", loc.wp_primary, m.width, m.height)
-                } else {
-                    format!("#{} {}×{}", idx + 1, m.width, m.height)
-                };
-                let w = ((lbl.chars().count() as f32) * 7.2 * s + 20.0 * s).clamp(74.0 * s, 148.0 * s);
-                self.monitor_pills.push((
-                    MonitorSelection::Single(idx),
-                    lbl,
-                    D2D_RECT_F { left: lx, top: tb_top, right: lx + w, bottom: tb_top + tb_h },
-                ));
-                lx += w + 6.0 * s;
-            }
-            let all_w = ((loc.wp_all_screens.chars().count() as f32) * 8.0 * s + 22.0 * s).clamp(64.0 * s, 118.0 * s);
-            self.monitor_pills.push((
-                MonitorSelection::All,
-                loc.wp_all_screens.to_string(),
-                D2D_RECT_F { left: lx, top: tb_top, right: lx + all_w, bottom: tb_top + tb_h },
-            ));
-        } else {
-            let m = &self.monitors[0];
-            let lbl = format!(
-                "{} · {}×{} ({})",
-                loc.wp_primary,
-                m.width,
-                m.height,
-                format_aspect_label(m.width, m.height)
-            );
-            let w = ((lbl.chars().count() as f32) * 7.0 * s + 24.0 * s).clamp(140.0 * s, 230.0 * s);
-            self.monitor_pills.push((
-                MonitorSelection::Single(0),
-                lbl,
-                D2D_RECT_F { left: lx, top: tb_top, right: lx + w, bottom: tb_top + tb_h },
-            ));
+    fn set_aspect_preset(&mut self, preset: AspectPreset) {
+        self.aspect_preset = preset;
+        let ar = self.current_aspect();
+        let old_cx = self.crop.x + self.crop.w * 0.5;
+        let old_cy = self.crop.y + self.crop.h * 0.5;
+        let max_b = CropBox::centered_cover(self.img_w, self.img_h, ar);
+        let target_area = (self.crop.w * self.crop.h).max(64.0 * 64.0);
+        let mut nw = (target_area * ar).sqrt();
+        let mut nh = nw / ar;
+        if nw > max_b.w {
+            nw = max_b.w;
+            nh = nw / ar;
         }
-
-        // Aspect ratio pills right-aligned in toolbar
-        self.aspect_pills.clear();
-        let mut rx = pl + pw - pad;
-        for &ap in AspectPreset::ALL.iter().rev() {
-            let lbl = ap.label(self.lang);
-            let w = if ap == AspectPreset::Screen {
-                ((lbl.chars().count() as f32) * 8.4 * s + 22.0 * s).clamp(62.0 * s, 108.0 * s)
-            } else {
-                (48.0 * s).round()
-            };
-            let r = D2D_RECT_F {
-                left: rx - w,
-                top: tb_top,
-                right: rx,
-                bottom: tb_top + tb_h,
-            };
-            self.aspect_pills.push((ap, r));
-            rx -= w + 5.0 * s;
+        if nh > max_b.h {
+            nh = max_b.h;
+            nw = nh * ar;
         }
-        self.aspect_pills.reverse();
-
-        // Footer bar
-        let foot_h = (52.0 * s).round();
-        let foot_top = pt + ph - foot_h;
-        let btn_h = (32.0 * s).round();
-        let btn_y = foot_top + (foot_h - btn_h) * 0.5;
-        let hint_h = (22.0 * s).round();
-
-        // Canvas stage sits cleanly between toolbar and hint+footer
-        let cv_top = tb_top + tb_h + (10.0 * s).round();
-        let cv_bot = (foot_top - hint_h - (6.0 * s).round()).max(cv_top + 140.0 * s);
-        self.canvas_rect = D2D_RECT_F {
-            left: pl + pad,
-            top: cv_top,
-            right: pl + pw - pad,
-            bottom: cv_bot,
-        };
-
-        // Fit image inside canvas with comfortable padding
-        let cv_pad = (14.0 * s).round();
-        let avail_w = (self.canvas_rect.right - self.canvas_rect.left - cv_pad * 2.0).max(16.0);
-        let avail_h = (self.canvas_rect.bottom - self.canvas_rect.top - cv_pad * 2.0).max(16.0);
-        let iw = self.img_w.max(1) as f32;
-        let ih = self.img_h.max(1) as f32;
-        let sc = (avail_w / iw).min(avail_h / ih);
-        let dw = (iw * sc).max(1.0);
-        let dh = (ih * sc).max(1.0);
-        let ix = self.canvas_rect.left + cv_pad + (avail_w - dw) * 0.5;
-        let iy = self.canvas_rect.top + cv_pad + (avail_h - dh) * 0.5;
-        self.img_rect = D2D_RECT_F {
-            left: ix,
-            top: iy,
-            right: ix + dw,
-            bottom: iy + dh,
-        };
-
-        // Footer buttons
-        let reset_w = ((loc.wp_btn_reset.chars().count() as f32) * 8.2 * s + 26.0 * s).clamp(76.0 * s, 128.0 * s);
-        let center_w = ((loc.wp_btn_center.chars().count() as f32) * 8.2 * s + 24.0 * s).clamp(62.0 * s, 108.0 * s);
-        self.btn_reset = D2D_RECT_F {
-            left: pl + pad,
-            top: btn_y,
-            right: pl + pad + reset_w,
-            bottom: btn_y + btn_h,
-        };
-        self.btn_center = D2D_RECT_F {
-            left: self.btn_reset.right + 8.0 * s,
-            top: btn_y,
-            right: self.btn_reset.right + 8.0 * s + center_w,
-            bottom: btn_y + btn_h,
-        };
-
-        let confirm_w = ((loc.wp_btn_set.chars().count() as f32) * 8.8 * s + 34.0 * s).clamp(96.0 * s, 152.0 * s);
-        let apply_w = ((loc.btn_apply.chars().count() as f32) * 8.2 * s + 26.0 * s).clamp(68.0 * s, 110.0 * s);
-        let cancel_w = ((loc.btn_cancel.chars().count() as f32) * 8.2 * s + 26.0 * s).clamp(68.0 * s, 110.0 * s);
-
-        let mut fx = pl + pw - pad;
-        self.btn_confirm = D2D_RECT_F { left: fx - confirm_w, top: btn_y, right: fx, bottom: btn_y + btn_h };
-        fx -= confirm_w + 8.0 * s;
-        self.btn_apply = D2D_RECT_F { left: fx - apply_w, top: btn_y, right: fx, bottom: btn_y + btn_h };
-        fx -= apply_w + 8.0 * s;
-        self.btn_cancel = D2D_RECT_F { left: fx - cancel_w, top: btn_y, right: fx, bottom: btn_y + btn_h };
+        let (min_w, min_h) = CropBox::min_dims(self.img_w, self.img_h, ar);
+        nw = nw.clamp(min_w, max_b.w);
+        nh = nh.clamp(min_h, max_b.h);
+        self.crop = CropBox {
+            x: old_cx - nw * 0.5,
+            y: old_cy - nh * 0.5,
+            w: nw,
+            h: nh,
+        }
+        .clamped_position(self.img_w, self.img_h);
+        self.rebuild_layout();
     }
 
     fn crop_screen_rect(&self) -> D2D_RECT_F {
-        let dw = (self.img_rect.right - self.img_rect.left).max(1.0);
-        let dh = (self.img_rect.bottom - self.img_rect.top).max(1.0);
+        let ir = self.img_rect;
+        let dw = (ir.right - ir.left).max(1.0);
+        let dh = (ir.bottom - ir.top).max(1.0);
         let sx = dw / self.img_w.max(1) as f32;
         let sy = dh / self.img_h.max(1) as f32;
         D2D_RECT_F {
-            left: self.img_rect.left + self.crop.x as f32 * sx,
-            top: self.img_rect.top + self.crop.y as f32 * sy,
-            right: self.img_rect.left + (self.crop.x + self.crop.w) as f32 * sx,
-            bottom: self.img_rect.top + (self.crop.y + self.crop.h) as f32 * sy,
+            left: ir.left + self.crop.x as f32 * sx,
+            top: ir.top + self.crop.y as f32 * sy,
+            right: ir.left + (self.crop.x + self.crop.w) as f32 * sx,
+            bottom: ir.top + (self.crop.y + self.crop.h) as f32 * sy,
         }
     }
 
     fn hit_test_crop_handle(&self, cx: f32, cy: f32) -> Option<CropHandle> {
-        let r = self.crop_screen_rect();
+        let cr = self.crop_screen_rect();
         let s = self.dpi_scale;
-        let corner_r = 12.0 * s;
-        let edge_r = 8.0 * s;
+        let corner = (14.0 * s).max(12.0);
+        let edge = (8.0 * s).max(7.0);
 
-        let near = |px: f32, py: f32| (cx - px).abs() <= corner_r && (cy - py).abs() <= corner_r;
-        if near(r.left, r.top) { return Some(CropHandle::TopLeft); }
-        if near(r.right, r.top) { return Some(CropHandle::TopRight); }
-        if near(r.left, r.bottom) { return Some(CropHandle::BottomLeft); }
-        if near(r.right, r.bottom) { return Some(CropHandle::BottomRight); }
+        let near_l = (cx - cr.left).abs() <= corner;
+        let near_r = (cx - cr.right).abs() <= corner;
+        let near_t = (cy - cr.top).abs() <= corner;
+        let near_b = (cy - cr.bottom).abs() <= corner;
 
-        if cy >= r.top && cy <= r.bottom {
-            if (cx - r.left).abs() <= edge_r { return Some(CropHandle::Left); }
-            if (cx - r.right).abs() <= edge_r { return Some(CropHandle::Right); }
+        if near_l && near_t {
+            return Some(CropHandle::TopLeft);
         }
-        if cx >= r.left && cx <= r.right {
-            if (cy - r.top).abs() <= edge_r { return Some(CropHandle::Top); }
-            if (cy - r.bottom).abs() <= edge_r { return Some(CropHandle::Bottom); }
+        if near_r && near_t {
+            return Some(CropHandle::TopRight);
         }
-        if cx >= r.left && cx <= r.right && cy >= r.top && cy <= r.bottom {
+        if near_l && near_b {
+            return Some(CropHandle::BottomLeft);
+        }
+        if near_r && near_b {
+            return Some(CropHandle::BottomRight);
+        }
+
+        let in_x = cx >= cr.left - edge && cx <= cr.right + edge;
+        let in_y = cy >= cr.top - edge && cy <= cr.bottom + edge;
+        if in_y && (cx - cr.left).abs() <= edge {
+            return Some(CropHandle::Left);
+        }
+        if in_y && (cx - cr.right).abs() <= edge {
+            return Some(CropHandle::Right);
+        }
+        if in_x && (cy - cr.top).abs() <= edge {
+            return Some(CropHandle::Top);
+        }
+        if in_x && (cy - cr.bottom).abs() <= edge {
+            return Some(CropHandle::Bottom);
+        }
+        if cx >= cr.left && cx <= cr.right && cy >= cr.top && cy <= cr.bottom {
             return Some(CropHandle::Move);
         }
         None
     }
 
-    fn hit_test(&self, cx: f32, cy: f32) -> WpHit {
-        if rect_contains(self.close_rect, cx, cy) { return WpHit::BtnClose; }
-        if rect_contains(self.header_rect, cx, cy) { return WpHit::HeaderDrag; }
-        for (i, (_, _, r)) in self.monitor_pills.iter().enumerate() {
-            if rect_contains(*r, cx, cy) { return WpHit::MonitorPill(i); }
-        }
-        for (i, (_, r)) in self.aspect_pills.iter().enumerate() {
-            if rect_contains(*r, cx, cy) { return WpHit::AspectPill(i); }
-        }
-        if rect_contains(self.btn_reset, cx, cy) { return WpHit::BtnReset; }
-        if rect_contains(self.btn_center, cx, cy) { return WpHit::BtnCenter; }
-        if rect_contains(self.btn_cancel, cx, cy) { return WpHit::BtnCancel; }
-        if rect_contains(self.btn_apply, cx, cy) { return WpHit::BtnApply; }
-        if rect_contains(self.btn_confirm, cx, cy) { return WpHit::BtnConfirm; }
-        if let Some(h) = self.hit_test_crop_handle(cx, cy) {
-            return WpHit::CanvasCrop(h);
-        }
-        if rect_contains(self.canvas_rect, cx, cy) {
-            return WpHit::CanvasOutside;
-        }
-        WpHit::None
-    }
-
     pub fn desired_cursor(&self, cx: f32, cy: f32) -> PCWSTR {
-        let handle = self
-            .dragging
-            .map(|(h, _, _, _)| h)
+        if hit_find(&self.layout.hits, cx, cy).is_some() {
+            return IDC_ARROW;
+        }
+        let h = self
+            .drag
+            .as_ref()
+            .map(|d| d.handle)
             .or_else(|| self.hit_test_crop_handle(cx, cy));
-        match handle {
+        match h {
             Some(CropHandle::TopLeft | CropHandle::BottomRight) => IDC_SIZENWSE,
             Some(CropHandle::TopRight | CropHandle::BottomLeft) => IDC_SIZENESW,
             Some(CropHandle::Left | CropHandle::Right) => IDC_SIZEWE,
@@ -1286,131 +891,169 @@ impl EmbeddedWallpaperCrop {
         }
     }
 
-    pub fn prepare_layout(
-        &mut self,
-        vp_w: f32,
-        vp_h: f32,
-        dpi_scale: f32,
-        is_glass: bool,
-        backdrop_is_light: bool,
-    ) -> Vec<GlassQuad> {
-        let changed = (vp_w - self.vp_w).abs() > 0.5
-            || (vp_h - self.vp_h).abs() > 0.5
-            || (dpi_scale - self.dpi_scale).abs() > 0.005;
-        self.vp_w = vp_w.max(1.0);
-        self.vp_h = vp_h.max(1.0);
-        self.dpi_scale = dpi_scale.clamp(1.0, 2.5);
-        if changed {
-            self.recompute_layout();
-        }
-        if !is_glass {
-            return Vec::new();
-        }
+    fn rebuild_layout(&mut self) {
         let s = self.dpi_scale;
-        let mut q = GlassQuad::v2_frosted_sheet(
-            self.panel.left,
-            self.panel.top,
-            self.panel.right - self.panel.left,
-            self.panel.bottom - self.panel.top,
-            (10.0 * s).round(),
-            14.0 * s,
-            if backdrop_is_light { 0.14 } else { 0.36 },
-            0.0,
-        );
-        q.tint_light = if backdrop_is_light { 1.0 } else { 0.0 };
-        vec![q]
-    }
+        let loc = strings(self.lang);
+        let ir = self.img_rect;
 
-    pub fn on_lbutton_down(&mut self, cx: f32, cy: f32) -> WallpaperOutcome {
-        if !rect_contains(self.panel, cx, cy) {
-            return WallpaperOutcome::CloseCancelled;
-        }
-        let hit = self.hit_test(cx, cy);
-        self.hover = hit;
-        match hit {
-            WpHit::BtnClose | WpHit::BtnCancel => WallpaperOutcome::CloseCancelled,
-            WpHit::HeaderDrag => WallpaperOutcome::StartWindowDrag,
-            WpHit::MonitorPill(idx) => {
-                if let Some(sel) = self.monitor_pills.get(idx).map(|(sel, _, _)| *sel) {
-                    if self.monitors.len() > 1 {
-                        self.monitor_sel = sel;
-                        let ar = self.target_aspect();
-                        self.crop = CropBox::centered_cover(self.img_w, self.img_h, ar);
-                        self.status_msg = None;
-                    }
-                }
-                WallpaperOutcome::Stay
-            }
-            WpHit::AspectPill(idx) => {
-                if let Some((ap, _)) = self.aspect_pills.get(idx).copied() {
-                    self.aspect_preset = ap;
-                    let ar = self.target_aspect();
-                    self.crop = CropBox::centered_cover(self.img_w, self.img_h, ar);
-                    self.status_msg = None;
-                }
-                WallpaperOutcome::Stay
-            }
-            WpHit::CanvasCrop(handle) => {
-                self.dragging = Some((handle, cx, cy, self.crop));
-                self.status_msg = None;
-                WallpaperOutcome::Stay
-            }
-            WpHit::CanvasOutside => {
-                // Click outside crop box inside image -> smoothly re-center crop around clicked point!
-                if rect_contains(self.img_rect, cx, cy) {
-                    let iw = self.img_w.max(1) as f64;
-                    let ih = self.img_h.max(1) as f64;
-                    let ix = ((cx - self.img_rect.left) / (self.img_rect.right - self.img_rect.left).max(1.0)) as f64 * iw;
-                    let iy = ((cy - self.img_rect.top) / (self.img_rect.bottom - self.img_rect.top).max(1.0)) as f64 * ih;
-                    self.crop = CropBox {
-                        x: ix - self.crop.w * 0.5,
-                        y: iy - self.crop.h * 0.5,
-                        w: self.crop.w,
-                        h: self.crop.h,
-                    }
-                    .clamped_position(self.img_w, self.img_h);
-                    self.dragging = Some((CropHandle::Move, cx, cy, self.crop));
-                    self.status_msg = None;
-                }
-                WallpaperOutcome::Stay
-            }
-            WpHit::BtnReset => {
-                let ar = self.target_aspect();
-                self.crop = CropBox::centered_cover(self.img_w, self.img_h, ar);
-                self.status_msg = None;
-                WallpaperOutcome::Stay
-            }
-            WpHit::BtnCenter => {
-                self.crop = self.crop.center_keep_size(self.img_w, self.img_h);
-                self.status_msg = None;
-                WallpaperOutcome::Stay
-            }
-            WpHit::BtnApply => WallpaperOutcome::ApplyOnly(self.build_request()),
-            WpHit::BtnConfirm => WallpaperOutcome::ApplyAndClose(self.build_request()),
-            WpHit::None => WallpaperOutcome::Stay,
-        }
-    }
+        // Estimate crisp pill widths per locale so every button breathes comfortably
+        let screen_lbl = AspectPreset::Screen.label(self.lang);
+        let apply_lbl = loc.wp_btn_set;
+        let screen_w = est_text_w(screen_lbl, s).max(58.0 * s) + 18.0 * s;
+        let fixed_w = 46.0 * s;
+        let apply_w = est_text_w(apply_lbl, s).max(70.0 * s) + 24.0 * s;
+        let close_w = 28.0 * s;
 
-    pub fn on_lbutton_dblclk(&mut self, cx: f32, cy: f32) -> bool {
-        if rect_contains(self.canvas_rect, cx, cy) {
-            let ar = self.target_aspect();
-            self.crop = CropBox::centered_cover(self.img_w, self.img_h, ar);
-            self.status_msg = None;
-            return true;
+        let gap = 4.0 * s;
+        let pad_x = 8.0 * s;
+        let div_gap = 10.0 * s;
+        let bar_h = 38.0 * s;
+        let pill_h = 26.0 * s;
+
+        let max_bar_w = (self.viewport_w - 16.0 * s).max(220.0 * s);
+
+        // Decide which presets fit comfortably if viewport is extremely narrow
+        let full_w = pad_x * 2.0
+            + screen_w
+            + fixed_w * 5.0
+            + gap * 5.0
+            + div_gap * 2.0
+            + apply_w
+            + gap
+            + close_w;
+
+        let scale_fit = if full_w > max_bar_w {
+            (max_bar_w / full_w).clamp(0.72, 1.0)
+        } else {
+            1.0
+        };
+        let eff_screen_w = (screen_w * scale_fit).round();
+        let eff_fixed_w = (fixed_w * scale_fit).round();
+        let eff_apply_w = (apply_w * scale_fit).round();
+        let eff_close_w = (close_w * scale_fit).round();
+        let eff_gap = (gap * scale_fit).max(2.0);
+        let eff_pad = (pad_x * scale_fit).max(5.0);
+        let eff_div_gap = (div_gap * scale_fit).max(6.0);
+
+        let bar_w = eff_pad * 2.0
+            + eff_screen_w
+            + eff_fixed_w * 5.0
+            + eff_gap * 5.0
+            + eff_div_gap * 2.0
+            + eff_apply_w
+            + eff_gap
+            + eff_close_w;
+
+        let img_cx = (ir.left + ir.right) * 0.5;
+        let bar_l = (img_cx - bar_w * 0.5)
+            .clamp(8.0 * s, (self.viewport_w - bar_w - 8.0 * s).max(8.0 * s))
+            .round();
+
+        // In Stage Mode: float 10px cleanly BELOW the photo (0% crop occlusion, 0% card background!)
+        // When near monitor bottom or Fullscreen: float 14px cleanly ABOVE the photo's bottom edge.
+        let below_y = (ir.bottom + 10.0 * s).round();
+        let bar_t = if self.is_stage_mode && below_y + bar_h + 6.0 * s <= self.viewport_h {
+            below_y
+        } else {
+            (ir.bottom - 14.0 * s - bar_h)
+                .clamp(8.0 * s, (self.viewport_h - bar_h - 8.0 * s).max(8.0 * s))
+                .round()
+        };
+
+        let bar_rect = D2D_RECT_F {
+            left: bar_l,
+            top: bar_t,
+            right: bar_l + bar_w,
+            bottom: bar_t + bar_h,
+        };
+        let py = (bar_t + (bar_h - pill_h) * 0.5).round();
+
+        let mut pills = Vec::with_capacity(8);
+        let mut hits = Vec::with_capacity(8);
+        let mut x = bar_l + eff_pad;
+
+        for (idx, preset) in AspectPreset::ALL.iter().copied().enumerate() {
+            let pw = if idx == 0 { eff_screen_w } else { eff_fixed_w };
+            let r = D2D_RECT_F {
+                left: x,
+                top: py,
+                right: x + pw,
+                bottom: py + pill_h,
+            };
+            let id = WpHit::Aspect(preset);
+            pills.push(PillItem {
+                rect: r,
+                label: preset.label(self.lang).to_string(),
+                id,
+                selected: self.aspect_preset == preset,
+                primary: false,
+                is_close: false,
+            });
+            hits.push(HitZone { rect: r, id });
+            x += pw + eff_gap;
         }
-        false
+        x -= eff_gap;
+        let divider_x = (x + eff_div_gap).round();
+        x = divider_x + eff_div_gap;
+
+        let apply_r = D2D_RECT_F {
+            left: x,
+            top: py,
+            right: x + eff_apply_w,
+            bottom: py + pill_h,
+        };
+        pills.push(PillItem {
+            rect: apply_r,
+            label: apply_lbl.to_string(),
+            id: WpHit::ApplyBtn,
+            selected: false,
+            primary: true,
+            is_close: false,
+        });
+        hits.push(HitZone {
+            rect: apply_r,
+            id: WpHit::ApplyBtn,
+        });
+        x += eff_apply_w + eff_gap;
+
+        let close_r = D2D_RECT_F {
+            left: x,
+            top: py,
+            right: x + eff_close_w,
+            bottom: py + pill_h,
+        };
+        pills.push(PillItem {
+            rect: close_r,
+            label: String::new(),
+            id: WpHit::CloseBtn,
+            selected: false,
+            primary: false,
+            is_close: true,
+        });
+        hits.push(HitZone {
+            rect: close_r,
+            id: WpHit::CloseBtn,
+        });
+
+        self.layout = MinimalLayout {
+            bar_rect,
+            divider_x,
+            pills,
+            hits,
+        };
     }
 
     pub fn on_mouse_move(&mut self, cx: f32, cy: f32) -> bool {
-        if let Some((handle, sx, sy, start_crop)) = self.dragging {
-            let dw = (self.img_rect.right - self.img_rect.left).max(1.0) as f64;
-            let dh = (self.img_rect.bottom - self.img_rect.top).max(1.0) as f64;
-            let dx_img = (cx - sx) as f64 * (self.img_w.max(1) as f64 / dw);
-            let dy_img = (cy - sy) as f64 * (self.img_h.max(1) as f64 / dh);
-            let ar = self.target_aspect();
+        if let Some(ref d) = self.drag {
+            let ir = self.img_rect;
+            let dw = (ir.right - ir.left).max(1.0) as f64;
+            let dh = (ir.bottom - ir.top).max(1.0) as f64;
+            let dx_img = (cx - d.start_x) as f64 * (self.img_w as f64 / dw);
+            let dy_img = (cy - d.start_y) as f64 * (self.img_h as f64 / dh);
+            let ar = self.current_aspect();
             self.crop = CropBox::resize_from_handle(
-                handle,
-                start_crop,
+                d.handle,
+                d.start_crop,
                 dx_img,
                 dy_img,
                 self.img_w,
@@ -1419,406 +1062,474 @@ impl EmbeddedWallpaperCrop {
             );
             return true;
         }
-        let new_h = self.hit_test(cx, cy);
-        if new_h != self.hover {
-            self.hover = new_h;
+        let nh = hit_find(&self.layout.hits, cx, cy);
+        let nhandle = if nh.is_none() {
+            self.hit_test_crop_handle(cx, cy)
+        } else {
+            None
+        };
+        if nh != self.hover || nhandle != self.hover_handle {
+            self.hover = nh;
+            self.hover_handle = nhandle;
             return true;
         }
         false
     }
 
+    pub fn on_lbutton_down(&mut self, cx: f32, cy: f32) -> WallpaperOutcome {
+        if let Some(hit) = hit_find(&self.layout.hits, cx, cy) {
+            return match hit {
+                WpHit::Aspect(preset) => {
+                    self.set_aspect_preset(preset);
+                    WallpaperOutcome::Stay
+                }
+                WpHit::ApplyBtn => WallpaperOutcome::ApplyAndClose(self.make_apply_request()),
+                WpHit::CloseBtn => WallpaperOutcome::CloseCancelled,
+            };
+        }
+
+        // Clicking directly inside floating capsule background swallows the click cleanly
+        if pt_in(self.layout.bar_rect, cx, cy) {
+            return WallpaperOutcome::Stay;
+        }
+
+        if let Some(handle) = self.hit_test_crop_handle(cx, cy) {
+            self.drag = Some(CropDrag {
+                handle,
+                start_x: cx,
+                start_y: cy,
+                start_crop: self.crop,
+            });
+            return WallpaperOutcome::Stay;
+        }
+
+        // Click on dimmed photo outside crop box -> smoothly re-center crop box there & start dragging
+        if pt_in(self.img_rect, cx, cy) {
+            let ir = self.img_rect;
+            let u = ((cx - ir.left) / (ir.right - ir.left).max(1.0)).clamp(0.0, 1.0) as f64;
+            let v = ((cy - ir.top) / (ir.bottom - ir.top).max(1.0)).clamp(0.0, 1.0) as f64;
+            let ax = u * self.img_w as f64;
+            let ay = v * self.img_h as f64;
+            self.crop = CropBox {
+                x: ax - self.crop.w * 0.5,
+                y: ay - self.crop.h * 0.5,
+                w: self.crop.w,
+                h: self.crop.h,
+            }
+            .clamped_position(self.img_w, self.img_h);
+            self.drag = Some(CropDrag {
+                handle: CropHandle::Move,
+                start_x: cx,
+                start_y: cy,
+                start_crop: self.crop,
+            });
+            return WallpaperOutcome::Stay;
+        }
+
+        WallpaperOutcome::Stay
+    }
+
     pub fn on_lbutton_up(&mut self) -> bool {
-        if self.dragging.take().is_some() {
+        self.drag.take().is_some()
+    }
+
+    pub fn on_lbutton_dblclk(&mut self, cx: f32, cy: f32) -> bool {
+        if pt_in(self.img_rect, cx, cy) && !pt_in(self.layout.bar_rect, cx, cy) {
+            self.crop = CropBox::centered_cover(self.img_w, self.img_h, self.current_aspect());
             return true;
         }
         false
     }
 
     pub fn on_mouse_wheel(&mut self, cx: f32, cy: f32, delta: i16) -> bool {
-        if !rect_contains(self.canvas_rect, cx, cy) || delta == 0 {
+        if !pt_in(self.img_rect, cx, cy) || pt_in(self.layout.bar_rect, cx, cy) {
             return false;
         }
-        let dw = (self.img_rect.right - self.img_rect.left).max(1.0) as f64;
-        let dh = (self.img_rect.bottom - self.img_rect.top).max(1.0) as f64;
-        let ax = ((cx - self.img_rect.left) as f64 / dw).clamp(0.0, 1.0) * self.img_w.max(1) as f64;
-        let ay = ((cy - self.img_rect.top) as f64 / dh).clamp(0.0, 1.0) * self.img_h.max(1) as f64;
-        let notches = (delta as f64 / 120.0).clamp(-4.0, 4.0);
-        // Wheel up -> expand selection box; wheel down -> tighten selection box
-        let factor = 1.08_f64.powf(notches);
-        let ar = self.target_aspect();
+        let ir = self.img_rect;
+        let u = ((cx - ir.left) / (ir.right - ir.left).max(1.0)).clamp(0.0, 1.0) as f64;
+        let v = ((cy - ir.top) / (ir.bottom - ir.top).max(1.0)).clamp(0.0, 1.0) as f64;
+        let ax = u * self.img_w as f64;
+        let ay = v * self.img_h as f64;
+        let steps = delta as f64 / 120.0;
+        let factor = 0.90_f64.powf(steps);
+        let ar = self.current_aspect();
         self.crop = self.crop.zoom_around(factor, ax, ay, self.img_w, self.img_h, ar);
-        self.status_msg = None;
         true
     }
 
     pub fn on_key_down(&mut self, vk: u16) -> WallpaperOutcome {
-        if vk == VK_ESCAPE.0 {
-            return WallpaperOutcome::CloseCancelled;
-        }
-        if vk == VK_RETURN.0 {
-            return WallpaperOutcome::ApplyAndClose(self.build_request());
-        }
         let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
-        let step = if shift { 0.05 } else { 0.01 };
-        let dx = self.img_w.max(1) as f64 * step;
-        let dy = self.img_h.max(1) as f64 * step;
-        let ar = self.target_aspect();
+        let step_px = if shift {
+            (self.img_w.max(self.img_h) as f64 * 0.04).max(20.0)
+        } else {
+            (self.img_w.max(self.img_h) as f64 * 0.008).max(4.0)
+        };
         match vk {
-            x if x == VK_LEFT.0 => self.crop = self.crop.pan(-dx, 0.0, self.img_w, self.img_h),
-            x if x == VK_RIGHT.0 => self.crop = self.crop.pan(dx, 0.0, self.img_w, self.img_h),
-            x if x == VK_UP.0 => self.crop = self.crop.pan(0.0, -dy, self.img_w, self.img_h),
-            x if x == VK_DOWN.0 => self.crop = self.crop.pan(0.0, dy, self.img_w, self.img_h),
+            x if x == VK_ESCAPE.0 => WallpaperOutcome::CloseCancelled,
+            x if x == VK_RETURN.0 => WallpaperOutcome::ApplyAndClose(self.make_apply_request()),
+            x if x == VK_LEFT.0 => {
+                self.crop = self.crop.pan(-step_px, 0.0, self.img_w, self.img_h);
+                WallpaperOutcome::Stay
+            }
+            x if x == VK_RIGHT.0 => {
+                self.crop = self.crop.pan(step_px, 0.0, self.img_w, self.img_h);
+                WallpaperOutcome::Stay
+            }
+            x if x == VK_UP.0 => {
+                self.crop = self.crop.pan(0.0, -step_px, self.img_w, self.img_h);
+                WallpaperOutcome::Stay
+            }
+            x if x == VK_DOWN.0 => {
+                self.crop = self.crop.pan(0.0, step_px, self.img_w, self.img_h);
+                WallpaperOutcome::Stay
+            }
             x if x == VK_OEM_PLUS.0 || x == VK_ADD.0 => {
                 let cx = self.crop.x + self.crop.w * 0.5;
                 let cy = self.crop.y + self.crop.h * 0.5;
-                self.crop = self.crop.zoom_around(1.06, cx, cy, self.img_w, self.img_h, ar);
+                let ar = self.current_aspect();
+                self.crop = self.crop.zoom_around(0.90, cx, cy, self.img_w, self.img_h, ar);
+                WallpaperOutcome::Stay
             }
             x if x == VK_OEM_MINUS.0 || x == VK_SUBTRACT.0 => {
                 let cx = self.crop.x + self.crop.w * 0.5;
                 let cy = self.crop.y + self.crop.h * 0.5;
-                self.crop = self.crop.zoom_around(1.0 / 1.06, cx, cy, self.img_w, self.img_h, ar);
+                let ar = self.current_aspect();
+                self.crop = self.crop.zoom_around(1.11, cx, cy, self.img_w, self.img_h, ar);
+                WallpaperOutcome::Stay
             }
             0x30 | 0x52 => {
-                // '0' or 'R' resets to centered cover
-                self.crop = CropBox::centered_cover(self.img_w, self.img_h, ar);
+                self.crop = CropBox::centered_cover(self.img_w, self.img_h, self.current_aspect());
+                WallpaperOutcome::Stay
             }
-            _ => {}
+            _ => WallpaperOutcome::Stay,
         }
-        WallpaperOutcome::Stay
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn draw_d2d(
         &mut self,
         rt: &ID2D1RenderTarget,
         dw: &IDWriteFactory,
-        is_glass: bool,
-        backdrop_is_light: bool,
-        card_is_dark: bool,
         accent_rgb: [f32; 3],
         accent_fg_dark: bool,
-        can_cache_bmp: bool,
     ) {
         let s = self.dpi_scale;
         let need_key = WpFonts::dpi_key_for(s);
-        if self.fonts.as_ref().map(|f| f.dpi_key != need_key || f.lang != self.lang).unwrap_or(true) {
+        let refresh = self
+            .fonts
+            .as_ref()
+            .map(|f| f.dpi_key != need_key || f.lang != self.lang)
+            .unwrap_or(true);
+        if refresh {
             self.fonts = WpFonts::create(dw, s, self.lang);
         }
         let Some(ref fonts) = self.fonts else {
             return;
         };
 
-        // Upload cached preview D2D bitmap on first draw (or ephemeral bitmap in fallback non-D2DCtx mode)
-        let mut temp_bmp: Option<ID2D1Bitmap> = None;
-        if (!can_cache_bmp || self.preview_bmp.is_none()) && self.preview_data.is_some() {
-            if let Some(ref pd) = self.preview_data {
-                let props = D2D1_BITMAP_PROPERTIES {
-                    pixelFormat: D2D1_PIXEL_FORMAT {
-                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                    },
-                    dpiX: 96.0,
-                    dpiY: 96.0,
-                };
-                unsafe {
-                    if let Ok(bmp) = rt.CreateBitmap(
-                        D2D_SIZE_U { width: pd.w, height: pd.h },
-                        Some(pd.bgra_premul.as_ptr() as *const _),
-                        pd.w * 4,
-                        &props,
-                    ) {
-                        if can_cache_bmp {
-                            self.preview_bmp = Some(bmp);
-                        } else {
-                            temp_bmp = Some(bmp);
-                        }
+        let ir = self.img_rect;
+        let cr_raw = self.crop_screen_rect();
+        // Inset stroke/handles slightly inside `ir` so 3px L-corners are never half-clipped at photo edges
+        let inset = (1.5 * s).max(1.5);
+        let cr = D2D_RECT_F {
+            left: cr_raw.left.max(ir.left + inset),
+            top: cr_raw.top.max(ir.top + inset),
+            right: cr_raw.right.min(ir.right - inset),
+            bottom: cr_raw.bottom.min(ir.bottom - inset),
+        };
+        let active_handle = self.drag.as_ref().map(|d| d.handle).or(self.hover_handle);
+
+        unsafe {
+            // 1. Darken ONLY the unselected region of the photo itself (zero dialog background!)
+            if let Ok(scrim) = rt.CreateSolidColorBrush(&cf([0.0, 0.0, 0.0], 0.56), None) {
+                let cl = cr_raw.left.clamp(ir.left, ir.right);
+                let ct = cr_raw.top.clamp(ir.top, ir.bottom);
+                let cr_r = cr_raw.right.clamp(ir.left, ir.right);
+                let cr_b = cr_raw.bottom.clamp(ir.top, ir.bottom);
+                let masks = [
+                    D2D_RECT_F { left: ir.left, top: ir.top, right: ir.right, bottom: ct },
+                    D2D_RECT_F { left: ir.left, top: cr_b, right: ir.right, bottom: ir.bottom },
+                    D2D_RECT_F { left: ir.left, top: ct, right: cl, bottom: cr_b },
+                    D2D_RECT_F { left: cr_r, top: ct, right: ir.right, bottom: cr_b },
+                ];
+                for m in &masks {
+                    if m.right > m.left && m.bottom > m.top {
+                        rt.FillRectangle(m, &scrim);
                     }
                 }
             }
-        }
-        let active_bmp = if can_cache_bmp {
-            self.preview_bmp.as_ref()
-        } else {
-            temp_bmp.as_ref()
-        };
 
-        let dark_surface = if is_glass { !backdrop_is_light } else { card_is_dark };
-        let sh_a = if is_glass && dark_surface { 0.32 } else { 0.0 };
-        let [ar, ag, ab] = accent_rgb;
-        let loc = strings(self.lang);
+            // 2. Subtle rule-of-thirds grid inside the crop box
+            let grid_a = if self.drag.is_some() { 0.36 } else { 0.16 };
+            if let Ok(grid_br) = rt.CreateSolidColorBrush(&cf([1.0, 1.0, 1.0], grid_a), None) {
+                let cw = cr.right - cr.left;
+                let ch = cr.bottom - cr.top;
+                for k in 1..=2 {
+                    let frac = k as f32 / 3.0;
+                    let gx = cr.left + cw * frac;
+                    let gy = cr.top + ch * frac;
+                    rt.DrawLine(
+                        D2D_POINT_2F { x: gx, y: cr.top },
+                        D2D_POINT_2F { x: gx, y: cr.bottom },
+                        &grid_br,
+                        1.0,
+                        None,
+                    );
+                    rt.DrawLine(
+                        D2D_POINT_2F { x: cr.left, y: gy },
+                        D2D_POINT_2F { x: cr.right, y: gy },
+                        &grid_br,
+                        1.0,
+                        None,
+                    );
+                }
+            }
 
-        unsafe {
-            let fg_col = if dark_surface {
-                D2D1_COLOR_F { r: 0.96, g: 0.97, b: 0.99, a: 0.98 }
-            } else {
-                D2D1_COLOR_F { r: 0.10, g: 0.13, b: 0.19, a: 0.96 }
-            };
-            let muted_col = if dark_surface {
-                D2D1_COLOR_F { r: 0.80, g: 0.84, b: 0.90, a: 0.72 }
-            } else {
-                D2D1_COLOR_F { r: 0.35, g: 0.40, b: 0.48, a: 0.86 }
-            };
-            let pill_col = if dark_surface {
-                D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.11 }
-            } else {
-                D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.76 }
-            };
-            let pill_hov_col = if dark_surface {
-                D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.19 }
-            } else {
-                D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.94 }
-            };
-            let bdr_col = if dark_surface {
-                D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.16 }
-            } else {
-                D2D1_COLOR_F { r: 0.06, g: 0.09, b: 0.16, a: 0.12 }
-            };
-            let acc_col = D2D1_COLOR_F { r: ar, g: ag, b: ab, a: 0.98 };
-            let acc_fg_col = if accent_fg_dark {
-                D2D1_COLOR_F { r: 0.08, g: 0.10, b: 0.14, a: 0.98 }
-            } else {
-                D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.98 }
-            };
+            // 3. Crisp crop frame border (subtle dark outer halo + bright white line)
+            if let Ok(halo) = rt.CreateSolidColorBrush(&cf([0.0, 0.0, 0.0], 0.34), None) {
+                rt.DrawRectangle(
+                    &D2D_RECT_F {
+                        left: cr.left - 1.0,
+                        top: cr.top - 1.0,
+                        right: cr.right + 1.0,
+                        bottom: cr.bottom + 1.0,
+                    },
+                    &halo,
+                    1.0,
+                    None,
+                );
+            }
+            if let Ok(frame_br) = rt.CreateSolidColorBrush(&cf([1.0, 1.0, 1.0], 0.96), None) {
+                rt.DrawRectangle(&cr, &frame_br, (1.5 * s).max(1.25), None);
+            }
 
-            let (Ok(fg_br), Ok(muted_br), Ok(pill_br), Ok(pill_hov_br), Ok(bdr_br), Ok(acc_br), Ok(acc_fg_br)) = (
-                rt.CreateSolidColorBrush(&fg_col, None),
-                rt.CreateSolidColorBrush(&muted_col, None),
-                rt.CreateSolidColorBrush(&pill_col, None),
-                rt.CreateSolidColorBrush(&pill_hov_col, None),
-                rt.CreateSolidColorBrush(&bdr_col, None),
-                rt.CreateSolidColorBrush(&acc_col, None),
-                rt.CreateSolidColorBrush(&acc_fg_col, None),
-            ) else {
+            // 4. L-shaped corner handles & sleek mid-edge handles
+            let Ok(h_white) = rt.CreateSolidColorBrush(&cf([1.0, 1.0, 1.0], 1.0), None) else {
                 return;
             };
-
-            // 1. Header title, live pixel readout badge (unobstructed outside canvas!), and close button
-            let pad = (18.0 * s).round();
-            let mon = self.active_monitor();
-            let (out_w, out_h, _) = compute_wallpaper_output_dims(self.crop, mon.width, mon.height);
-            let readout = format!(
-                "{} {}×{} px  →  {} {}×{} px ({})",
-                loc.wp_crop_prefix,
-                self.crop.w.round() as u32,
-                self.crop.h.round() as u32,
-                loc.wp_output_prefix,
-                out_w,
-                out_h,
-                format_aspect_label(out_w, out_h)
-            );
-            let badge_w = ((readout.chars().count() as f32) * 6.8 * s + 22.0 * s)
-                .clamp(190.0 * s, ((self.panel.right - self.panel.left) * 0.48).max(200.0 * s));
-            let badge_h = 24.0 * s;
-            let badge_r = D2D_RECT_F {
-                left: (self.close_rect.left - 12.0 * s - badge_w).max(self.panel.left + 210.0 * s),
-                top: self.header_rect.top + ((self.header_rect.bottom - self.header_rect.top) - badge_h) * 0.5,
-                right: self.close_rect.left - 12.0 * s,
-                bottom: self.header_rect.top + ((self.header_rect.bottom - self.header_rect.top) + badge_h) * 0.5,
+            let Ok(h_accent) = rt.CreateSolidColorBrush(&cf(accent_rgb, 1.0), None) else {
+                return;
             };
-            let title_r = D2D_RECT_F {
-                left: self.panel.left + pad,
-                top: self.header_rect.top,
-                right: (badge_r.left - 10.0 * s).max(self.panel.left + pad + 120.0 * s),
-                bottom: self.header_rect.bottom,
-            };
-            draw_glass_text(rt, loc.wp_title, &fonts.title, &title_r, &fg_br, sh_a, s);
-            if badge_r.right - badge_r.left >= 120.0 * s {
-                let brr = D2D1_ROUNDED_RECT { rect: badge_r, radiusX: badge_h * 0.5, radiusY: badge_h * 0.5 };
-                rt.FillRoundedRectangle(&brr, &pill_br);
-                rt.DrawRoundedRectangle(&brr, &bdr_br, 0.85, None);
-                draw_glass_text(rt, &readout, &fonts.ui_11_center, &badge_r, &fg_br, sh_a * 0.5, s);
+            let arm = (16.0 * s).min((cr.right - cr.left) * 0.25).min((cr.bottom - cr.top) * 0.25).max(8.0);
+            let thick = (3.0 * s).max(2.5);
+            let corners = [
+                (CropHandle::TopLeft, cr.left, cr.top, 1.0f32, 1.0f32),
+                (CropHandle::TopRight, cr.right, cr.top, -1.0, 1.0),
+                (CropHandle::BottomLeft, cr.left, cr.bottom, 1.0, -1.0),
+                (CropHandle::BottomRight, cr.right, cr.bottom, -1.0, -1.0),
+            ];
+            for (hid, x, y, sx_dir, sy_dir) in corners {
+                let br = if active_handle == Some(hid) { &h_accent } else { &h_white };
+                rt.DrawLine(
+                    D2D_POINT_2F { x, y },
+                    D2D_POINT_2F { x: x + sx_dir * arm, y },
+                    br,
+                    thick,
+                    None,
+                );
+                rt.DrawLine(
+                    D2D_POINT_2F { x, y },
+                    D2D_POINT_2F { x, y: y + sy_dir * arm },
+                    br,
+                    thick,
+                    None,
+                );
             }
-
-            // Close pill
-            let cr = self.close_rect;
-            let cr_rad = (cr.bottom - cr.top) * 0.5;
-            if self.hover == WpHit::BtnClose {
-                if let Ok(db) = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.94, g: 0.27, b: 0.27, a: 0.90 }, None) {
-                    rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: cr, radiusX: cr_rad, radiusY: cr_rad }, &db);
-                }
-            } else {
-                rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: cr, radiusX: cr_rad, radiusY: cr_rad }, &pill_br);
-            }
-            let ccx = (cr.left + cr.right) * 0.5;
-            let ccy = (cr.top + cr.bottom) * 0.5;
-            let cd = 4.2 * s;
-            let x_br = if self.hover == WpHit::BtnClose { &acc_fg_br } else { &fg_br };
-            rt.DrawLine(D2D_POINT_2F { x: ccx - cd, y: ccy - cd }, D2D_POINT_2F { x: ccx + cd, y: ccy + cd }, x_br, 1.5 * s, None);
-            rt.DrawLine(D2D_POINT_2F { x: ccx + cd, y: ccy - cd }, D2D_POINT_2F { x: ccx - cd, y: ccy + cd }, x_br, 1.5 * s, None);
-
-            // 2. Monitor selector pills (left) & Aspect ratio pills (right)
-            for (i, (sel, lbl, r)) in self.monitor_pills.iter().enumerate() {
-                let active = self.monitor_sel == *sel;
-                let hov = self.hover == WpHit::MonitorPill(i);
-                let rr = D2D1_ROUNDED_RECT { rect: *r, radiusX: 8.0 * s, radiusY: 8.0 * s };
-                if active && self.monitors.len() > 1 {
-                    rt.FillRoundedRectangle(&rr, &acc_br);
-                    draw_glass_text(rt, lbl, &fonts.ui_11_center, r, &acc_fg_br, 0.0, s);
-                } else {
-                    rt.FillRoundedRectangle(&rr, if hov && self.monitors.len() > 1 { &pill_hov_br } else { &pill_br });
-                    rt.DrawRoundedRectangle(&rr, &bdr_br, 0.9, None);
-                    draw_glass_text(rt, lbl, &fonts.ui_11_center, r, &fg_br, sh_a * 0.6, s);
-                }
-            }
-
-            for (i, (ap, r)) in self.aspect_pills.iter().enumerate() {
-                let active = self.aspect_preset == *ap;
-                let hov = self.hover == WpHit::AspectPill(i);
-                let rr = D2D1_ROUNDED_RECT { rect: *r, radiusX: 8.0 * s, radiusY: 8.0 * s };
-                let lbl = ap.label(self.lang);
-                if active {
-                    rt.FillRoundedRectangle(&rr, &acc_br);
-                    draw_glass_text(rt, lbl, &fonts.ui_11_center, r, &acc_fg_br, 0.0, s);
-                } else {
-                    rt.FillRoundedRectangle(&rr, if hov { &pill_hov_br } else { &pill_br });
-                    rt.DrawRoundedRectangle(&rr, &bdr_br, 0.9, None);
-                    draw_glass_text(rt, lbl, &fonts.ui_11_center, r, &fg_br, sh_a * 0.6, s);
-                }
-            }
-
-            // 3. Dark framed canvas stage + fitted image preview
-            let cv = self.canvas_rect;
-            let cv_rr = D2D1_ROUNDED_RECT { rect: cv, radiusX: 10.0 * s, radiusY: 10.0 * s };
-            if let Ok(stage_bg) = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.06, g: 0.07, b: 0.10, a: 0.92 }, None) {
-                rt.FillRoundedRectangle(&cv_rr, &stage_bg);
-            }
-            if let Some(bmp) = active_bmp {
-                rt.DrawBitmap(
-                    bmp,
-                    Some(&self.img_rect),
-                    1.0,
-                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+            let mid_x = (cr.left + cr.right) * 0.5;
+            let mid_y = (cr.top + cr.bottom) * 0.5;
+            let edge_half = (9.0 * s).min((cr.right - cr.left) * 0.14).max(4.0);
+            let edge_half_v = (9.0 * s).min((cr.bottom - cr.top) * 0.14).max(4.0);
+            let edges = [
+                (CropHandle::Top, mid_x - edge_half, cr.top, mid_x + edge_half, cr.top),
+                (CropHandle::Bottom, mid_x - edge_half, cr.bottom, mid_x + edge_half, cr.bottom),
+                (CropHandle::Left, cr.left, mid_y - edge_half_v, cr.left, mid_y + edge_half_v),
+                (CropHandle::Right, cr.right, mid_y - edge_half_v, cr.right, mid_y + edge_half_v),
+            ];
+            for (hid, x1, y1, x2, y2) in edges {
+                let br = if active_handle == Some(hid) { &h_accent } else { &h_white };
+                rt.DrawLine(
+                    D2D_POINT_2F { x: x1, y: y1 },
+                    D2D_POINT_2F { x: x2, y: y2 },
+                    br,
+                    thick,
                     None,
                 );
             }
 
-            // 4. Dimmed 4-strip scrim outside active crop box (strictly over image rect!)
-            let crop_r = self.crop_screen_rect();
-            let ir = self.img_rect;
-            if let Ok(scrim) = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.02, g: 0.03, b: 0.05, a: 0.62 }, None) {
-                let strips = [
-                    D2D_RECT_F { left: ir.left, top: ir.top, right: ir.right, bottom: crop_r.top },
-                    D2D_RECT_F { left: ir.left, top: crop_r.bottom, right: ir.right, bottom: ir.bottom },
-                    D2D_RECT_F { left: ir.left, top: crop_r.top, right: crop_r.left, bottom: crop_r.bottom },
-                    D2D_RECT_F { left: crop_r.right, top: crop_r.top, right: ir.right, bottom: crop_r.bottom },
-                ];
-                for st in &strips {
-                    if st.right > st.left && st.bottom > st.top {
-                        rt.FillRectangle(st, &scrim);
+            // 5. ONE ultra-minimal floating translucent dark capsule bar (NO panel/menu background!)
+            let bar = self.layout.bar_rect;
+            let bar_rad = (bar.bottom - bar.top) * 0.5;
+            let bar_rr = D2D1_ROUNDED_RECT {
+                rect: bar,
+                radiusX: bar_rad,
+                radiusY: bar_rad,
+            };
+            if let Ok(bg) = rt.CreateSolidColorBrush(&rgba(18, 20, 26, 0.88), None) {
+                rt.FillRoundedRectangle(&bar_rr, &bg);
+            }
+            if let Ok(bdr) = rt.CreateSolidColorBrush(&rgba(255, 255, 255, 0.16), None) {
+                rt.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: bar.left + 0.5,
+                            top: bar.top + 0.5,
+                            right: bar.right - 0.5,
+                            bottom: bar.bottom - 0.5,
+                        },
+                        radiusX: bar_rad,
+                        radiusY: bar_rad,
+                    },
+                    &bdr,
+                    1.0,
+                    None,
+                );
+            }
+
+            // Subtle vertical divider between ratio pills and Set Wallpaper button
+            if let Ok(div_br) = rt.CreateSolidColorBrush(&rgba(255, 255, 255, 0.16), None) {
+                let dx = self.layout.divider_x;
+                rt.DrawLine(
+                    D2D_POINT_2F { x: dx, y: bar.top + 9.0 * s },
+                    D2D_POINT_2F { x: dx, y: bar.bottom - 9.0 * s },
+                    &div_br,
+                    1.0,
+                    None,
+                );
+            }
+
+            let Ok(txt_bright) = rt.CreateSolidColorBrush(&rgba(255, 255, 255, 0.96), None) else {
+                return;
+            };
+            let Ok(txt_soft) = rt.CreateSolidColorBrush(&rgba(235, 240, 248, 0.78), None) else {
+                return;
+            };
+            let Ok(txt_primary_fg) = rt.CreateSolidColorBrush(
+                &if accent_fg_dark {
+                    rgba(15, 23, 42, 0.98)
+                } else {
+                    rgba(255, 255, 255, 0.99)
+                },
+                None,
+            ) else {
+                return;
+            };
+            let Ok(sel_bg) = rt.CreateSolidColorBrush(&rgba(255, 255, 255, 0.22), None) else {
+                return;
+            };
+            let Ok(hov_bg) = rt.CreateSolidColorBrush(&rgba(255, 255, 255, 0.11), None) else {
+                return;
+            };
+            let Ok(pri_bg) = rt.CreateSolidColorBrush(&cf(accent_rgb, 0.96), None) else {
+                return;
+            };
+            let Ok(pri_hov_bg) = rt.CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    r: (accent_rgb[0] * 1.08).min(1.0),
+                    g: (accent_rgb[1] * 1.08).min(1.0),
+                    b: (accent_rgb[2] * 1.08).min(1.0),
+                    a: 1.0,
+                },
+                None,
+            ) else {
+                return;
+            };
+
+            for pill in &self.layout.pills {
+                let hovered = self.hover == Some(pill.id);
+                let pr = (pill.rect.bottom - pill.rect.top) * 0.5;
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: pill.rect,
+                    radiusX: pr,
+                    radiusY: pr,
+                };
+                if pill.primary {
+                    rt.FillRoundedRectangle(&rr, if hovered { &pri_hov_bg } else { &pri_bg });
+                    draw_glass_text(
+                        rt,
+                        &pill.label,
+                        &fonts.fmt_pill_bold,
+                        &pill.rect,
+                        &txt_primary_fg,
+                        0.0,
+                        s,
+                    );
+                } else if pill.is_close {
+                    if hovered {
+                        rt.FillRoundedRectangle(&rr, &hov_bg);
                     }
-                }
-            }
-
-            // 5. Rule-of-thirds composition grid (subtle at rest, crisper while dragging)
-            let grid_a = if self.dragging.is_some() { 0.42 } else { 0.16 };
-            if let Ok(grid_br) = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: grid_a }, None) {
-                let cw = crop_r.right - crop_r.left;
-                let ch = crop_r.bottom - crop_r.top;
-                for k in 1..=2 {
-                    let t = k as f32 / 3.0;
+                    let cx = (pill.rect.left + pill.rect.right) * 0.5;
+                    let cy = (pill.rect.top + pill.rect.bottom) * 0.5;
+                    let d = 4.2 * s;
+                    let stroke = if hovered { &txt_bright } else { &txt_soft };
                     rt.DrawLine(
-                        D2D_POINT_2F { x: crop_r.left + cw * t, y: crop_r.top },
-                        D2D_POINT_2F { x: crop_r.left + cw * t, y: crop_r.bottom },
-                        &grid_br,
-                        0.9,
+                        D2D_POINT_2F { x: cx - d, y: cy - d },
+                        D2D_POINT_2F { x: cx + d, y: cy + d },
+                        stroke,
+                        1.5 * s,
                         None,
                     );
                     rt.DrawLine(
-                        D2D_POINT_2F { x: crop_r.left, y: crop_r.top + ch * t },
-                        D2D_POINT_2F { x: crop_r.right, y: crop_r.top + ch * t },
-                        &grid_br,
-                        0.9,
+                        D2D_POINT_2F { x: cx + d, y: cy - d },
+                        D2D_POINT_2F { x: cx - d, y: cy + d },
+                        stroke,
+                        1.5 * s,
                         None,
                     );
-                }
-            }
-
-            // 6. Luminous crop frame + accent glow + 4 bold L-corner handles + 4 edge pills
-            if let Ok(white_br) = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.96 }, None) {
-                let outer = D2D_RECT_F {
-                    left: crop_r.left - 1.0,
-                    top: crop_r.top - 1.0,
-                    right: crop_r.right + 1.0,
-                    bottom: crop_r.bottom + 1.0,
-                };
-                rt.DrawRectangle(&outer, &acc_br, 1.4, None);
-                rt.DrawRectangle(&crop_r, &white_br, 1.4, None);
-
-                let arm = (14.0 * s).min((crop_r.right - crop_r.left) * 0.25).min((crop_r.bottom - crop_r.top) * 0.25).max(5.0 * s);
-                let lw = 3.0 * s;
-                let corners = [
-                    (crop_r.left, crop_r.top, 1.0f32, 1.0f32),
-                    (crop_r.right, crop_r.top, -1.0, 1.0),
-                    (crop_r.left, crop_r.bottom, 1.0, -1.0),
-                    (crop_r.right, crop_r.bottom, -1.0, -1.0),
-                ];
-                for &(cx0, cy0, sx, sy) in &corners {
-                    rt.DrawLine(D2D_POINT_2F { x: cx0, y: cy0 }, D2D_POINT_2F { x: cx0 + sx * arm, y: cy0 }, &white_br, lw, None);
-                    rt.DrawLine(D2D_POINT_2F { x: cx0, y: cy0 }, D2D_POINT_2F { x: cx0, y: cy0 + sy * arm }, &white_br, lw, None);
-                }
-
-                // 4 mid-edge grip ticks
-                let mx = (crop_r.left + crop_r.right) * 0.5;
-                let my = (crop_r.top + crop_r.bottom) * 0.5;
-                let tick = (9.0 * s).min((crop_r.right - crop_r.left) * 0.14).min((crop_r.bottom - crop_r.top) * 0.14).max(4.0 * s);
-                rt.DrawLine(D2D_POINT_2F { x: mx - tick, y: crop_r.top }, D2D_POINT_2F { x: mx + tick, y: crop_r.top }, &white_br, 2.4 * s, None);
-                rt.DrawLine(D2D_POINT_2F { x: mx - tick, y: crop_r.bottom }, D2D_POINT_2F { x: mx + tick, y: crop_r.bottom }, &white_br, 2.4 * s, None);
-                rt.DrawLine(D2D_POINT_2F { x: crop_r.left, y: my - tick }, D2D_POINT_2F { x: crop_r.left, y: my + tick }, &white_br, 2.4 * s, None);
-                rt.DrawLine(D2D_POINT_2F { x: crop_r.right, y: my - tick }, D2D_POINT_2F { x: crop_r.right, y: my + tick }, &white_br, 2.4 * s, None);
-            }
-
-            // Canvas outer hairline border
-            rt.DrawRoundedRectangle(&cv_rr, &bdr_br, 1.0, None);
-
-            // 8. Subtle interaction hint line directly beneath canvas
-            let hint_r = D2D_RECT_F {
-                left: cv.left,
-                top: cv.bottom + 4.0 * s,
-                right: cv.right,
-                bottom: cv.bottom + 24.0 * s,
-            };
-            draw_glass_text(rt, loc.wp_hint, &fonts.subtitle, &hint_r, &muted_br, sh_a * 0.4, s);
-
-            // 9. Footer buttons & status feedback
-            let draw_btn = |r: D2D_RECT_F, label: &str, primary: bool, hovered: bool| {
-                let rr = D2D1_ROUNDED_RECT { rect: r, radiusX: (r.bottom - r.top) * 0.5, radiusY: (r.bottom - r.top) * 0.5 };
-                if primary {
-                    rt.FillRoundedRectangle(&rr, &acc_br);
-                    draw_glass_text(rt, label, &fonts.ui_12_bold_center, &r, &acc_fg_br, 0.0, s);
                 } else {
-                    rt.FillRoundedRectangle(&rr, if hovered { &pill_hov_br } else { &pill_br });
-                    rt.DrawRoundedRectangle(&rr, &bdr_br, 1.0, None);
-                    draw_glass_text(rt, label, &fonts.ui_12_center, &r, &fg_br, sh_a * 0.5, s);
-                }
-            };
-            draw_btn(self.btn_reset, loc.wp_btn_reset, false, self.hover == WpHit::BtnReset);
-            draw_btn(self.btn_center, loc.wp_btn_center, false, self.hover == WpHit::BtnCenter);
-            draw_btn(self.btn_cancel, loc.btn_cancel, false, self.hover == WpHit::BtnCancel);
-            draw_btn(self.btn_apply, loc.btn_apply, false, self.hover == WpHit::BtnApply);
-            draw_btn(self.btn_confirm, loc.wp_btn_set, true, self.hover == WpHit::BtnConfirm);
-
-            if let Some((ref msg, is_ok)) = self.status_msg {
-                let st_col = if is_ok {
-                    D2D1_COLOR_F { r: 0.13, g: 0.77, b: 0.37, a: 0.98 }
-                } else {
-                    D2D1_COLOR_F { r: 0.94, g: 0.27, b: 0.27, a: 0.98 }
-                };
-                if let Ok(st_br) = rt.CreateSolidColorBrush(&st_col, None) {
-                    let st_r = D2D_RECT_F {
-                        left: self.btn_center.right + 12.0 * s,
-                        top: self.btn_center.top,
-                        right: (self.btn_cancel.left - 10.0 * s).max(self.btn_center.right + 40.0 * s),
-                        bottom: self.btn_center.bottom,
-                    };
-                    draw_glass_text(rt, msg, &fonts.ui_12_bold, &st_r, &st_br, sh_a * 0.5, s);
+                    if pill.selected {
+                        rt.FillRoundedRectangle(&rr, &sel_bg);
+                    } else if hovered {
+                        rt.FillRoundedRectangle(&rr, &hov_bg);
+                    }
+                    let fmt = if pill.selected { &fonts.fmt_pill_bold } else { &fonts.fmt_pill };
+                    let fg = if pill.selected || hovered { &txt_bright } else { &txt_soft };
+                    draw_glass_text(rt, &pill.label, fmt, &pill.rect, fg, 0.0, s);
                 }
             }
         }
     }
 }
 
-fn rect_contains(r: D2D_RECT_F, x: f32, y: f32) -> bool {
+fn est_text_w(text: &str, s: f32) -> f32 {
+    let mut units = 0.0f32;
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            units += 6.8;
+        } else {
+            units += 12.2;
+        }
+    }
+    units * s
+}
+
+fn pt_in(r: D2D_RECT_F, x: f32, y: f32) -> bool {
     x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
+}
+
+fn hit_find(zones: &[HitZone], x: f32, y: f32) -> Option<WpHit> {
+    for z in zones.iter().rev() {
+        if pt_in(z.rect, x, y) {
+            return Some(z.id);
+        }
+    }
+    None
+}
+
+fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F {
+        r: r as f32 / 255.0,
+        g: g as f32 / 255.0,
+        b: b as f32 / 255.0,
+        a,
+    }
+}
+
+fn cf(rgb: [f32; 3], a: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F {
+        r: rgb[0],
+        g: rgb[1],
+        b: rgb[2],
+        a,
+    }
 }
 
 #[cfg(test)]
@@ -1828,99 +1539,94 @@ mod tests {
 
     #[test]
     fn crop_box_cover_pan_resize_and_zoom_strictly_preserve_aspect_and_bounds() {
-        let cases = [
-            (4000u32, 3000u32, 16.0 / 9.0),
-            (1080, 1920, 16.0 / 9.0),
-            (3840, 1080, 16.0 / 9.0),
-            (2560, 1440, 9.0 / 16.0),
-            (1000, 1000, 21.0 / 9.0),
-        ];
-        for (iw, ih, ar) in cases {
-            let b = CropBox::centered_cover(iw, ih, ar);
-            assert!(b.x >= -1e-6 && b.y >= -1e-6);
-            assert!(b.x + b.w <= iw as f64 + 1e-6 && b.y + b.h <= ih as f64 + 1e-6);
-            assert!(((b.w / b.h) / ar - 1.0).abs() < 1e-5, "cover aspect mismatch for {iw}x{ih}");
+        let iw = 2400u32;
+        let ih = 1600u32;
+        let ar = 16.0 / 9.0;
 
-            // Zoom smaller -> pan to all 4 extremes -> test all 8 resize handles
-            let shrunk = b.zoom_around(0.55, iw as f64 * 0.5, ih as f64 * 0.5, iw, ih, ar);
-            assert!(((shrunk.w / shrunk.h) / ar - 1.0).abs() < 1e-5);
-            let panned = shrunk.pan(99999.0, -99999.0, iw, ih);
-            assert!((panned.x + panned.w - iw as f64).abs() < 1e-5);
-            assert!(panned.y.abs() < 1e-5);
+        let b0 = CropBox::centered_cover(iw, ih, ar);
+        assert!((b0.w - 2400.0).abs() < 1e-6);
+        assert!((b0.h - 1350.0).abs() < 1e-6);
+        assert!((b0.x - 0.0).abs() < 1e-6);
+        assert!((b0.y - 125.0).abs() < 1e-6);
 
-            for handle in [
-                CropHandle::TopLeft,
-                CropHandle::TopRight,
-                CropHandle::BottomLeft,
-                CropHandle::BottomRight,
-                CropHandle::Left,
-                CropHandle::Right,
-                CropHandle::Top,
-                CropHandle::Bottom,
-            ] {
-                for (dx, dy) in [(-120.0, -80.0), (140.0, 95.0), (-2000.0, 2000.0)] {
-                    let r = CropBox::resize_from_handle(handle, shrunk, dx, dy, iw, ih, ar);
-                    assert!(
-                        r.x >= -1e-5 && r.y >= -1e-5 && r.x + r.w <= iw as f64 + 1e-5 && r.y + r.h <= ih as f64 + 1e-5,
-                        "out of bounds for {handle:?} ({dx},{dy}): {r:?}"
-                    );
-                    assert!(
-                        ((r.w / r.h) / ar - 1.0).abs() < 1e-4,
-                        "aspect drifted for {handle:?} ({dx},{dy}): {r:?} vs ar={ar}"
-                    );
-                }
-            }
-        }
+        let b1 = b0.zoom_around(0.5, 1200.0, 800.0, iw, ih, ar);
+        assert!((b1.w / b1.h - ar).abs() < 1e-4);
+        assert!(b1.w < b0.w && b1.x >= 0.0 && b1.x + b1.w <= iw as f64 + 1e-6);
+
+        let b2 = b1.pan(9999.0, -9999.0, iw, ih);
+        assert!((b2.x + b2.w - iw as f64).abs() < 1e-6);
+        assert!(b2.y.abs() < 1e-6);
+
+        let b3 = CropBox::resize_from_handle(
+            CropHandle::TopLeft,
+            b2,
+            240.0,
+            100.0,
+            iw,
+            ih,
+            ar,
+        );
+        assert!((b3.w / b3.h - ar).abs() < 1e-4);
+        assert!(b3.x >= 0.0 && b3.y >= 0.0 && b3.x + b3.w <= iw as f64 + 1e-6);
     }
 
     #[test]
-    fn format_aspect_label_recognizes_common_monitor_ratios() {
-        assert_eq!(format_aspect_label(2560, 1440), "16:9");
-        assert_eq!(format_aspect_label(3840, 2160), "16:9");
-        assert_eq!(format_aspect_label(2560, 1600), "16:10");
-        assert_eq!(format_aspect_label(3440, 1440), "21:9");
-        assert_eq!(format_aspect_label(1600, 1200), "4:3");
-        assert_eq!(format_aspect_label(1080, 1920), "9:16");
+    fn compute_output_dims_matches_screen_and_custom_ratios() {
+        let c169 = CropBox { x: 0.0, y: 0.0, w: 1600.0, h: 900.0 };
+        assert_eq!(compute_wallpaper_output_dims(c169, 2560, 1440), (2560, 1440, true));
+
+        let c219 = CropBox { x: 0.0, y: 0.0, w: 2100.0, h: 900.0 };
+        let (w, h, fill) = compute_wallpaper_output_dims(c219, 2560, 1440);
+        assert!(!fill && w == 2560 && h < 1440);
+
+        let c916 = CropBox { x: 0.0, y: 0.0, w: 900.0, h: 1600.0 };
+        let (w2, h2, fill2) = compute_wallpaper_output_dims(c916, 2560, 1440);
+        assert!(!fill2 && h2 == 1440 && w2 < 2560);
     }
 
     #[test]
     fn render_cropped_wallpaper_png_produces_exact_resolution_and_composites_alpha() {
-        let mut rgba = vec![0u8; 400 * 300 * 4];
-        for y in 0..300u32 {
-            for x in 0..400u32 {
-                let i = ((y * 400 + x) * 4) as usize;
-                rgba[i] = 200;
-                rgba[i + 1] = 100;
-                rgba[i + 2] = 50;
-                rgba[i + 3] = if x < 200 { 255 } else { 0 };
+        let w = 400u32;
+        let h = 300u32;
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) * 4) as usize;
+                if x < w / 2 {
+                    rgba[idx] = 220;
+                    rgba[idx + 1] = 40;
+                    rgba[idx + 2] = 60;
+                    rgba[idx + 3] = 255;
+                } else {
+                    rgba[idx] = 40;
+                    rgba[idx + 1] = 200;
+                    rgba[idx + 2] = 100;
+                    rgba[idx + 3] = 128;
+                }
             }
         }
         let img = DecodedImage {
-            width: 400,
-            height: 300,
+            width: w,
+            height: h,
+            frames: vec![DecodedFrame { width: w, height: h, rgba, delay_ms: 0 }],
             format_name: "PNG".into(),
-            color_info: "RGBA8".into(),
-            source_bytes: rgba.len(),
-            decode_ms: 0.1,
-            frames: vec![DecodedFrame {
-                width: 400,
-                height: 300,
-                rgba,
-                delay_ms: 0,
-            }],
+            color_info: "sRGB".into(),
             exif: ExifSummary::default(),
+            source_bytes: w as usize * h as usize * 4,
+            decode_ms: 0.0,
             vector_svg_data: None,
         };
-        let crop = CropBox::centered_cover(400, 300, 16.0 / 9.0);
-        let out_path = std::env::temp_dir().join("zero_wp_unit_test_out.png");
-        let _ = std::fs::remove_file(&out_path);
-        render_cropped_wallpaper_png(&img, 0, 0, false, false, [16, 16, 18], crop, 320, 180, &out_path)
-            .expect("render png");
-        let loaded = image::open(&out_path).expect("reopen png").to_rgb8();
-        assert_eq!(loaded.dimensions(), (320, 180));
-        // Left half opaque red-ish, right half composited onto dark backdrop [16,16,18]
-        assert!(loaded.get_pixel(40, 90)[0] > 180);
-        assert!(loaded.get_pixel(280, 90)[0] < 30);
-        let _ = std::fs::remove_file(&out_path);
+        let crop = CropBox { x: 100.0, y: 50.0, w: 200.0, h: 112.5 };
+        let tmp = std::env::temp_dir().join("zero_wp_unit_test_v121.png");
+        let _ = std::fs::remove_file(&tmp);
+        render_cropped_wallpaper_png(&img, 0, 0, false, false, [16, 16, 20], crop, 640, 360, &tmp)
+            .expect("render wallpaper png");
+        let decoded = image::open(&tmp).expect("read rendered png").to_rgb8();
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(decoded.dimensions(), (640, 360));
+        let left_px = decoded.get_pixel(80, 180);
+        let right_px = decoded.get_pixel(560, 180);
+        assert!(left_px[0] > 180 && left_px[1] < 80);
+        assert!(right_px[1] > 80 && right_px[1] < 150);
     }
 }

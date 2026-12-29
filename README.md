@@ -4,7 +4,7 @@
 
 **Windows 11 原生极速无边框图片查看器**
 
-[![Release](https://img.shields.io/badge/Release-v1.2.0-eb457d?style=flat-square)](https://github.com/yinyues2/zero/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v1.2.1-eb457d?style=flat-square)](https://github.com/yinyues2/zero/releases/latest)
 [![Platform](https://img.shields.io/badge/Windows%2011-x64-0078d4?style=flat-square&logo=windows11&logoColor=white)](https://github.com/yinyues2/zero/releases/latest)
 [![Built with Rust](https://img.shields.io/badge/Rust-Direct3D%2011%20%2B%20DComp-dea584?style=flat-square&logo=rust&logoColor=white)](./Cargo.toml)
 [![Formats](https://img.shields.io/badge/Formats-55%2B%20Native%20%2B%20Shell%20Thumbs-16a34a?style=flat-square)](#支持格式全景55-格式原片直出--资源管理器缩略图)
@@ -13,7 +13,7 @@
 
 **简体中文** · [English](./README.en.md)
 
-[⬇️ 下载 v1.2.0 便携绿色版](https://github.com/yinyues2/zero/releases/latest) · [✨ 界面预览](#界面预览) · [🌐 多语言支持](#7-国语言原生适配与实时热切换) · [⌨️ 键鼠操作](#默认键鼠操作) · [🛠️ 从源码构建](#从源码构建)
+[⬇️ 下载 v1.2.1 便携绿色版](https://github.com/yinyues2/zero/releases/latest) · [✨ 界面预览](#界面预览) · [🌐 多语言支持](#7-国语言原生适配与实时热切换) · [⌨️ 键鼠操作](#默认键鼠操作) · [🛠️ 从源码构建](#从源码构建)
 
 <br/>
 
@@ -59,19 +59,19 @@ Zero 专为追求**极致画质、瞬间启动、零干扰、零残留**的 Wind
   </tr>
 </table>
 
-### 交互式「设为桌面墙纸」：按屏幕比例自选构图位置与大小
+### 极简无背景「设为桌面墙纸」：原图直选构图位置与比例
 
-在任意图片上右键选择 **「设为墙纸...」**，即可按当前屏幕比例（或 `16:9` / `16:10` / `21:9` / `4:3` / `9:16`）自由拖动位置、拖拽八向手柄或滚轮无级调整取景大小，实时显示选区与输出分辨率，并通过 Windows 11 原生 `IDesktopWallpaper` 无损应用至指定或全部显示器：
+在任意图片上右键选择 **「设为墙纸...」**，无需弹窗与菜单背景，直接在原图上叠加选图框与单条悬浮半透明胶囊（屏幕比例 / `16:9` / `16:10` / `21:9` / `4:3` / `9:16` + 设为墙纸），拖动调位置、拖拽四角或滚轮无级缩放，通过 Windows 11 原生 `IDesktopWallpaper` 无损应用：
 
 <table>
   <tr>
     <td width="50%" align="center">
-      <img src="./docs/screenshots/wallpaper_crop_zh.png" alt="设为桌面墙纸构图裁剪（清爽卡片 · 中文）" width="100%" />
-      <br/><sub><strong>清爽卡片 · 简体中文</strong>：比例锁定、实时选区/输出像素读数、一键居中与重置填满</sub>
+      <img src="./docs/screenshots/wallpaper_crop_zh.png" alt="极简无背景设为桌面墙纸构图裁剪（中文）" width="100%" />
+      <br/><sub><strong>原图直选 · 简体中文</strong>：无菜单背景遮挡，底部悬浮单胶囊切换屏幕比例 / 常用比例并一键应用</sub>
     </td>
     <td width="50%" align="center">
-      <img src="./docs/screenshots/wallpaper_crop_en.png" alt="Set as Desktop Wallpaper interactive cropper (Liquid Glass · English)" width="100%" />
-      <br/><sub><strong>液态玻璃 · English</strong>：支持 SVG 矢量原生分辨率直出与多显示器独立设置</sub>
+      <img src="./docs/screenshots/wallpaper_crop_en.png" alt="Minimal frameless Set as Desktop Wallpaper cropper (English)" width="100%" />
+      <br/><sub><strong>Frameless Overlay · English</strong>：支持自由拖拽与滚轮缩放取景，SVG 矢量图原生分辨率直出</sub>
     </td>
   </tr>
 </table>
@@ -175,7 +175,7 @@ Zero 首次启动自动识别 Windows 系统显示语言（`GetUserDefaultUILang
 
 ## 快速上手
 
-1. 前往 [GitHub Releases](https://github.com/yinyues2/zero/releases/latest) 下载 `Zero-v1.2.0-win11-x64.zip`（便携绿色版，解压即用，不写后台服务）。
+1. 前往 [GitHub Releases](https://github.com/yinyues2/zero/releases/latest) 下载 `Zero-v1.2.1-win11-x64.zip`（便携绿色版，解压即用，不写后台服务）。
 2. 双击运行 `Zero.exe`，或直接将图片、文件夹、`.cbz`/`.zip` 拖入窗口即可查看。
 3. 如需开启右键菜单「在 Zero 中打开」、设为 Windows 默认看图程序或补全资源管理器缺失格式缩略图，按 `F5` 打开「设置 → 关联」一键开关（仅当前用户 `HKCU`，无需管理员权限，关闭即零残留清理）。
 

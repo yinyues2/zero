@@ -42,23 +42,23 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClassNameW, GetCursorPos,
-    GetMessageW, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, IsIconic, KillTimer,
-    LoadCursorW, LoadIconW, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    RemovePropW, SetCursor, SetLayeredWindowAttributes, SetPropW, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, CS_DBLCLKS, GWL_EXSTYLE,
-    GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP,
-    HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_SIZENESW, IDC_SIZENS,
-    IDC_SIZENWSE, IDC_SIZEWE, LWA_ALPHA, MINMAXINFO, MSG, PM_NOREMOVE, PM_REMOVE, SC_MAXIMIZE,
-    SC_RESTORE, SIZE_MINIMIZED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE,
-    SWP_NOOWNERZORDER, SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, SW_MINIMIZE, SW_SHOW,
-    SW_SHOWNOACTIVATE, WINDOWPLACEMENT, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT,
-    WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WM_ACTIVATE, WM_CLOSE, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_ENTERSIZEMOVE, WM_ERASEBKGND,
-    WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVING, WM_NCCALCSIZE, WM_NCHITTEST,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SIZING, WM_SYSCOMMAND, WM_TIMER, WM_WINDOWPOSCHANGED,
-    WM_XBUTTONUP, WNDCLASSEXW, WS_EX_ACCEPTFILES, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+    GetMessageW, GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, IsIconic,
+    KillTimer, LoadCursorW, LoadIconW, PeekMessageW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, RemovePropW, SetCursor, SetLayeredWindowAttributes, SetPropW, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, CS_DBLCLKS,
+    GWL_EXSTYLE, GWLP_USERDATA, GW_HWNDPREV, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT,
+    HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW,
+    IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, LWA_ALPHA, MINMAXINFO, MSG, PM_NOREMOVE,
+    PM_REMOVE, SC_MAXIMIZE, SC_RESTORE, SIZE_MINIMIZED, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER,
+    SW_MINIMIZE, SW_SHOW, SW_SHOWNOACTIVATE, WINDOWPLACEMENT, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT,
+    WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WM_ACTIVATE,
+    WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_ENTERSIZEMOVE,
+    WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVING,
+    WM_NCCALCSIZE, WM_NCHITTEST, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SIZING, WM_SYSCOMMAND,
+    WM_TIMER, WM_WINDOWPOSCHANGED, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_ACCEPTFILES, WS_EX_LAYERED,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
 };
 
 use zero_core::{
@@ -98,7 +98,6 @@ use crate::prefs_window::{
 use crate::renderer::{FrameStyle, Renderer};
 use crate::wallpaper::{
     apply_cropped_wallpaper, EmbeddedWallpaperCrop, WallpaperApplyRequest, WallpaperOutcome,
-    WALLPAPER_PANEL_H, WALLPAPER_PANEL_W,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -111,6 +110,7 @@ const TIMER_OSC_HIDE_ID: usize = 2;
 const TIMER_MODAL_ANIM_ID: usize = 3;
 const TIMER_ZOOM_SETTLE_ID: usize = 4;
 const TIMER_SELFTEST_CLOSE_ID: usize = 5;
+const TIMER_TOPMOST_HEAL_ID: usize = 6;
 const OSC_HIDE_DELAY_MS: u32 = 1500;
 const ZOOM_ENVELOPE_SETTLE_IDLE_MS: u32 = 480;
 const ZOOM_TOAST_DURATION_MS: u64 = 750;
@@ -239,29 +239,28 @@ fn compute_fullscreen_image_vis_rect(
     [l, t, r, b]
 }
 
-/// Check if an HWND belongs to Windows Shell / Desktop / Taskbar / Start so topmost recovery
-/// never fights the taskbar, Start menu, or Show Desktop (`Progman` / `WorkerW`).
-unsafe fn is_windows_shell_or_desktop_hwnd(hwnd: HWND) -> bool {
-    if hwnd.0.is_null() {
-        return true;
+/// Return true if `hwnd` currently sits below the Windows taskbar (`Shell_TrayWnd`) in Z-order.
+/// Used strictly during manual user drags onto the taskbar while pinned so we raise above the
+/// taskbar ONCE without ever calling `SetWindowPos(HWND_TOPMOST)` during Show Desktop.
+unsafe fn is_window_below_shell_tray(hwnd: HWND) -> bool {
+    let mut cur = GetWindow(hwnd, GW_HWNDPREV);
+    let mut steps = 0;
+    while let Ok(prev) = cur {
+        if prev.0.is_null() || steps >= 64 {
+            break;
+        }
+        let mut cls = [0u16; 32];
+        let len = GetClassNameW(prev, &mut cls) as usize;
+        if len > 0 {
+            let name = String::from_utf16_lossy(&cls[..len]);
+            if name == "Shell_TrayWnd" || name == "Shell_SecondaryTrayWnd" {
+                return true;
+            }
+        }
+        cur = GetWindow(prev, GW_HWNDPREV);
+        steps += 1;
     }
-    let mut cls = [0u16; 64];
-    let len = GetClassNameW(hwnd, &mut cls) as usize;
-    if len == 0 {
-        return false;
-    }
-    let name = String::from_utf16_lossy(&cls[..len]);
-    matches!(
-        name.as_str(),
-        "Shell_TrayWnd"
-            | "Shell_SecondaryTrayWnd"
-            | "Progman"
-            | "WorkerW"
-            | "Windows.UI.Core.CoreWindow"
-            | "NotifyIconOverflowWindow"
-            | "TopLevelWindowForOverflowXamlIsland"
-            | "XamlExplorerHostIslandWindow"
-    )
+    false
 }
 
 /// Mark/unmark the Windows Shell `NonRudeHWND` property so Explorer's RudeAppbar fullscreen
@@ -584,6 +583,7 @@ struct ViewerApp {
     last_lbtn_was_drag: bool,
     prefs: Option<EmbeddedPrefs>,
     wallpaper_crop: Option<EmbeddedWallpaperCrop>,
+    pre_wp_view: Option<(f64, f64, f64, (f64, f64), Option<[f64; 4]>)>,
     saved_cfg_before_prefs: Option<ZeroConfig>,
     pre_prefs_rect: Option<RECT>,
     self_test_prefs_close_at: Option<Instant>,
@@ -868,6 +868,7 @@ impl ViewerApp {
             last_lbtn_was_drag: false,
             prefs: None,
             wallpaper_crop: None,
+            pre_wp_view: None,
             saved_cfg_before_prefs: None,
             pre_prefs_rect: None,
             self_test_prefs_close_at: None,
@@ -980,7 +981,7 @@ impl ViewerApp {
             .prefs
             .as_ref()
             .map(|p| p.panel_rect())
-            .or_else(|| self.wallpaper_crop.as_ref().map(|w| w.panel_rect()))
+            .or_else(|| self.wallpaper_crop.as_ref().map(|w| w.toolbar_rect()))
             .map(|pr| {
                 let pad = 1i32;
                 let pl = (pr.left.floor() as i32 - pad).clamp(0, cw - 1);
@@ -1239,7 +1240,7 @@ impl ViewerApp {
     }
 
     fn is_dynamic_wallpaper_live(&self) -> bool {
-        (self.current_image.is_none() || self.prefs.is_some() || self.wallpaper_crop.is_some())
+        (self.current_image.is_none() || self.prefs.is_some())
             && self.config.general.ui_theme == UiTheme::LiquidGlass
             && self.config.general.wallpaper_path.trim().is_empty()
     }
@@ -3542,6 +3543,16 @@ impl ViewerApp {
         } else {
             None
         };
+        if self.wallpaper_crop.is_some() {
+            let ir = self.current_live_image_client_rect();
+            let cw = self.client_w as f32;
+            let ch = self.client_h as f32;
+            let dpi = self.dpi_scale();
+            if let Some(ref mut wp) = self.wallpaper_crop {
+                wp.update_bounds(ir, cw, ch, dpi, stage_mode);
+            }
+            self.sync_stage_hit_region();
+        }
         let zoom_toast = self.zoom_toast_state();
         let (img_w, img_h) = if self.current_image.is_some() {
             self.effective_image_dims()
@@ -3713,6 +3724,43 @@ impl ViewerApp {
             self.prefs.as_mut(),
             self.wallpaper_crop.as_mut(),
         );
+    }
+
+    /// Exact live rendered image rectangle in client coordinates for the in-place wallpaper cropper.
+    fn current_live_image_client_rect(&self) -> [f32; 4] {
+        let cw = self.client_w.max(1) as f32;
+        let ch = self.client_h.max(1) as f32;
+        if self.is_stage_mode() {
+            let [l, t, r, b] = self.virtual_image_client_bounds();
+            let cl = l.clamp(0.0, cw);
+            let ct = t.clamp(0.0, ch);
+            let cr = r.clamp((cl + 1.0).min(cw), cw);
+            let cb = b.clamp((ct + 1.0).min(ch), ch);
+            [cl, ct, cr, cb]
+        } else if self.current_image.is_some() {
+            let (iw, ih) = self.effective_image_dims();
+            compute_fullscreen_image_vis_rect(iw, ih, self.zoom, self.pan_x, self.pan_y, cw, ch)
+        } else {
+            [0.0, 0.0, cw, ch]
+        }
+    }
+
+    /// Schedule a post-settle one-shot check ONLY if Windows actually stripped `WS_EX_TOPMOST`.
+    /// Never calls `SetWindowPos(HWND_TOPMOST)` synchronously inside `WM_SIZE` / `WM_ACTIVATE` /
+    /// `WM_WINDOWPOSCHANGED` / `WM_SYSCOMMAND`, which would race Explorer's Show Desktop batch
+    /// and cause `win32kfull` to promote other apps (like Chrome) into the topmost band.
+    unsafe fn schedule_topmost_heal_if_lost(&self) {
+        if !self.always_on_top
+            || TOPMOST_SUSPENDED.load(Ordering::SeqCst)
+            || IsIconic(self.hwnd).as_bool()
+        {
+            return;
+        }
+        let has_tm =
+            (GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize) != 0;
+        if !has_tm {
+            let _ = SetTimer(self.hwnd, TIMER_TOPMOST_HEAL_ID, 250, None);
+        }
     }
 
     fn reset_osc_hide_timer(&self) {
@@ -4172,83 +4220,105 @@ impl ViewerApp {
     }
 
     fn open_wallpaper_crop(&mut self) {
-        let Some(img) = self.current_image.clone() else {
+        if self.current_image.is_none() {
             return;
-        };
+        }
         self.settle_zoom_envelope_now();
         self.prefs = None;
         self.saved_cfg_before_prefs = None;
-        let s = self.dpi_scale();
-        let min_w = (WALLPAPER_PANEL_W * s).round() as i32;
-        let min_h = (WALLPAPER_PANEL_H * s).round() as i32;
-        let stage_anchor = if self.is_stage_mode() {
-            Some(self.visible_client_rect())
-        } else {
-            if !self.is_fullscreen && (self.client_w < min_w || self.client_h < min_h) {
-                let mut cur = RECT::default();
-                unsafe {
-                    let _ = GetWindowRect(self.hwnd, &mut cur);
-                }
-                if self.pre_prefs_rect.is_none() {
-                    self.pre_prefs_rect = Some(cur);
-                }
-                let work = get_window_monitor_work_rect(self.hwnd);
-                let work_w = (work.right - work.left).max(320);
-                let work_h = (work.bottom - work.top).max(240);
-                let ew = self.client_w.max(min_w).min(work_w);
-                let eh = self.client_h.max(min_h).min(work_h);
-                let cx = (cur.left + cur.right) / 2;
-                let cy = (cur.top + cur.bottom) / 2;
-                let ex = (cx - ew / 2).clamp(work.left, (work.right - ew).max(work.left));
-                let ey = (cy - eh / 2).clamp(work.top, (work.bottom - eh).max(work.top));
-                self.client_w = ew;
-                self.client_h = eh;
-                self.set_window_pos_guarded(None, ex, ey, ew, eh, SWP_NOZORDER | SWP_NOACTIVATE);
-                let _ = self.renderer.resize(ew as u32, eh as u32);
+        self.playlist_visible = false;
+        self.playlist_spring.target = 0.0;
+        self.playlist_spring.val = 0.0;
+        self.set_top_osc_visible(false);
+        self.set_bot_osc_visible(false);
+
+        let (iw, ih) = self.effective_image_dims();
+        let sw = iw.max(1) as f64 * self.zoom;
+        let sh = ih.max(1) as f64 * self.zoom;
+
+        // Keep the photo completely in-place with zero dialog card.
+        // Only if the photo is currently clipped by screen edges (e.g. Fullscreen Cover or zoomed > screen),
+        // temporarily fit the whole photo on screen so the user can frame 100% of the image, then restore on exit.
+        self.pre_wp_view = None;
+        if self.is_fullscreen {
+            let cw = self.client_w.max(1) as f64;
+            let ch = self.client_h.max(1) as f64;
+            if sw > cw + 1.5 || sh > ch + 1.5 || self.pan_x.abs() > 1.0 || self.pan_y.abs() > 1.0 {
+                self.pre_wp_view = Some((
+                    self.zoom,
+                    self.pan_x,
+                    self.pan_y,
+                    self.win_zoom_center,
+                    self.locked_viewport,
+                ));
+                let fit = (cw / iw.max(1) as f64).min(ch / ih.max(1) as f64);
+                self.zoom = fit;
+                self.target_zoom = fit;
+                self.pan_x = 0.0;
+                self.pan_y = 0.0;
+                self.target_pan_x = 0.0;
+                self.target_pan_y = 0.0;
             }
-            None
-        };
-        let mut wp = EmbeddedWallpaperCrop::new(
+        } else if self.is_stage_mode() {
+            let work = get_window_monitor_work_rect(self.hwnd);
+            let work_w = (work.right - work.left).max(320);
+            let work_h = (work.bottom - work.top).max(240);
+            let [ql, qt, qr, qb] = self.virtual_image_client_bounds();
+            let clipped = ql < -1.0
+                || qt < -1.0
+                || qr > self.client_w as f32 + 1.0
+                || qb > self.client_h as f32 + 1.0;
+            if clipped {
+                self.pre_wp_view = Some((
+                    self.zoom,
+                    self.pan_x,
+                    self.pan_y,
+                    self.win_zoom_center,
+                    self.locked_viewport,
+                ));
+                let (_fw, _fh, fit_z) = compute_autofit_window_size(iw, ih, work_w, work_h);
+                let cx = work.left as f64 + work_w as f64 * 0.5;
+                let cy = work.top as f64 + work_h as f64 * 0.5;
+                self.zoom = fit_z;
+                self.target_zoom = fit_z;
+                self.win_zoom_center = (cx, cy);
+                self.target_win_zoom_center = (cx, cy);
+                self.locked_viewport = None;
+            }
+        }
+
+        let img_rect = self.current_live_image_client_rect();
+        let wp = EmbeddedWallpaperCrop::new(
             self.hwnd,
             self.ui_lang(),
-            &img,
-            self.current_frame_idx,
-            self.rotation_quarters,
-            self.flip_h,
-            self.flip_v,
-            s,
+            iw,
+            ih,
+            img_rect,
+            self.dpi_scale(),
             self.client_w as f32,
             self.client_h as f32,
+            self.is_stage_mode(),
         );
-        if stage_anchor.is_some() {
-            wp.set_anchor_rect(stage_anchor);
-        }
         self.wallpaper_crop = Some(wp);
+        self.sync_stage_hit_region();
         self.needs_redraw = true;
         self.redraw();
     }
 
     fn close_wallpaper_crop(&mut self) {
         self.wallpaper_crop = None;
-        if let Some(rc) = self.pre_prefs_rect.take() {
-            if !self.is_fullscreen {
-                let rw = (rc.right - rc.left).max(64);
-                let rh = (rc.bottom - rc.top).max(64);
-                let mut cur = RECT::default();
-                unsafe {
-                    let _ = GetWindowRect(self.hwnd, &mut cur);
-                }
-                let cx = (cur.left + cur.right) / 2;
-                let cy = (cur.top + cur.bottom) / 2;
-                let work = get_monitor_work_rect_for_pt(cx, cy);
-                let nx = (cx - rw / 2).clamp(work.left, (work.right - rw).max(work.left));
-                let ny = (cy - rh / 2).clamp(work.top, (work.bottom - rh).max(work.top));
-                self.client_w = rw;
-                self.client_h = rh;
-                self.set_window_pos_guarded(None, nx, ny, rw, rh, SWP_NOZORDER | SWP_NOACTIVATE);
-                let _ = self.renderer.resize(rw as u32, rh as u32);
-            }
+        if let Some((z, px, py, center, lvp)) = self.pre_wp_view.take() {
+            self.zoom = z;
+            self.target_zoom = z;
+            self.pan_x = px;
+            self.pan_y = py;
+            self.target_pan_x = px;
+            self.target_pan_y = py;
+            self.win_zoom_center = center;
+            self.target_win_zoom_center = center;
+            self.locked_viewport = lvp;
         }
+        self.sync_stage_hit_region();
         self.needs_redraw = true;
         self.redraw();
     }
@@ -4285,38 +4355,16 @@ impl ViewerApp {
             WallpaperOutcome::Stay => {
                 self.needs_redraw = true;
             }
-            WallpaperOutcome::StartWindowDrag => {
-                self.begin_custom_window_drag(None);
-            }
-            WallpaperOutcome::ApplyOnly(req) => {
-                match self.apply_wallpaper_now(&req) {
-                    Ok(()) => {
-                        if let Some(ref mut wp) = self.wallpaper_crop {
-                            wp.set_status(loc.wp_status_ok.to_string(), true);
-                        }
-                    }
-                    Err(e) => {
-                        if let Some(ref mut wp) = self.wallpaper_crop {
-                            wp.set_status(format!("{}: {e}", loc.wp_status_err), false);
-                        }
-                    }
+            WallpaperOutcome::ApplyAndClose(req) => match self.apply_wallpaper_now(&req) {
+                Ok(()) => {
+                    self.close_wallpaper_crop();
+                    self.show_status_toast(loc.wp_status_ok.to_string());
                 }
-                self.needs_redraw = true;
-            }
-            WallpaperOutcome::ApplyAndClose(req) => {
-                match self.apply_wallpaper_now(&req) {
-                    Ok(()) => {
-                        self.close_wallpaper_crop();
-                        self.show_status_toast(loc.wp_status_ok.to_string());
-                    }
-                    Err(e) => {
-                        if let Some(ref mut wp) = self.wallpaper_crop {
-                            wp.set_status(format!("{}: {e}", loc.wp_status_err), false);
-                        }
-                        self.needs_redraw = true;
-                    }
+                Err(e) => {
+                    self.show_status_toast(format!("{}: {e}", loc.wp_status_err));
+                    self.needs_redraw = true;
                 }
-            }
+            },
             WallpaperOutcome::CloseCancelled => {
                 self.close_wallpaper_crop();
             }
@@ -5318,9 +5366,7 @@ unsafe extern "system" fn wnd_proc(
                         app.stage_rgn_applied = None;
                         app.sync_stage_hit_region();
                     }
-                    if app.always_on_top {
-                        app.apply_topmost_zorder(true);
-                    }
+                    app.schedule_topmost_heal_if_lost();
                     app.needs_redraw = true;
                 }
                 return res;
@@ -5454,9 +5500,7 @@ unsafe extern "system" fn wnd_proc(
                         }
                         app.stage_rgn_applied = None;
                         app.sync_stage_hit_region();
-                        if app.always_on_top && !IsIconic(hwnd).as_bool() {
-                            app.apply_topmost_zorder(true);
-                        }
+                        app.schedule_topmost_heal_if_lost();
                         app.needs_redraw = true;
                         return LRESULT(0);
                     }
@@ -5481,9 +5525,7 @@ unsafe extern "system" fn wnd_proc(
                     let _ = app.renderer.resize(w as u32, h as u32);
                     app.clamp_pan();
                     app.clamp_target_pan();
-                    if app.always_on_top && !IsIconic(hwnd).as_bool() {
-                        app.apply_topmost_zorder(true);
-                    }
+                    app.schedule_topmost_heal_if_lost();
                     app.redraw();
                 }
             }
@@ -5495,47 +5537,20 @@ unsafe extern "system" fn wnd_proc(
                 let active = (wparam.0 & 0xFFFF) != 0;
                 if active {
                     app.needs_redraw = true;
-                    if !IsIconic(hwnd).as_bool() {
-                        if app.is_stage_mode() {
-                            app.stage_rgn_applied = None;
-                            app.sync_stage_hit_region();
-                        }
-                        if app.always_on_top && !TOPMOST_SUSPENDED.load(Ordering::SeqCst) {
-                            app.apply_topmost_zorder(true);
-                        }
-                    }
-                } else if app.always_on_top
-                    && !TOPMOST_SUSPENDED.load(Ordering::SeqCst)
-                    && !IsIconic(hwnd).as_bool()
-                {
-                    let other = HWND(lparam.0 as *mut _);
-                    let other_is_topmost = !other.0.is_null()
-                        && (GetWindowLongPtrW(other, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize) != 0;
-                    if !is_windows_shell_or_desktop_hwnd(other) && !other_is_topmost {
-                        let self_has_topmost =
-                            (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize) != 0;
-                        if !self_has_topmost {
-                            app.apply_topmost_zorder(true);
-                        }
+                    if !IsIconic(hwnd).as_bool() && app.is_stage_mode() {
+                        app.stage_rgn_applied = None;
+                        app.sync_stage_hit_region();
                     }
                 }
+                app.schedule_topmost_heal_if_lost();
             }
             return LRESULT(0);
         }
         WM_WINDOWPOSCHANGED => {
             let res = DefWindowProcW(hwnd, msg, wparam, lparam);
-            if !IN_PROGRAMMATIC_RESIZE.load(Ordering::SeqCst)
-                && !TOPMOST_SUSPENDED.load(Ordering::SeqCst)
-                && !ptr.is_null()
-            {
+            if !IN_PROGRAMMATIC_RESIZE.load(Ordering::SeqCst) && !ptr.is_null() {
                 let app = &mut *ptr;
-                if app.always_on_top && !IsIconic(hwnd).as_bool() {
-                    let self_has_topmost =
-                        (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize) != 0;
-                    if !self_has_topmost {
-                        app.apply_topmost_zorder(true);
-                    }
-                }
+                app.schedule_topmost_heal_if_lost();
             }
             return res;
         }
@@ -5969,14 +5984,17 @@ unsafe extern "system" fn wnd_proc(
                                     sb + applied_dy,
                                 ]);
                             }
-                            if app.prefs.is_some() || app.wallpaper_crop.is_some() {
+                            if app.prefs.is_some() {
                                 let vis = app.visible_client_rect();
                                 if let Some(ref mut p) = app.prefs {
                                     p.set_anchor_rect(Some(vis));
                                 }
-                                if let Some(ref mut wp) = app.wallpaper_crop {
-                                    wp.set_anchor_rect(Some(vis));
-                                }
+                            }
+                            if app.always_on_top
+                                && (ft + env_h) > work.bottom as f64
+                                && is_window_below_shell_tray(hwnd)
+                            {
+                                app.apply_topmost_zorder(true);
                             }
                             app.maybe_schedule_svg_reraster();
                             app.needs_redraw = true;
@@ -6464,6 +6482,7 @@ unsafe extern "system" fn wnd_proc(
             if !ptr.is_null() {
                 let app = &mut *ptr;
                 if app.wallpaper_crop.is_some() {
+                    app.close_wallpaper_crop();
                     return LRESULT(0);
                 }
                 if let Some(ref mut prefs) = app.prefs {
@@ -6683,6 +6702,18 @@ unsafe extern "system" fn wnd_proc(
                     let _ = KillTimer(hwnd, TIMER_SELFTEST_CLOSE_ID);
                     app.closing = true;
                     let _ = DestroyWindow(hwnd);
+                } else if wparam.0 == TIMER_TOPMOST_HEAL_ID {
+                    let _ = KillTimer(hwnd, TIMER_TOPMOST_HEAL_ID);
+                    if app.always_on_top
+                        && !TOPMOST_SUSPENDED.load(Ordering::SeqCst)
+                        && !IsIconic(hwnd).as_bool()
+                    {
+                        let has_tm =
+                            (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize) != 0;
+                        if !has_tm {
+                            app.apply_topmost_zorder(true);
+                        }
+                    }
                 }
             }
             return LRESULT(0);

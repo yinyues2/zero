@@ -4,7 +4,7 @@
 
 **Ultra-Fast Native Borderless Image Viewer for Windows 11**
 
-[![Release](https://img.shields.io/badge/Release-v1.2.0-eb457d?style=flat-square)](https://github.com/yinyues2/zero/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v1.2.1-eb457d?style=flat-square)](https://github.com/yinyues2/zero/releases/latest)
 [![Platform](https://img.shields.io/badge/Windows%2011-x64-0078d4?style=flat-square&logo=windows11&logoColor=white)](https://github.com/yinyues2/zero/releases/latest)
 [![Built with Rust](https://img.shields.io/badge/Rust-Direct3D%2011%20%2B%20DComp-dea584?style=flat-square&logo=rust&logoColor=white)](./Cargo.toml)
 [![Formats](https://img.shields.io/badge/Formats-55%2B%20Native%20%2B%20Shell%20Thumbs-16a34a?style=flat-square)](#supported-formats-55-formats--explorer-thumbnails)
@@ -13,7 +13,7 @@
 
 [简体中文](./README.md) · **English**
 
-[⬇️ Download v1.2.0 Portable](https://github.com/yinyues2/zero/releases/latest) · [✨ Screenshots](#screenshots) · [🌐 Languages](#7-languages-with-os-auto-detection) · [⌨️ Controls](#default-mouse--keyboard-controls) · [🛠️ Build from Source](#build-from-source)
+[⬇️ Download v1.2.1 Portable](https://github.com/yinyues2/zero/releases/latest) · [✨ Screenshots](#screenshots) · [🌐 Languages](#7-languages-with-os-auto-detection) · [⌨️ Controls](#default-mouse--keyboard-controls) · [🛠️ Build from Source](#build-from-source)
 
 <br/>
 
@@ -59,19 +59,19 @@ Two crafted visual themes with automatic BT.709 luminance polarity adaptation an
   </tr>
 </table>
 
-### Interactive "Set as Desktop Wallpaper": Aspect-Locked Custom Framing
+### Minimal Frameless "Set as Desktop Wallpaper"
 
-Right-click any image and choose **"Set as Wallpaper..."** to lock to your display's aspect ratio (or `16:9` / `16:10` / `21:9` / `4:3` / `9:16`), drag to pan, drag any corner/edge or scroll to resize, inspect live source-crop & output pixel dimensions, and apply losslessly via Windows 11's native `IDesktopWallpaper` API to one or all monitors:
+Right-click any image and choose **"Set as Wallpaper..."** to frame directly over the live photo — zero modal box, zero menu backdrop. Only a crisp aspect-locked crop box and one floating translucent capsule (`Screen`, `16:9`, `16:10`, `21:9`, `4:3`, `9:16` + **Set Wallpaper**), rendered losslessly via Lanczos3 / native SVG rasterization and applied through Windows 11's `IDesktopWallpaper`:
 
 <table>
   <tr>
     <td width="50%" align="center">
-      <img src="./docs/screenshots/wallpaper_crop_en.png" alt="Interactive Set as Desktop Wallpaper framing dialog in Liquid Glass" width="100%" />
-      <br/><sub><strong>Liquid Glass · English</strong>: Aspect-locked framing, live crop/output readout, multi-monitor & native SVG rasterization</sub>
+      <img src="./docs/screenshots/wallpaper_crop_en.png" alt="Minimal frameless Set as Desktop Wallpaper cropper (English)" width="100%" />
+      <br/><sub><strong>Frameless Direct Framing · English</strong>: Drag to pan, drag corners or scroll to resize, one-click Set Wallpaper</sub>
     </td>
     <td width="50%" align="center">
-      <img src="./docs/screenshots/wallpaper_crop_zh.png" alt="Interactive Set as Desktop Wallpaper framing dialog in Light Card" width="100%" />
-      <br/><sub><strong>Light Card · 简体中文</strong>: Live Apply preview, Reset Fill, Center, and full 7-language localization</sub>
+      <img src="./docs/screenshots/wallpaper_crop_zh.png" alt="Minimal frameless Set as Desktop Wallpaper cropper (Chinese)" width="100%" />
+      <br/><sub><strong>极简原图选框 · 简体中文</strong>: Zero card clutter, floating capsule right below the photo</sub>
     </td>
   </tr>
 </table>
@@ -168,7 +168,7 @@ On first launch, Zero automatically detects your Windows UI language (`GetUserDe
 
 ## Quick Start
 
-1. Download `Zero-v1.2.0-win11-x64.zip` from [GitHub Releases](https://github.com/yinyues2/zero/releases/latest) (portable, no installer, no background service).
+1. Download `Zero-v1.2.1-win11-x64.zip` from [GitHub Releases](https://github.com/yinyues2/zero/releases/latest) (portable, no installer, no background service).
 2. Extract anywhere and launch `Zero.exe`, or drag & drop any image, folder, or `.cbz`/`.zip` archive onto the window.
 3. Press `F5 → System` to toggle **"Open with Zero"** in Explorer's context menu, Windows Default App registration, or missing-format Explorer thumbnails (`HKCU`-only, no admin required, cleanly removed when turned off).
 

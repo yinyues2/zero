@@ -1064,14 +1064,9 @@ impl Renderer {
                 style.backdrop_is_light,
                 has_image,
             )
-        } else if let Some(ref mut wp) = wallpaper_crop {
-            wp.prepare_layout(
-                self.width as f32,
-                self.height as f32,
-                dpr,
-                is_glass,
-                style.backdrop_is_light,
-            )
+        } else if wallpaper_crop.is_some() {
+            // Minimal in-place wallpaper crop overlay draws directly over the live image with ZERO card backdrop!
+            Vec::new()
         } else {
             match (osc, osc_layout.as_ref()) {
                 (Some(o), Some(lay)) => collect_glass_quads_with_layout(lay, o, osd_rect),
@@ -1079,18 +1074,15 @@ impl Renderer {
             }
         };
 
-        let modal_panel = prefs
-            .as_ref()
-            .map(|p| p.panel_rect())
-            .or_else(|| wallpaper_crop.as_ref().map(|wp| wp.panel_rect()))
-            .map(|pr| {
-                [
-                    pr.left,
-                    pr.top,
-                    (pr.right - pr.left).max(1.0),
-                    (pr.bottom - pr.top).max(1.0),
-                ]
-            });
+        // Only Settings (`prefs`) renders a full modal theme panel; wallpaper cropper stays 100% frameless over the photo!
+        let modal_panel = prefs.as_ref().map(|p| p.panel_rect()).map(|pr| {
+            [
+                pr.left,
+                pr.top,
+                (pr.right - pr.left).max(1.0),
+                (pr.bottom - pr.top).max(1.0),
+            ]
+        });
 
         if !has_image && !is_glass {
             // LightCard Blank Welcome / Embedded Prefs: feather-light direct studio / custom cover wallpaper
@@ -1767,13 +1759,15 @@ impl Renderer {
             let cached_fonts = &self.cached_osc_fonts;
             let dwrite_ref = self.dwrite_factory.as_ref();
             let thumb_bitmaps_ref = &self.thumb_bitmaps;
-            let can_cache_d2d_bmp = self.d2d_ctx.is_some() && self.d2d_target_bmp.is_some();
 
             let mut draw_content = |rt: &ID2D1RenderTarget| {
-                let modal_pr = prefs
-                    .as_ref()
-                    .map(|p| p.panel_rect())
-                    .or_else(|| wallpaper_crop.as_ref().map(|wp| wp.panel_rect()));
+                if let Some(ref mut wp) = wallpaper_crop {
+                    if let Some(dw) = dwrite_ref {
+                        wp.draw_d2d(rt, dw, style.accent_rgb, style.accent_fg_dark);
+                    }
+                    return;
+                }
+                let modal_pr = prefs.as_ref().map(|p| p.panel_rect());
                 if let Some(pr) = modal_pr {
                     if has_image {
                         // Subtle dimmed backdrop scrim ONLY outside modal panel_rect within image bounds
@@ -1845,17 +1839,6 @@ impl Renderer {
                                 style.accent_rgb,
                                 style.accent_fg_dark,
                                 has_image,
-                            );
-                        } else if let Some(ref mut wp) = wallpaper_crop {
-                            wp.draw_d2d(
-                                rt,
-                                dw,
-                                is_glass,
-                                style.backdrop_is_light,
-                                style.card_is_dark,
-                                style.accent_rgb,
-                                style.accent_fg_dark,
-                                can_cache_d2d_bmp,
                             );
                         }
                     }
