@@ -518,13 +518,14 @@ fn step_cyclic_scroll_target(
 }
 
 const DOCK_WRAP_SHAKE_DUR: f32 = 0.44;
-const DOCK_COAST_DRAG: f32 = 3.85;
-const DOCK_SNAP_VEL: f32 = 1.50;
-const DOCK_SPRING_W: f32 = 15.0;
+const DOCK_COAST_DRAG: f32 = 1.85;
+const DOCK_SNAP_VEL: f32 = 1.15;
+const DOCK_SPRING_W: f32 = 12.5;
+const DOCK_STREAK_WINDOW_MS: f32 = 420.0;
 
-/// Compute smooth inertial velocity after a rapid same-direction wheel flick on the Thumbnail Dock.
-/// Scales progressively with flick cadence, consecutive streak, and folder size so large albums glide
-/// effortlessly with generous momentum ("余量") while small folders stay poised and controllable.
+/// Compute Apple Photos-style speed-amplified flywheel velocity on the Thumbnail Dock:
+/// the faster the user spins the wheel, the faster it flies across albums, with low-friction
+/// inertial coasting ("余量") scaled naturally to folder size.
 fn compute_dock_wheel_momentum(
     cur_vel: f32,
     raw_notches: isize,
@@ -536,12 +537,16 @@ fn compute_dock_wheel_momentum(
         return cur_vel;
     }
     let dir = if raw_notches > 0 { 1.0f32 } else { -1.0f32 };
-    let folder_scale = ((len as f32).sqrt() / 6.2).clamp(0.60, 3.0);
-    let cadence = 1.0 + ((235.0 - elapsed_ms.clamp(0.0, 235.0)) / 235.0) * 1.35;
-    let ramp = (0.78 + 0.24 * (streak.min(8).saturating_sub(1) as f32)).min(2.40);
-    let impulse = (raw_notches as f32) * 7.2 * cadence * ramp * folder_scale;
-    let max_vel = (len as f32 * 0.65).clamp(11.5, 110.0);
-    let min_cruise = (8.0 * folder_scale).clamp(5.5, 18.0) * dir;
+    let folder_scale = ((len as f32).sqrt() / 5.2).clamp(0.65, 3.6);
+    // Non-linear cadence amplification: slow continuous roll (~320ms) gives gentle glide;
+    // rapid flick (<80ms) amplifies speed dramatically just like iOS Photos filmstrip scrubbing!
+    let norm_fast = (DOCK_STREAK_WINDOW_MS - elapsed_ms.clamp(0.0, DOCK_STREAK_WINDOW_MS))
+        / DOCK_STREAK_WINDOW_MS;
+    let cadence = 1.0 + norm_fast.powf(1.55) * 4.2;
+    let ramp = (0.85 + 0.32 * (streak.min(10).saturating_sub(1) as f32)).min(3.5);
+    let impulse = (raw_notches as f32) * 8.5 * cadence * ramp * folder_scale;
+    let max_vel = (len as f32 * 1.65).clamp(11.0, 240.0);
+    let min_cruise = (9.5 * folder_scale).clamp(6.5, 24.0) * dir;
     let base_v = if cur_vel * dir > 0.0 { cur_vel } else { 0.0 };
     let next_v = (base_v + impulse).clamp(-max_vel, max_vel);
     if next_v.abs() < min_cruise.abs() {
@@ -2182,15 +2187,24 @@ impl ViewerApp {
                     } else {
                         let center_k = (next_pos - 0.5).round() as isize;
                         let center_idx = center_k.rem_euclid(lib_len as isize) as usize;
-                        // At medium/slow glide, live-switch every crossed photo; at ultra-fast fly-by,
-                        // switch cached photos instantaneously and pulse async decode at ~10 Hz.
-                        let now = Instant::now();
-                        let allow_async = next_vel.abs() <= 13.5
-                            || self
+                        // Apple Photos-style live scrubbing during flywheel flight:
+                        // - Slow landing approach (<= 5.5 slots/s): switch live on every centered card.
+                        // - High-speed flywheel (> 5.5 slots/s): pulse non-blocking latest-wins live main-photo updates
+                        //   every 65ms (~15 Hz) so the big canvas whooshes through the album in sync with your spin speed
+                        //   while the Thumbnail Strip stays buttery smooth at full monitor refresh rate!
+                        let speed = next_vel.abs();
+                        if speed <= 5.5 {
+                            live_photo_switch = Some((center_idx, true));
+                        } else {
+                            let now = Instant::now();
+                            if self
                                 .dock_coast_preview_at
-                                .map(|t| now.duration_since(t) >= Duration::from_millis(100))
-                                .unwrap_or(true);
-                        live_photo_switch = Some((center_idx, allow_async));
+                                .map(|t| now.duration_since(t) >= Duration::from_millis(65))
+                                .unwrap_or(true)
+                            {
+                                live_photo_switch = Some((center_idx, true));
+                            }
+                        }
                     }
                     dock_moved = true;
                 }
@@ -2228,6 +2242,7 @@ impl ViewerApp {
                             .as_mut()
                             .and_then(|lib| lib.switch_to_fast_or_async(idx))
                     } else {
+                        self.dock_coast_preview_at = Some(Instant::now());
                         self.library
                             .as_mut()
                             .and_then(|lib| lib.try_switch_cached_only(idx))
@@ -4411,11 +4426,40 @@ impl ViewerApp {
         let dir_f = dir as f32;
         let loop_f = self.config.general.loop_folder;
 
-        // Instant intuitive brake when flicking in the opposite direction while coasting!
+        // Instant iOS-style finger brake when flicking opposite direction during fast flywheel flight:
+        // stops dead on the currently centered thumbnail instead of overshooting backwards!
+        let reversing_fast = self.dock_scroll_vel * dir_f < -3.0;
         let reversing_coast = self.dock_scroll_vel * dir_f < -0.5;
-        if reversing_coast || elapsed_ms > 235.0 || dir != self.dock_wheel_last_dir {
+        if reversing_coast || elapsed_ms > DOCK_STREAK_WINDOW_MS || dir != self.dock_wheel_last_dir {
             self.dock_wheel_streak = 0;
             self.dock_wheel_accum = 0;
+            if reversing_fast {
+                let stop_k = if loop_f {
+                    (self.dock_scroll_pos - 0.5).round() as isize
+                } else {
+                    (self.dock_scroll_pos - 0.5)
+                        .round()
+                        .clamp(0.0, (len - 1) as f32) as isize
+                };
+                let stop_idx = stop_k.rem_euclid(len as isize) as usize;
+                self.dock_scroll_vel = 0.0;
+                self.dock_scroll_target = Some(stop_k as f32 + 0.5);
+                self.dock_last_wheel_at = Some(now);
+                self.dock_wheel_last_dir = dir;
+                self.reset_osc_hide_timer();
+                self.reset_dock_tip(false);
+                if let Some(img) = self
+                    .library
+                    .as_mut()
+                    .and_then(|lib| lib.switch_to_fast_or_async(stop_idx))
+                {
+                    self.apply_loaded_image(img);
+                } else {
+                    self.update_window_title();
+                    self.needs_redraw = true;
+                }
+                return;
+            }
             if reversing_coast {
                 self.dock_scroll_vel = 0.0;
                 self.dock_scroll_target = None;
@@ -4438,15 +4482,15 @@ impl ViewerApp {
         }
 
         let already_coasting =
-            self.dock_scroll_target.is_none() && self.dock_scroll_vel * dir_f > 1.2;
+            self.dock_scroll_target.is_none() && self.dock_scroll_vel * dir_f > 1.0;
 
         // Smooth sub-notch feeding for precision touchpads / free-spin wheels during active inertial coasting
         if already_coasting && signed.abs() < 120 {
             let frac = signed as f32 / 120.0;
-            let folder_scale = ((len as f32).sqrt() / 6.2).clamp(0.60, 3.0);
-            let max_vel = (len as f32 * 0.65).clamp(11.5, 110.0);
+            let folder_scale = ((len as f32).sqrt() / 5.2).clamp(0.65, 3.6);
+            let max_vel = (len as f32 * 1.65).clamp(11.0, 240.0);
             self.dock_scroll_vel =
-                (self.dock_scroll_vel + frac * 11.0 * folder_scale).clamp(-max_vel, max_vel);
+                (self.dock_scroll_vel + frac * 16.0 * folder_scale).clamp(-max_vel, max_vel);
             self.dock_wheel_last_dir = dir;
             self.needs_redraw = true;
             return;
@@ -7903,19 +7947,23 @@ mod tests {
         }
         assert!(settled && (pos - target).abs() < 1e-4);
 
-        // 2. Folder-size scaling: large 250-photo album gets stronger momentum than 52-photo or 6-photo folder
+        // 2. Speed amplification & folder-size scaling: faster spin => much faster glide (Apple Photos feel!)
+        let v_slow_spin = compute_dock_wheel_momentum(3.0, 1, 260.0, 2, 52);
+        let v_fast_spin = compute_dock_wheel_momentum(3.0, 1, 55.0, 2, 52);
+        assert!(v_fast_spin > v_slow_spin * 1.5, "faster wheel spin must accelerate strongly: slow={v_slow_spin} fast={v_fast_spin}");
+
         let v_small = compute_dock_wheel_momentum(3.0, 1, 70.0, 3, 6);
         let v_med = compute_dock_wheel_momentum(3.0, 1, 70.0, 3, 52);
         let v_large = compute_dock_wheel_momentum(3.0, 1, 70.0, 3, 250);
         assert!(v_large > v_med && v_med > v_small && v_small > 5.0);
 
-        // 3. Inertial coasting ("余量") in 52-photo folder + framerate independence (60Hz vs 180Hz)
+        // 3. Generous low-friction flywheel coasting ("余量") in 52-photo folder + framerate independence (60Hz vs 180Hz)
         let sim_coast = |fps: usize| -> (f32, bool) {
             let mut p = 10.5f32;
-            let mut v = compute_dock_wheel_momentum(16.0, 1, 55.0, 4, 52);
+            let mut v = compute_dock_wheel_momentum(18.0, 1, 55.0, 4, 52);
             let mut tgt: Option<f32> = None;
             let dt = 1.0 / fps as f32;
-            for _ in 0..(fps * 3) {
+            for _ in 0..(fps * 5) {
                 if let Some(t) = tgt {
                     let (np, nv, s) = step_dock_target_spring(p, v, t, dt);
                     p = np;
@@ -7935,7 +7983,7 @@ mod tests {
         let (end_60, ok_60) = sim_coast(60);
         let (end_180, ok_180) = sim_coast(180);
         assert!(ok_60 && ok_180, "inertial coast must cleanly settle into center-lock");
-        assert!(end_60 - 10.5 >= 5.0, "52-photo flick should coast >= 5 extra slots, got {}", end_60 - 10.5);
+        assert!(end_60 - 10.5 >= 20.0, "brisk 52-photo flick should coast >= 20 slots with iOS flywheel feel, got {}", end_60 - 10.5);
         assert!((end_60 - end_180).abs() <= 1.001, "60Hz vs 180Hz coast mismatch: {end_60} vs {end_180}");
         assert!(((end_180 - 0.5) - (end_180 - 0.5).round()).abs() < 1e-4, "must land dead-center on k+0.5");
 

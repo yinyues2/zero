@@ -670,6 +670,7 @@ impl ImageLibrary {
 
     /// Non-blocking cache-only switch for ultra-fast inertial Dock coasting:
     /// updates library index & thumbnail focus without saturating disk I/O on skipped uncached RAW files.
+    #[allow(dead_code)]
     pub fn try_switch_cached_only(&mut self, idx: usize) -> Option<Arc<DecodedImage>> {
         let len = self.len();
         if len == 0 {

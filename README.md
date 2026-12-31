@@ -4,7 +4,7 @@
 
 **Windows 11 原生极速无边框图片查看器**
 
-[![Release](https://img.shields.io/badge/Release-v1.2.8-eb457d?style=flat-square)](https://github.com/yinyues2/zero/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v1.2.9-eb457d?style=flat-square)](https://github.com/yinyues2/zero/releases/latest)
 [![Platform](https://img.shields.io/badge/Windows%2011-x64-0078d4?style=flat-square&logo=windows11&logoColor=white)](https://github.com/yinyues2/zero/releases/latest)
 [![Built with Rust](https://img.shields.io/badge/Rust-Direct3D%2011%20%2B%20DComp-dea584?style=flat-square&logo=rust&logoColor=white)](./Cargo.toml)
 [![Formats](https://img.shields.io/badge/Formats-55%2B%20Native%20%2B%20Shell%20Thumbs-16a34a?style=flat-square)](#支持格式全景55-格式原片直出--资源管理器缩略图)
@@ -13,7 +13,7 @@
 
 **简体中文** · [English](./README.en.md)
 
-[⬇️ 下载 v1.2.8 便携绿色版](https://github.com/yinyues2/zero/releases/latest) · [✨ 界面预览](#界面预览) · [🌐 多语言支持](#7-国语言原生适配与实时热切换) · [⌨️ 键鼠操作](#默认键鼠操作) · [🛠️ 从源码构建](#从源码构建)
+[⬇️ 下载 v1.2.9 便携绿色版](https://github.com/yinyues2/zero/releases/latest) · [✨ 界面预览](#界面预览) · [🌐 多语言支持](#7-国语言原生适配与实时热切换) · [⌨️ 键鼠操作](#默认键鼠操作) · [🛠️ 从源码构建](#从源码构建)
 
 <br/>
 
@@ -154,7 +154,7 @@ Zero 首次启动自动识别 Windows 系统显示语言（`GetUserDefaultUILang
 
 - **紧凑原比例中心聚焦缩略图栏（线性惯性余量滑行 · 左右平滑渐隐渐显 · 1 秒顶层浮标 · 跨首尾微抖）**
   - 打开图片默认 100% 纯净无遮挡；鼠标移至底部（`118dp` 舒适触发高度，齐平第二高缩略图，兼顾顺手唤出与画面观感）即唤出居中控制胶囊与无外框、无底部灰影的缩略图栏。
-  - **慢滚精准单步 × 快滚线性惯性余量（大图库丝滑省力）**：慢速单格滚轮严格精准切换 1 张并经解析临界阻尼平滑回中（零过冲）；快速连续拨动滚轮自动进入**线性惯性滑行模式**，依据滚轮连击节奏与目录总图数（数十张至上千张）自适应叠加滑行余量，放手后平滑减速并前瞻预测落点 `C¹` 无缝锁回正中，反向拨动立即刹停，彻底告别多图目录滚不动的手指疲劳。
+  - **类苹果相册飞轮滚轮体验（慢滚精准单步 × 越快越顺、低阻尼长余量）**：慢速单格滚轮严格精准切换 1 张并经解析临界阻尼平滑回中（零过冲）；连续拨动滚轮自动进入低阻尼飞轮惯性滑行，滚轮越快非线性提速越明显（按连击频率与图库总图数自适应加速，单次轻拨即可丝滑掠过数十张并伴随主图流畅实时翻阅），放手后柔和减速前瞻锁中，反向轻拨即刻原地精准刹停。
   - **紧凑自然间距 + 100% 原比例不裁剪 + 左右边缘柔和渐隐渐显**：所有相邻缩略图保持紧凑均匀间距（横图、竖图自然衔接无空洞）；无论少图首尾循环还是海量目录高速滑览，两侧进出视界的缩略图均伴随不透明度与轻柔等比缩放平滑渐隐、渐显（零生硬跳变、零半截残片），且高速滑行时仅瞬切已缓存原图并节流后台解码，杜绝磁盘卡顿。
   - **永久居中聚焦，1 秒顶层柔和渐显**：当前照片始终锁定正中放大、小白点固定于正中下方；快速划过缩略图不改变缩放、不闪烁弹出文件名，仅在悬停单张缩略图 **1 秒**后于最高缩略图顶部上方柔和渐显序号与文件名（置顶层级零遮挡），移开或滚动即平滑渐隐（等待期间零 CPU 占用）。
   - **首尾循环与跨界微抖**：默认开启首尾循环（支持右键菜单与 `F5 → 浏览` 开关）——开启时视觉无首尾断点、小目录不重复渲染分身，并在跨过「末张 ↔ 首张」时仅由缩略图栏给出清晰阻尼微抖提示（主图丝毫不动）；关闭循环时首张与末张依然稳居正中、外侧自然留空。
@@ -200,7 +200,7 @@ Zero 首次启动自动识别 Windows 系统显示语言（`GetUserDefaultUILang
 
 ## 快速上手
 
-1. 前往 [GitHub Releases](https://github.com/yinyues2/zero/releases/latest) 下载 `Zero-v1.2.8-win11-x64.zip`（便携绿色版，解压即用，不写后台服务）。
+1. 前往 [GitHub Releases](https://github.com/yinyues2/zero/releases/latest) 下载 `Zero-v1.2.9-win11-x64.zip`（便携绿色版，解压即用，不写后台服务）。
 2. 双击运行 `Zero.exe`，或直接将图片、文件夹、`.cbz`/`.zip` 拖入窗口即可查看。后续更新可在 **`F5 → 关于 → 检查更新`** 一键自动升级，无需手动覆盖，原有 `zero.toml` 完整保留并自动兼容新版。
 3. 如需开启右键菜单「在 Zero 中打开」、设为 Windows 默认看图程序或补全资源管理器缺失格式缩略图，按 `F5` 打开「设置 → 关联」一键开关（仅当前用户 `HKCU`，无需管理员权限，关闭即零残留清理）。
 
