@@ -668,6 +668,26 @@ impl ImageLibrary {
         }
     }
 
+    /// Non-blocking cache-only switch for ultra-fast inertial Dock coasting:
+    /// updates library index & thumbnail focus without saturating disk I/O on skipped uncached RAW files.
+    pub fn try_switch_cached_only(&mut self, idx: usize) -> Option<Arc<DecodedImage>> {
+        let len = self.len();
+        if len == 0 {
+            return None;
+        }
+        let target = idx.min(len - 1);
+        self.index = target;
+        self.set_thumb_focus(target);
+        let hit = self.cache.lock().ok().and_then(|mut c| c.get(target));
+        if let Some(img) = hit {
+            if let Some(ref sw) = self.async_switch {
+                sw.cancel_pending();
+            }
+            return Some(img);
+        }
+        None
+    }
+
     /// Non-blocking switch for rapid Dock wheel photo stepping:
     /// - Cache hit: returns `Some(Arc<DecodedImage>)` immediately (<0.01ms).
     /// - Cache miss: dispatches latest-wins async decode and returns `None` so UI/Dock keeps 100% VSync smoothness.
