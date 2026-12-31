@@ -6,8 +6,9 @@ use std::time::Instant;
 use image::codecs::gif::GifDecoder;
 use image::{AnimationDecoder, ImageFormat, ImageReader};
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppRGBA, IWICImagingFactory,
-    WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
+    CLSID_WICImagingFactory, GUID_ContainerFormatHeif, GUID_WICPixelFormat32bppRGBA,
+    IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom,
+    WICDecodeMetadataCacheOnDemand,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
@@ -1544,6 +1545,72 @@ fn get_thread_wic_factory() -> Result<IWICImagingFactory, String> {
     })
 }
 
+/// Returns `true` when `bytes` begins with an ISO BMFF `ftyp` box declaring a HEIF / HEIC / AVIF
+/// image brand (ISO/IEC 23008-12 / MIAF §7.3.6.7).
+///
+/// Per MIAF §7.3.6.7 and Windows 11 WIC's HEIF/AV1 codecs, display orientation is controlled by the
+/// container's transformative item properties (`irot` / `imir`) which WIC already applies during
+/// `GetFrame(0)`. Embedded EXIF `Orientation` tags (e.g. iPhone writing both `irot=270°` and EXIF
+/// `Orientation=6`) MUST NOT be applied a second time on top of WIC's decoded pixels.
+fn is_heif_or_avif_container(bytes: &[u8]) -> bool {
+    if bytes.len() < 16 || &bytes[4..8] != b"ftyp" {
+        return false;
+    }
+    let raw_size = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    let (brand_start, ftyp_end) = match raw_size {
+        0 => (8usize, bytes.len()),
+        1 => {
+            if bytes.len() < 24 {
+                return false;
+            }
+            let ext_size = u64::from_be_bytes([
+                bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14],
+                bytes[15],
+            ]);
+            if ext_size < 24 {
+                return false;
+            }
+            let end = usize::try_from(ext_size).unwrap_or(bytes.len()).min(bytes.len());
+            (16usize, end)
+        }
+        n if n >= 16 => (8usize, n.min(bytes.len())),
+        _ => return false,
+    };
+    if brand_start + 8 > ftyp_end {
+        return false;
+    }
+    let is_heif_brand = |b: &[u8]| -> bool {
+        matches!(
+            b,
+            b"heic"
+                | b"heix"
+                | b"hevc"
+                | b"hevx"
+                | b"heim"
+                | b"heis"
+                | b"hevm"
+                | b"hevs"
+                | b"mif1"
+                | b"msf1"
+                | b"miaf"
+                | b"avif"
+                | b"avis"
+        )
+    };
+    // Major brand at `brand_start..brand_start+4`, minor version at `+4..+8`, compatible brands follow
+    if is_heif_brand(&bytes[brand_start..brand_start + 4]) {
+        return true;
+    }
+    let mut pos = brand_start + 8;
+    while pos + 4 <= ftyp_end {
+        if is_heif_brand(&bytes[pos..pos + 4]) {
+            return true;
+        }
+        pos += 4;
+    }
+    false
+}
+
 /// Zero-lock Windows 11 WIC decoder using `SHCreateMemStream` (unlocks HEIC, HEIF, AVIF, JXR, WDP, installed RAW codecs).
 fn decode_via_wic_memstream(bytes: &[u8], ext: &str, opts: DecodeOptions) -> Result<DecodedImage, String> {
     if bytes.is_empty() || bytes.len() > u32::MAX as usize {
@@ -1592,8 +1659,17 @@ fn decode_via_wic_memstream(bytes: &[u8], ext: &str, opts: DecodeOptions) -> Res
             .CopyPixels(std::ptr::null(), stride, &mut rgba)
             .map_err(|e| format!("WIC 拷贝像素失败: {e}"))?;
 
+        // Windows 11 WIC's HEIF / AVIF decoders already apply container `irot` / `imir` transforms
+        // during `GetFrame(0)`. Per ISO/IEC 23008-12 & MIAF §7.3.6.7, ignore embedded EXIF
+        // Orientation for HEIF/AVIF so portrait HEIC/HIF/AVIF photos are never double-rotated.
+        let wic_auto_oriented = decoder
+            .GetContainerFormat()
+            .map(|fmt| fmt == GUID_ContainerFormatHeif)
+            .unwrap_or(false)
+            || is_heif_or_avif_container(bytes);
+
         let exif = extract_exif(bytes);
-        let (rgba, w, h) = if opts.enable_exif_orient {
+        let (rgba, w, h) = if opts.enable_exif_orient && !wic_auto_oriented {
             apply_orientation(rgba, w, h, exif.orientation)
         } else {
             (rgba, w, h)
@@ -2175,5 +2251,87 @@ mod tests {
         bad[22..24].copy_from_slice(&8u16.to_be_bytes());
         bad[24..26].copy_from_slice(&3u16.to_be_bytes());
         assert!(decode_psd(&bad).is_err());
+    }
+
+    #[test]
+    fn heif_and_avif_isobmff_container_detection() {
+        // iPhone HEIC header (`heic` major + `mif1`, `miaf` compatible brands)
+        let heic = b"\x00\x00\x00\x20ftypheic\x00\x00\x00\x00mif1MiHEMiPrmiaf";
+        assert!(is_heif_or_avif_container(heic));
+
+        // Canon/Sony 10-bit HIF (`mif1` major + `heix` compatible)
+        let hif = b"\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00heixmiaf";
+        assert!(is_heif_or_avif_container(hif));
+
+        // AVIF & animated AVIFS
+        let avif = b"\x00\x00\x00\x1cftypavif\x00\x00\x00\x00avifmif1miaf";
+        assert!(is_heif_or_avif_container(avif));
+        let avif_compat_only = b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x00iso2avis";
+        assert!(is_heif_or_avif_container(avif_compat_only));
+
+        // 64-bit extended box size (`size == 1`)
+        let mut ext64 = Vec::new();
+        ext64.extend_from_slice(&1u32.to_be_bytes());
+        ext64.extend_from_slice(b"ftyp");
+        ext64.extend_from_slice(&28u64.to_be_bytes());
+        ext64.extend_from_slice(b"heic");
+        ext64.extend_from_slice(&0u32.to_be_bytes());
+        ext64.extend_from_slice(b"mif1");
+        assert!(is_heif_or_avif_container(&ext64));
+
+        // Canon CR3 RAW & MP4 video MUST NOT match (so CR3 EXIF orientation is never skipped)
+        let cr3 = b"\x00\x00\x00\x18ftypcrx \x00\x00\x00\x01crx isom";
+        assert!(!is_heif_or_avif_container(cr3));
+        let mp4 = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp41";
+        assert!(!is_heif_or_avif_container(mp4));
+
+        // Non-ISOBMFF & truncated inputs
+        assert!(!is_heif_or_avif_container(b"\xFF\xD8\xFF\xE1\x00\x10Exif\x00\x00"));
+        assert!(!is_heif_or_avif_container(b"\x00\x00\x00\x08ftyp"));
+        assert!(!is_heif_or_avif_container(&[]));
+    }
+
+    #[test]
+    fn wic_non_heif_jpeg_still_applies_exif_orientation() {
+        // Build a minimal 8x4 JPEG with EXIF Orientation=6 (Rotate 90 CW -> 4x8) and decode
+        // directly through `decode_via_wic_memstream` to verify non-HEIF WIC codecs still rotate.
+        let img = image::RgbImage::from_fn(8, 4, |x, _y| {
+            if x < 4 {
+                image::Rgb([255, 0, 0])
+            } else {
+                image::Rgb([0, 0, 255])
+            }
+        });
+        let mut raw_jpg = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut raw_jpg, ImageFormat::Jpeg)
+            .expect("encode jpeg");
+        let base = raw_jpg.into_inner();
+        assert_eq!(&base[..2], &[0xFF, 0xD8]);
+
+        // Inject APP1 Exif segment with Big-Endian TIFF IFD0 Orientation=6 right after SOI
+        let mut app1 = Vec::new();
+        app1.extend_from_slice(b"Exif\0\0");
+        app1.extend_from_slice(b"MM\x00*");
+        app1.extend_from_slice(&8u32.to_be_bytes()); // IFD0 offset
+        app1.extend_from_slice(&1u16.to_be_bytes()); // 1 entry
+        app1.extend_from_slice(&0x0112u16.to_be_bytes()); // Orientation
+        app1.extend_from_slice(&3u16.to_be_bytes()); // SHORT
+        app1.extend_from_slice(&1u32.to_be_bytes()); // count
+        app1.extend_from_slice(&6u16.to_be_bytes()); // Rotate 90 CW
+        app1.extend_from_slice(&0u16.to_be_bytes());
+        app1.extend_from_slice(&0u32.to_be_bytes()); // next IFD
+
+        let mut jpg_with_exif = Vec::with_capacity(base.len() + app1.len() + 4);
+        jpg_with_exif.extend_from_slice(&base[..2]);
+        jpg_with_exif.extend_from_slice(&[0xFF, 0xE1]);
+        jpg_with_exif.extend_from_slice(&((app1.len() + 2) as u16).to_be_bytes());
+        jpg_with_exif.extend_from_slice(&app1);
+        jpg_with_exif.extend_from_slice(&base[2..]);
+
+        let decoded = decode_via_wic_memstream(&jpg_with_exif, "jpg", DecodeOptions::default())
+            .expect("WIC decode jpeg");
+        assert_eq!(decoded.exif.orientation, 6);
+        assert_eq!((decoded.width, decoded.height), (4, 8));
     }
 }
