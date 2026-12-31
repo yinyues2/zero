@@ -26,6 +26,7 @@ use crate::integration::{
     set_default_app_registered_for_lang, set_shell_thumb_opt_out, set_shell_thumbnails_enabled,
 };
 use crate::typography::create_text_format_for_lang;
+use crate::updater::{open_url_in_browser, UpdateManager, UpdateState, GITHUB_REPO_URL};
 
 pub const PREFS_PANEL_W: f32 = 860.0;
 pub const PREFS_PANEL_H: f32 = 620.0;
@@ -72,6 +73,7 @@ pub enum PrefsOutcome {
     ApplySaved(ZeroConfig),
     CloseAccepted(ZeroConfig),
     CloseCancelled,
+    StartUpdateAndExit,
 }
 
 const TAB_COUNT: usize = 5;
@@ -177,6 +179,10 @@ enum HitId {
     CopyPropsText,
     RevealPropFile,
     OpenExeDir,
+    OpenGithub,
+    CheckUpdate,
+    StartUpdate,
+    OpenReleaseNotes,
     ImportConfig,
     ExportConfig,
     ResetAllDefaults,
@@ -442,6 +448,7 @@ pub struct EmbeddedPrefs {
     hotkey_scroll_spring: Spring1D,
     status_note: String,
     props: StructuredProps,
+    updater: UpdateManager,
     hover_pt: (f32, f32),
     hits: Vec<HitZone>,
     prepared: Option<PreparedLayout>,
@@ -602,6 +609,7 @@ impl EmbeddedPrefs {
             hotkey_scroll_spring: Spring1D::new(0.0),
             status_note: String::new(),
             props,
+            updater: UpdateManager::new(hwnd, crate::window::WM_APP_ASYNC_READY),
             hover_pt: (-1.0, -1.0),
             hits: Vec::new(),
             prepared: None,
@@ -618,6 +626,10 @@ impl EmbeddedPrefs {
 
     pub fn set_props(&mut self, props: StructuredProps) {
         self.props = props;
+    }
+
+    pub fn take_update_exit_ready(&self) -> bool {
+        self.updater.take_ready_to_exit()
     }
 
     fn lang(&self) -> UiLang {
@@ -1369,6 +1381,26 @@ impl EmbeddedPrefs {
             }
             HitId::OpenExeDir => {
                 let _ = std::process::Command::new("explorer.exe").arg(&self.exe_dir).spawn();
+            }
+            HitId::OpenGithub => {
+                open_url_in_browser(GITHUB_REPO_URL);
+            }
+            HitId::CheckUpdate => {
+                self.updater.check_for_updates(env!("CARGO_PKG_VERSION"));
+            }
+            HitId::OpenReleaseNotes => {
+                if let UpdateState::Available(info) = self.updater.state() {
+                    open_url_in_browser(&info.html_url);
+                }
+            }
+            HitId::StartUpdate => {
+                if let UpdateState::Available(info) = self.updater.state() {
+                    self.updater.start_download_and_apply(
+                        info,
+                        self.exe_dir.clone(),
+                        self.props.file_path.clone(),
+                    );
+                }
             }
             HitId::ExportConfig => {
                 if let Some(dest) = crate::window::save_config_file_dialog(self.hwnd, lang) {
@@ -2597,19 +2629,23 @@ impl EmbeddedPrefs {
             PrefsTab::PropertiesAbout => {
                 add_heading(&mut labels, loc.heading_props_about, &mut y);
 
+                let about_h = 92.0 * s;
+                let action_h = 30.0 * s;
+                let footer_reserve = about_h + action_h + 22.0 * s;
+
                 if self.props.has_image && !self.props.groups.is_empty() {
-                    let row_h = 24.0 * s;
-                    let max_y = sheet_r.bottom - 90.0 * s;
+                    let row_h = 23.0 * s;
+                    let max_y = sheet_r.bottom - footer_reserve;
                     for grp in &self.props.groups {
-                        if y + 48.0 * s > max_y {
+                        if y + 46.0 * s > max_y {
                             break;
                         }
-                        let card_h = (28.0 * s + grp.rows.len() as f32 * row_h + 6.0 * s).min(max_y - y);
+                        let card_h = (27.0 * s + grp.rows.len() as f32 * row_h + 5.0 * s).min(max_y - y);
                         let card_r = rect(cx0, y, cx0 + cw, y + card_h);
                         add_card(&mut cards, card_r, 14.0 * s, false);
 
-                        add_label(&mut labels, grp.title, cx0 + 14.0 * s, y + 5.0 * s, cw - 28.0 * s, 20.0 * s, true, false, true);
-                        let mut ry = y + 27.0 * s;
+                        add_label(&mut labels, grp.title, cx0 + 14.0 * s, y + 4.0 * s, cw - 28.0 * s, 20.0 * s, true, false, true);
+                        let mut ry = y + 26.0 * s;
                         for (ri, (k, v)) in grp.rows.iter().enumerate() {
                             if ry + row_h > card_r.bottom - 2.0 * s {
                                 break;
@@ -2621,55 +2657,199 @@ impl EmbeddedPrefs {
                             add_ellipsis_label(&mut labels, v, cx0 + 104.0 * s, ry, cw - 118.0 * s, row_h, false, false, true, false);
                             ry += row_h;
                         }
-                        y += card_h + 9.0 * s;
+                        y += card_h + 8.0 * s;
                     }
                 } else {
-                    let empty_h = 96.0 * s;
+                    let empty_h = 84.0 * s;
                     add_card(&mut cards, rect(cx0, y, cx0 + cw, y + empty_h), 16.0 * s, false);
                     add_para(
                         &mut labels,
                         loc.prop_empty_long,
                         cx0 + 16.0 * s,
-                        y + 22.0 * s,
+                        y + 18.0 * s,
                         cw - 32.0 * s,
-                        56.0 * s,
+                        50.0 * s,
                         true,
                         true,
                     );
-                    y += empty_h + 14.0 * s;
+                    y += empty_h + 12.0 * s;
                 }
 
-                let act_y = y.min(sheet_r.bottom - 86.0 * s);
+                let act_y = y.min(sheet_r.bottom - about_h - action_h - 14.0 * s);
                 let mut bx = cx0;
                 let abw = 122.0 * s;
                 if self.props.has_image {
-                    push_btn(self, &mut pills, loc.btn_copy_props, rect(bx, act_y, bx + abw, act_y + 30.0 * s), false, BtnStyle::Action, HitId::CopyPropsText, None, true);
+                    push_btn(self, &mut pills, loc.btn_copy_props, rect(bx, act_y, bx + abw, act_y + action_h), false, BtnStyle::Action, HitId::CopyPropsText, None, true);
                     bx += abw + 8.0 * s;
                 }
                 if self.props.file_path.is_some() {
-                    push_btn(self, &mut pills, loc.btn_reveal_file, rect(bx, act_y, bx + abw, act_y + 30.0 * s), false, BtnStyle::Action, HitId::RevealPropFile, None, true);
+                    push_btn(self, &mut pills, loc.btn_reveal_file, rect(bx, act_y, bx + abw, act_y + action_h), false, BtnStyle::Action, HitId::RevealPropFile, None, true);
                     bx += abw + 8.0 * s;
                 }
-                push_btn(self, &mut pills, loc.btn_open_exe_dir, rect(bx, act_y, bx + abw, act_y + 30.0 * s), false, BtnStyle::Action, HitId::OpenExeDir, None, true);
+                push_btn(self, &mut pills, loc.btn_open_exe_dir, rect(bx, act_y, bx + abw, act_y + action_h), false, BtnStyle::Action, HitId::OpenExeDir, None, true);
 
-                let about_y = (act_y + 38.0 * s).min(sheet_r.bottom - 44.0 * s);
-                let about_txt = format!(
-                    "{} v{} · {}\n{}",
+                // Dedicated About & One-Click Update Card
+                let about_y = (act_y + action_h + 10.0 * s).min(sheet_r.bottom - about_h - 4.0 * s);
+                let about_card = rect(cx0, about_y, cx0 + cw, about_y + about_h);
+                add_card(&mut cards, about_card, 15.0 * s, false);
+
+                let line1 = format!(
+                    "{} v{} · {}",
                     loc.app_title_blank,
                     env!("CARGO_PKG_VERSION"),
-                    loc.about_line1_tail,
-                    loc.about_line2
+                    loc.about_line1_tail
                 );
-                add_para(
+                add_ellipsis_label(
                     &mut labels,
-                    &about_txt,
-                    cx0 + 2.0 * s,
-                    about_y,
-                    cw - 4.0 * s,
-                    42.0 * s,
+                    &line1,
+                    cx0 + 14.0 * s,
+                    about_y + 8.0 * s,
+                    cw - 28.0 * s,
+                    22.0 * s,
+                    false,
+                    false,
                     true,
+                    false,
+                );
+
+                let upd_state = self.updater.state();
+                let (line2, line2_ok) = match &upd_state {
+                    UpdateState::Idle => (loc.about_line2.to_string(), false),
+                    UpdateState::Checking => (loc.upd_checking.to_string(), false),
+                    UpdateState::UpToDate { current } => {
+                        (format!("{} (v{current})", loc.upd_up_to_date), true)
+                    }
+                    UpdateState::Available(info) => (
+                        format!(
+                            "{}{}{}",
+                            loc.upd_available_prefix, info.tag, loc.upd_available_suffix
+                        ),
+                        true,
+                    ),
+                    UpdateState::Downloading { version, pct } => (
+                        format!("{}v{version} ... {pct}%", loc.upd_downloading_prefix),
+                        true,
+                    ),
+                    UpdateState::Applying { .. } => (loc.upd_applying.to_string(), true),
+                    UpdateState::Error(e) => (format!("{}{e}", loc.upd_failed_prefix), false),
+                };
+                add_ellipsis_label(
+                    &mut labels,
+                    &line2,
+                    cx0 + 14.0 * s,
+                    about_y + 30.0 * s,
+                    cw - 28.0 * s,
+                    20.0 * s,
+                    !line2_ok,
+                    line2_ok,
+                    true,
+                    false,
+                );
+
+                let btn_y = about_y + 56.0 * s;
+                let btn_h = 28.0 * s;
+                let mut ubx = cx0 + 14.0 * s;
+                let gh_w = 114.0 * s;
+                push_btn(
+                    self,
+                    &mut pills,
+                    loc.btn_github,
+                    rect(ubx, btn_y, ubx + gh_w, btn_y + btn_h),
+                    false,
+                    BtnStyle::Action,
+                    HitId::OpenGithub,
+                    None,
                     true,
                 );
+                ubx += gh_w + 8.0 * s;
+
+                match &upd_state {
+                    UpdateState::Available(info) => {
+                        let upd_lbl = format!("{} {}", loc.btn_update_now, info.tag);
+                        let uw = 152.0 * s;
+                        push_btn(
+                            self,
+                            &mut pills,
+                            &upd_lbl,
+                            rect(ubx, btn_y, ubx + uw, btn_y + btn_h),
+                            false,
+                            BtnStyle::Primary,
+                            HitId::StartUpdate,
+                            None,
+                            true,
+                        );
+                        ubx += uw + 8.0 * s;
+                        let rn_w = 112.0 * s;
+                        push_btn(
+                            self,
+                            &mut pills,
+                            loc.btn_release_notes,
+                            rect(ubx, btn_y, ubx + rn_w, btn_y + btn_h),
+                            false,
+                            BtnStyle::Action,
+                            HitId::OpenReleaseNotes,
+                            None,
+                            true,
+                        );
+                    }
+                    UpdateState::Checking => {
+                        let cw_btn = 120.0 * s;
+                        push_btn(
+                            self,
+                            &mut pills,
+                            loc.btn_checking_update,
+                            rect(ubx, btn_y, ubx + cw_btn, btn_y + btn_h),
+                            true,
+                            BtnStyle::Chip,
+                            HitId::CheckUpdate,
+                            None,
+                            true,
+                        );
+                    }
+                    UpdateState::Downloading { pct, .. } => {
+                        let lbl = format!("{} {pct}%", loc.btn_updating);
+                        let cw_btn = 142.0 * s;
+                        push_btn(
+                            self,
+                            &mut pills,
+                            &lbl,
+                            rect(ubx, btn_y, ubx + cw_btn, btn_y + btn_h),
+                            true,
+                            BtnStyle::Chip,
+                            HitId::CheckUpdate,
+                            None,
+                            true,
+                        );
+                    }
+                    UpdateState::Applying { .. } => {
+                        let cw_btn = 132.0 * s;
+                        push_btn(
+                            self,
+                            &mut pills,
+                            loc.btn_updating,
+                            rect(ubx, btn_y, ubx + cw_btn, btn_y + btn_h),
+                            true,
+                            BtnStyle::Chip,
+                            HitId::CheckUpdate,
+                            None,
+                            true,
+                        );
+                    }
+                    UpdateState::Idle | UpdateState::UpToDate { .. } | UpdateState::Error(_) => {
+                        let cw_btn = 124.0 * s;
+                        push_btn(
+                            self,
+                            &mut pills,
+                            loc.btn_check_update,
+                            rect(ubx, btn_y, ubx + cw_btn, btn_y + btn_h),
+                            false,
+                            BtnStyle::Action,
+                            HitId::CheckUpdate,
+                            None,
+                            true,
+                        );
+                    }
+                }
             }
         }
 

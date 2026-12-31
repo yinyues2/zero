@@ -794,13 +794,13 @@ impl Renderer {
         self.thumb_lib_id = 0;
     }
 
-    /// Upload newly decoded in-memory uncropped thumbnails for visible Dock range onto Direct2D GPU bitmaps
-    /// and record their exact aspect ratios (`width / height`) for variable-width Dock layout.
+    /// Upload newly decoded in-memory uncropped thumbnails for visible Dock indices (including cyclic wrap!)
+    /// onto Direct2D GPU bitmaps and record their exact aspect ratios (`width / height`) for variable-width layout.
     pub fn sync_visible_thumb_bitmaps(
         &mut self,
         lib: &crate::loader::ImageLibrary,
-        first_idx: usize,
-        last_idx: usize,
+        indices: &[usize],
+        focus_idx: usize,
         thumb_aspects: &mut [f32],
     ) {
         let lib_id = lib.library_id();
@@ -811,10 +811,13 @@ impl Renderer {
         let Some(ref dc) = self.d2d_ctx else {
             return;
         };
+        let total = lib.len().max(1);
         if self.thumb_bitmaps.len() > 384 {
-            let center = (first_idx + last_idx) / 2;
             let mut keys: Vec<(u64, usize)> = self.thumb_bitmaps.keys().copied().collect();
-            keys.sort_by_key(|&(_, idx)| std::cmp::Reverse(idx.abs_diff(center)));
+            keys.sort_by_key(|&(_, idx)| {
+                let lin = idx.abs_diff(focus_idx);
+                std::cmp::Reverse(lin.min(total.saturating_sub(lin)))
+            });
             for k in keys.into_iter().take(64) {
                 self.thumb_bitmaps.remove(&k);
             }
@@ -829,7 +832,7 @@ impl Renderer {
             bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
             ..Default::default()
         };
-        for idx in first_idx..=last_idx {
+        for &idx in indices {
             if let Some(&(_, aspect)) = self.thumb_bitmaps.get(&(lib_id, idx)) {
                 if let Some(slot) = thumb_aspects.get_mut(idx) {
                     *slot = aspect;

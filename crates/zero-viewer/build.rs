@@ -112,8 +112,8 @@ fn main() {
 1 ICON "zero.ico"
 1 24 "Zero.manifest"
 1 VERSIONINFO
-FILEVERSION 1,2,2,0
-PRODUCTVERSION 1,2,2,0
+FILEVERSION 1,2,3,0
+PRODUCTVERSION 1,2,3,0
 FILEOS 0x40004
 FILETYPE 0x1
 BEGIN
@@ -123,11 +123,11 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "Zero Open Source"
       VALUE "FileDescription", "Zero (零)"
-      VALUE "FileVersion", "1.2.2.0"
+      VALUE "FileVersion", "1.2.3.0"
       VALUE "InternalName", "Zero"
       VALUE "OriginalFilename", "Zero.exe"
       VALUE "ProductName", "Zero (零)"
-      VALUE "ProductVersion", "1.2.2.0"
+      VALUE "ProductVersion", "1.2.3.0"
     END
   END
   BLOCK "VarFileInfo"

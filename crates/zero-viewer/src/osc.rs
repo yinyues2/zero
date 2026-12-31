@@ -100,8 +100,8 @@ pub struct OscViewData<'a> {
     pub thumb_aspects: &'a [f32],
     pub playlist_scroll_pos: f32,
     pub dock_scroll_pos: f32,
-    pub dock_mag_amt: f32,
-    pub dock_hover_u: f32,
+    pub dock_wrap_shake_px: f32,
+    pub loop_folder: bool,
 }
 
 impl<'a> OscViewData<'a> {
@@ -192,8 +192,6 @@ struct ThumbDockItemGeom {
     card: Rect4,
     scale: f32,
     alpha: f32,
-    dot_cx: f32,
-    dot_cy: f32,
 }
 
 struct ThumbDockLayout {
@@ -205,8 +203,11 @@ struct ThumbDockLayout {
     min_scroll: f32,
     max_scroll: f32,
     cx: f32,
-    first_idx: usize,
-    last_idx: usize,
+    dot_cy: f32,
+    is_cyclic: bool,
+    k_lo: isize,
+    k_hi: isize,
+    item_count: usize,
     items: Vec<ThumbDockItemGeom>,
 }
 
@@ -250,48 +251,6 @@ fn dock_item_base_dims(aspect: f32, base_h: f32, s: f32, gap: f32) -> (f32, f32,
     };
     let slot_w = draw_w.max(18.0 * s) + gap;
     (draw_w, draw_h, slot_w)
-}
-
-fn build_dock_prefix(n: usize, aspects: &[f32], base_h: f32, s: f32, gap: f32) -> Vec<f32> {
-    let mut prefix = Vec::with_capacity(n + 1);
-    prefix.push(0.0);
-    let mut acc = 0.0f32;
-    for i in 0..n {
-        let a = aspects.get(i).copied().unwrap_or(1.33);
-        let (_, _, sw) = dock_item_base_dims(a, base_h, s, gap);
-        acc += sw;
-        prefix.push(acc);
-    }
-    prefix
-}
-
-fn dock_pos_of_u(prefix: &[f32], u: f32) -> f32 {
-    let n = prefix.len().saturating_sub(1);
-    if n == 0 {
-        return 0.0;
-    }
-    if u <= 0.0 {
-        return 0.0;
-    }
-    if u >= n as f32 {
-        return prefix[n];
-    }
-    let idx = (u.floor() as usize).min(n - 1);
-    let frac = (u - idx as f32).clamp(0.0, 1.0);
-    prefix[idx] + frac * (prefix[idx + 1] - prefix[idx])
-}
-
-fn dock_u_of_pos(prefix: &[f32], p: f32) -> f32 {
-    let n = prefix.len().saturating_sub(1);
-    if n == 0 || p <= 0.0 {
-        return 0.0;
-    }
-    if p >= prefix[n] {
-        return n as f32;
-    }
-    let idx = prefix.partition_point(|&v| v <= p).saturating_sub(1).min(n - 1);
-    let span = (prefix[idx + 1] - prefix[idx]).max(1e-4);
-    idx as f32 + ((p - prefix[idx]) / span).clamp(0.0, 1.0)
 }
 
 impl OscLayout {
@@ -620,8 +579,8 @@ impl OscLayout {
             let headroom_for_cards = (baseline_y - safe_top).max(0.0);
 
             if headroom_for_cards >= base_h + 6.0 * s {
-                let raw_peak = if full_dock { 0.65f32 } else { 0.44f32 };
-                // Dynamically cap magnification peak on short windows so magnified thumbnails never collide with Top Bar
+                let raw_peak = if full_dock { 0.58f32 } else { 0.40f32 };
+                // Dynamically cap center spotlight magnification on short windows so it never touches Top Bar
                 let max_allowed_mag_h = (headroom_for_cards - 4.0 * s).max(base_h);
                 let peak_mag = ((max_allowed_mag_h / base_h) - 1.0).clamp(0.0, raw_peak);
 
@@ -633,127 +592,78 @@ impl OscLayout {
                 let dock_r = (bot_cx + max_dock_w * 0.5).min(avail_r - dock_pad);
                 let dock_cx = (dock_l + dock_r) * 0.5;
                 let eff_dock_w = (dock_r - dock_l).max(base_h + 16.0 * s);
-                let edge_pad = (6.0 * s).round();
 
                 let n = data.item_count;
-                let prefix = build_dock_prefix(n, data.thumb_aspects, base_h, s, gap);
-                let total_w = prefix[n].max(1.0);
-                let avg_slot = (total_w / n as f32).max(20.0 * s);
-                let all_fit_in_dock = total_w + edge_pad * 2.0 <= eff_dock_w;
-
-                let (min_scroll, max_scroll) = if all_fit_in_dock {
-                    let mid = dock_u_of_pos(&prefix, total_w * 0.5);
-                    (mid, mid)
+                let is_cyclic = data.loop_folder && n > 1;
+                let min_scroll = 0.5f32;
+                let max_scroll = (n as f32 - 0.5).max(0.5);
+                let scroll = if is_cyclic {
+                    data.dock_scroll_pos
                 } else {
-                    let lo_px = (eff_dock_w * 0.5 - edge_pad).clamp(0.0, total_w);
-                    let hi_px = (total_w - eff_dock_w * 0.5 + edge_pad).clamp(lo_px, total_w);
-                    let lo = dock_u_of_pos(&prefix, lo_px);
-                    let hi = dock_u_of_pos(&prefix, hi_px);
-                    (lo, hi.max(lo))
+                    data.dock_scroll_pos.clamp(min_scroll, max_scroll)
                 };
-                let scroll = data.dock_scroll_pos.clamp(min_scroll, max_scroll);
-                let scroll_px = dock_pos_of_u(&prefix, scroll);
-                let mag = data.dock_mag_amt.clamp(0.0, 1.0);
-                let hover_u = data.dock_hover_u.clamp(0.0, n as f32);
 
-                let vis_lo_px = (scroll_px - eff_dock_w * 0.5 - base_h * 4.5).max(0.0);
-                let vis_hi_px = (scroll_px + eff_dock_w * 0.5 + base_h * 4.5).min(total_w);
-                let first_idx = (dock_u_of_pos(&prefix, vis_lo_px).floor() as usize).min(n - 1);
-                let last_idx = (dock_u_of_pos(&prefix, vis_hi_px).ceil() as usize).min(n - 1);
-                let count = last_idx.saturating_sub(first_idx) + 1;
+                let k0 = scroll.floor() as isize;
+                let min_slot_w = (18.0 * s + gap).max(16.0 * s);
+                let max_half = ((eff_dock_w * 0.5) / min_slot_w).ceil() as isize + 4;
+
+                let (k_lo, k_hi) = if is_cyclic {
+                    // Exact half-open window of length `n` centered on `scroll` -> EVERY real photo appears at most ONCE!
+                    let half_n = n as f32 * 0.5;
+                    let k_lo_uniq = (scroll - 0.5 - half_n).floor() as isize + 1;
+                    let k_hi_uniq = k_lo_uniq + n as isize - 1;
+                    let lo = k_lo_uniq.max(k0 - max_half);
+                    let hi = k_hi_uniq.min(k0 + max_half).max(lo);
+                    (lo, hi)
+                } else {
+                    let lo = 0isize.max(k0 - max_half);
+                    let hi = ((n as isize) - 1).min(k0 + max_half).max(lo);
+                    (lo, hi)
+                };
+                let count = (k_hi - k_lo + 1) as usize;
 
                 let mut scales = Vec::with_capacity(count);
                 let mut draw_dims = Vec::with_capacity(count);
                 let mut mag_slot_ws = Vec::with_capacity(count);
-                let radius_u = 2.65f32;
-                for i in first_idx..=last_idx {
-                    let a = data.thumb_aspects.get(i).copied().unwrap_or(1.33);
+                let mut real_indices = Vec::with_capacity(count);
+                let mut sum_base_slot = 0.0f32;
+                let radius_u = 1.85f32;
+
+                // Center-locked magnification strictly around `scroll` (dock_cx): mouse hover NEVER alters scale!
+                for k in k_lo..=k_hi {
+                    let idx = k.rem_euclid(n as isize) as usize;
+                    let a = data.thumb_aspects.get(idx).copied().unwrap_or(1.33);
                     let (dw_i, dh_i, sw_i) = dock_item_base_dims(a, base_h, s, gap);
-                    let d = ((i as f32 + 0.5) - hover_u).abs();
-                    let sc = if mag > 0.002 && peak_mag > 0.001 && d < radius_u {
+                    sum_base_slot += sw_i;
+                    let d = ((k as f32 + 0.5) - scroll).abs();
+                    let sc = if peak_mag > 0.001 && d < radius_u {
                         let c = (std::f32::consts::FRAC_PI_2 * d / radius_u).cos();
-                        1.0 + peak_mag * mag * c * c
+                        1.0 + peak_mag * c * c
                     } else {
                         1.0
                     };
+                    real_indices.push(idx);
                     scales.push(sc);
                     draw_dims.push((dw_i, dh_i));
                     mag_slot_ws.push(sw_i * sc);
                 }
+                let avg_slot = (sum_base_slot / count.max(1) as f32).max(20.0 * s);
 
                 let mut slot_l = vec![0.0f32; count];
                 let mut slot_r = vec![0.0f32; count];
-                if mag <= 0.002 || peak_mag <= 0.001 {
-                    for (k, i) in (first_idx..=last_idx).enumerate() {
-                        slot_l[k] = dock_cx + (prefix[i] - scroll_px);
-                        slot_r[k] = dock_cx + (prefix[i + 1] - scroll_px);
-                    }
-                } else {
-                    let anchor_u = hover_u.clamp(first_idx as f32, (last_idx + 1) as f32 - 1e-4);
-                    let anchor_idx = (anchor_u.floor() as usize).clamp(first_idx, last_idx);
-                    let ak = anchor_idx - first_idx;
-                    let frac = (anchor_u - anchor_idx as f32).clamp(0.0, 1.0);
-                    let anchor_x = dock_cx + (dock_pos_of_u(&prefix, anchor_u) - scroll_px);
-                    slot_l[ak] = anchor_x - frac * mag_slot_ws[ak];
-                    slot_r[ak] = anchor_x + (1.0 - frac) * mag_slot_ws[ak];
-                    for k in (ak + 1)..count {
-                        slot_l[k] = slot_r[k - 1];
-                        slot_r[k] = slot_l[k] + mag_slot_ws[k];
-                    }
-                    for k in (0..ak).rev() {
-                        slot_r[k] = slot_l[k + 1];
-                        slot_l[k] = slot_r[k] - mag_slot_ws[k];
-                    }
-
-                    // Boundary-clamp magnified strip so #1 and #N never get pushed outside [dock_l..dock_r]!
-                    let bound_l = dock_l + 2.0 * s;
-                    let bound_r = dock_r - 2.0 * s;
-                    let bound_w = (bound_r - bound_l).max(16.0 * s);
-                    if all_fit_in_dock && count > 0 {
-                        let mag_span = (slot_r[count - 1] - slot_l[0]).max(1.0);
-                        if mag_span > bound_w {
-                            let ratio = bound_w / mag_span;
-                            let strip_cx = (slot_l[0] + slot_r[count - 1]) * 0.5;
-                            for k in 0..count {
-                                slot_l[k] = strip_cx + (slot_l[k] - strip_cx) * ratio;
-                                slot_r[k] = strip_cx + (slot_r[k] - strip_cx) * ratio;
-                                scales[k] *= ratio;
-                            }
-                        }
-                        if slot_l[0] < bound_l {
-                            let shift = bound_l - slot_l[0];
-                            for k in 0..count {
-                                slot_l[k] += shift;
-                                slot_r[k] += shift;
-                            }
-                        }
-                        if slot_r[count - 1] > bound_r {
-                            let shift = slot_r[count - 1] - bound_r;
-                            for k in 0..count {
-                                slot_l[k] -= shift;
-                                slot_r[k] -= shift;
-                            }
-                        }
-                    } else if count > 0 {
-                        let unmag_first_l = dock_cx + (prefix[0] - scroll_px);
-                        let unmag_last_r = dock_cx + (prefix[n] - scroll_px);
-                        if first_idx == 0 && unmag_first_l >= dock_l - 1.0 && slot_l[0] < bound_l {
-                            let shift = bound_l - slot_l[0];
-                            for k in 0..count {
-                                slot_l[k] += shift;
-                                slot_r[k] += shift;
-                            }
-                        } else if last_idx == n - 1
-                            && unmag_last_r <= dock_r + 1.0
-                            && slot_r[count - 1] > bound_r
-                        {
-                            let shift = slot_r[count - 1] - bound_r;
-                            for k in 0..count {
-                                slot_l[k] -= shift;
-                                slot_r[k] -= shift;
-                            }
-                        }
-                    }
+                let anchor_k = k0.clamp(k_lo, k_hi);
+                let ak = (anchor_k - k_lo) as usize;
+                let frac = (scroll - anchor_k as f32).clamp(0.0, 1.0);
+                let shake_dx = data.dock_wrap_shake_px;
+                slot_l[ak] = dock_cx + shake_dx - frac * mag_slot_ws[ak];
+                slot_r[ak] = dock_cx + shake_dx + (1.0 - frac) * mag_slot_ws[ak];
+                for j in (ak + 1)..count {
+                    slot_l[j] = slot_r[j - 1];
+                    slot_r[j] = slot_l[j] + mag_slot_ws[j];
+                }
+                for j in (0..ak).rev() {
+                    slot_r[j] = slot_l[j + 1];
+                    slot_l[j] = slot_r[j] - mag_slot_ws[j];
                 }
 
                 let content_l = slot_l.first().copied().unwrap_or(dock_cx - avg_slot * 0.5);
@@ -779,12 +689,13 @@ impl OscLayout {
                 let safe_l = dock_l + 1.0 * s;
                 let safe_r = dock_r - 1.0 * s;
                 let mut items = Vec::with_capacity(count);
-                for (k, i) in (first_idx..=last_idx).enumerate() {
-                    let sc = scales[k];
-                    let (dw_i, dh_i) = draw_dims[k];
+                for j in 0..count {
+                    let i = real_indices[j];
+                    let sc = scales[j];
+                    let (dw_i, dh_i) = draw_dims[j];
                     let cw = (dw_i * sc).max(2.0 * s);
                     let ch = (dh_i * sc).max(2.0 * s);
-                    let scx = (slot_l[k] + slot_r[k]) * 0.5;
+                    let scx = (slot_l[j] + slot_r[j]) * 0.5;
                     let raw_l = scx - cw * 0.5;
                     let raw_r = scx + cw * 0.5;
                     if raw_r <= safe_l || raw_l >= safe_r {
@@ -830,8 +741,6 @@ impl OscLayout {
                         card,
                         scale: sc,
                         alpha: edge_alpha,
-                        dot_cx: (card_l + card_r) * 0.5,
-                        dot_cy,
                     });
                 }
 
@@ -844,8 +753,11 @@ impl OscLayout {
                     min_scroll,
                     max_scroll,
                     cx: dock_cx,
-                    first_idx,
-                    last_idx,
+                    dot_cy,
+                    is_cyclic,
+                    k_lo,
+                    k_hi,
+                    item_count: n,
                     items,
                 });
             }
@@ -949,8 +861,8 @@ pub fn scrub_track_bounds(data: &OscViewData<'_>) -> (f32, f32) {
     (lay.scrub_l, lay.scrub_r)
 }
 
-/// Returns `(shelf_l, shelf_t, shelf_r, shelf_b, base_slot, min_scroll, max_scroll)` when macOS Thumbnail Dock is active.
-pub fn dock_metrics(data: &OscViewData<'_>) -> Option<(f32, f32, f32, f32, f32, f32, f32)> {
+/// Returns `(shelf_l, shelf_t, shelf_r, shelf_b, base_slot, min_scroll, max_scroll, is_cyclic, cx)` when Thumbnail Dock is active.
+pub fn dock_metrics(data: &OscViewData<'_>) -> Option<(f32, f32, f32, f32, f32, f32, f32, bool, f32)> {
     let lay = OscLayout::compute(data);
     let td = lay.thumb_dock?;
     Some((
@@ -961,39 +873,31 @@ pub fn dock_metrics(data: &OscViewData<'_>) -> Option<(f32, f32, f32, f32, f32, 
         td.base_slot,
         td.min_scroll,
         td.max_scroll,
+        td.is_cyclic,
+        td.cx,
     ))
 }
 
-/// Compute continuous item coordinate `u` under client X for smooth variable-width macOS Dock magnification.
-pub fn dock_u_at_x(data: &OscViewData<'_>, x: f32) -> f32 {
-    let lay = OscLayout::compute(data);
-    let Some(td) = lay.thumb_dock else {
-        return data.item_index as f32 + 0.5;
-    };
-    let n = data.item_count;
-    if n == 0 {
-        return 0.0;
-    }
-    let s = lay.s;
-    let dw = (lay.avail_r - lay.avail_l) / s;
-    let dh = (lay.vb - lay.vt) / s;
-    let full_dock = dh >= 320.0 && dw >= 400.0;
-    let base_h = if full_dock { (42.0 * s).round() } else { (32.0 * s).round() };
-    let gap = if full_dock { (7.0 * s).round() } else { (5.0 * s).round() };
-    let prefix = build_dock_prefix(n, data.thumb_aspects, base_h, s, gap);
-    let scroll = data.dock_scroll_pos.clamp(td.min_scroll, td.max_scroll);
-    let scroll_px = dock_pos_of_u(&prefix, scroll);
-    dock_u_of_pos(&prefix, scroll_px + (x - td.cx)).clamp(0.0, n as f32)
-}
-
-/// Visible index span `[first, last]` (with small lookahead) for GPU thumbnail bitmap upload.
-pub fn dock_visible_index_range(data: &OscViewData<'_>) -> Option<(usize, usize)> {
+/// Returns all visible (plus lookahead) unique item indices in the Dock, including wrapped cyclic neighbors,
+/// plus a compact `(k_lo, k_hi)` key for fast change detection before GPU bitmap sync.
+pub fn dock_visible_indices(data: &OscViewData<'_>) -> Option<(isize, isize, Vec<usize>)> {
     let lay = OscLayout::compute(data);
     let td = lay.thumb_dock?;
-    Some((td.first_idx, td.last_idx))
+    let n = td.item_count;
+    if n == 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity((td.k_hi - td.k_lo + 1) as usize);
+    for k in td.k_lo..=td.k_hi {
+        let idx = k.rem_euclid(n as isize) as usize;
+        if !out.contains(&idx) {
+            out.push(idx);
+        }
+    }
+    Some((td.k_lo, td.k_hi, out))
 }
 
-/// Returns `true` when `(x, y)` lies inside the borderless macOS Thumbnail Dock interactive magnification band.
+/// Returns `true` when `(x, y)` lies inside the borderless Thumbnail Dock wheel-interactive band.
 pub fn is_in_thumb_dock_hover_band(data: &OscViewData<'_>, x: f32, y: f32) -> bool {
     if data.bot_alpha < 0.05 {
         return false;
@@ -1002,8 +906,7 @@ pub fn is_in_thumb_dock_hover_band(data: &OscViewData<'_>, x: f32, y: f32) -> bo
     let Some(td) = lay.thumb_dock else {
         return false;
     };
-    let top_guard = (td.shelf.t - 32.0 * lay.s * data.dock_mag_amt.clamp(0.0, 1.0) - 6.0 * lay.s)
-        .max(td.inner_clip.t);
+    let top_guard = (td.shelf.t - 34.0 * lay.s - 6.0 * lay.s).max(td.inner_clip.t);
     x >= td.inner_clip.l - 4.0 * lay.s
         && x <= td.inner_clip.r + 4.0 * lay.s
         && y >= top_guard
@@ -1947,7 +1850,6 @@ pub unsafe fn draw_osc_with_layout(
                     if item_a <= 0.004 {
                         continue;
                     }
-                    let is_active = it.idx == data.item_index;
                     let is_pressed = data.pressed_hit == OscHit::ThumbDockItem(it.idx);
                     let card = if is_pressed {
                         it.card.scale_centered(0.93, 0.93)
@@ -1958,7 +1860,7 @@ pub unsafe fn draw_osc_with_layout(
                     let rad = (min_side * 0.11).clamp(2.5 * s, 11.0 * s).min(min_side * 0.45);
 
                     // Soft elevated contact shadow beneath floating borderless thumbnails (readable on both white & black photos)
-                    let lift_t = ((it.scale - 1.0) / 0.65).clamp(0.0, 1.0);
+                    let lift_t = ((it.scale - 1.0) / 0.58).clamp(0.0, 1.0);
                     let sh_alpha = (0.24 + 0.24 * lift_t) * item_a;
                     if let Ok(sh_br) = rt.CreateSolidColorBrush(&c(0, 0, 0, sh_alpha), None) {
                         let sh_r = rect(
@@ -2019,48 +1921,27 @@ pub unsafe fn draw_osc_with_layout(
                             s,
                         );
                     }
+                }
 
-                    // Classic macOS Dock active indicator dot (subtle dark halo + crisp white dot for 100% contrast on any photo)
-                    if is_active {
-                        if it.alpha >= 0.99 {
-                            rt.FillEllipse(
-                                &D2D1_ELLIPSE {
-                                    point: pt(it.dot_cx, it.dot_cy + 0.5 * s),
-                                    radiusX: 3.2 * s,
-                                    radiusY: 3.2 * s,
-                                },
-                                &dot_halo,
-                            );
-                            rt.FillEllipse(
-                                &D2D1_ELLIPSE {
-                                    point: pt(it.dot_cx, it.dot_cy),
-                                    radiusX: 2.3 * s,
-                                    radiusY: 2.3 * s,
-                                },
-                                &dot_br,
-                            );
-                        } else if let (Ok(dh_br), Ok(db_br)) = (
-                            rt.CreateSolidColorBrush(&c(0, 0, 0, 0.42 * item_a), None),
-                            rt.CreateSolidColorBrush(&c(255, 255, 255, 0.98 * item_a), None),
-                        ) {
-                            rt.FillEllipse(
-                                &D2D1_ELLIPSE {
-                                    point: pt(it.dot_cx, it.dot_cy + 0.5 * s),
-                                    radiusX: 3.2 * s,
-                                    radiusY: 3.2 * s,
-                                },
-                                &dh_br,
-                            );
-                            rt.FillEllipse(
-                                &D2D1_ELLIPSE {
-                                    point: pt(it.dot_cx, it.dot_cy),
-                                    radiusX: 2.3 * s,
-                                    radiusY: 2.3 * s,
-                                },
-                                &db_br,
-                            );
-                        }
-                    }
+                // Fixed center active indicator dot anchored strictly beneath the centered largest thumbnail
+                if !td.items.is_empty() {
+                    let dot_x = td.cx + data.dock_wrap_shake_px;
+                    rt.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: pt(dot_x, td.dot_cy + 0.5 * s),
+                            radiusX: 3.2 * s,
+                            radiusY: 3.2 * s,
+                        },
+                        &dot_halo,
+                    );
+                    rt.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: pt(dot_x, td.dot_cy),
+                            radiusX: 2.3 * s,
+                            radiusY: 2.3 * s,
+                        },
+                        &dot_br,
+                    );
                 }
 
                 rt.PopAxisAlignedClip();
@@ -2489,8 +2370,8 @@ mod tests {
                 thumb_aspects: &aspects,
                 playlist_scroll_pos: 0.0,
                 dock_scroll_pos: 25.5,
-                dock_mag_amt: 1.0,
-                dock_hover_u: 25.5,
+                dock_wrap_shake_px: 0.0,
+                loop_folder: true,
             };
 
             let lay = OscLayout::compute(&data);
@@ -2552,132 +2433,120 @@ mod tests {
     }
 
     #[test]
-    fn dock_first_and_last_items_are_never_clipped_at_rest_or_under_magnification() {
-        for (folder_n, scrolls) in [
-            (6usize, vec![0.0f32, 0.5, 3.0, 5.5, 6.0]),
-            (52usize, vec![0.0f32, 0.5, 5.5, 25.5, 46.5, 51.5, 52.0]),
-        ] {
-            let names: Vec<String> = (1..=folder_n)
-                .map(|i| format!("{i:02}_sample_card.jpg"))
-                .collect();
-            let aspects: Vec<f32> = (0..folder_n)
-                .map(|i| match i % 5 {
-                    0 => 1.6,
-                    1 => 0.75,
-                    2 => 1.77,
-                    3 => 0.5,
-                    _ => 1.33,
-                })
-                .collect();
+    fn dock_center_locked_cyclic_and_non_cyclic_ignore_mouse_hover() {
+        for &loop_folder in &[true, false] {
+            for (folder_n, scrolls) in [
+                (5usize, vec![0.5f32, 2.5, 4.5]),
+                (52usize, vec![0.5f32, 25.5, 51.5]),
+            ] {
+                let names: Vec<String> = (1..=folder_n)
+                    .map(|i| format!("{i:02}_sample_card.jpg"))
+                    .collect();
+                let aspects: Vec<f32> = (0..folder_n)
+                    .map(|i| match i % 5 {
+                        0 => 1.6,
+                        1 => 0.75,
+                        2 => 1.77,
+                        3 => 0.5,
+                        _ => 1.33,
+                    })
+                    .collect();
 
-            for &w in &[640.0f32, 960.0f32, 1280.0f32] {
-                for &pl_open in &[false, true] {
+                for &w in &[640.0f32, 960.0f32, 1280.0f32] {
                     for &scroll in &scrolls {
-                        for &mag in &[0.0f32, 1.0f32] {
-                            let hover_u = scroll.clamp(0.5, folder_n as f32 - 0.5);
-                            let data = OscViewData {
-                                vis_rect: [0.0, 0.0, w, 600.0],
-                                dpi_scale: 1.0,
-                                lang: UiLang::ZhCn,
-                                ui_theme: UiTheme::LightCard,
-                                glass_optics: GlassOptics::default(),
-                                backdrop_is_light: false,
-                                card_is_dark: true,
-                                accent_rgb: [0.92, 0.27, 0.49],
-                                accent_fg_dark: false,
-                                has_image: true,
-                                top_alpha: 1.0,
-                                top_slide: 1.0,
-                                bot_alpha: 1.0,
-                                bot_slide: 1.0,
-                                welcome_enter: 1.0,
-                                playlist_visible: pl_open,
-                                playlist_anim: if pl_open { 1.0 } else { 0.0 },
-                                osd_anim: 0.0,
-                                is_fullscreen: false,
-                                always_on_top: false,
-                                show_osd: false,
-                                is_animated: false,
-                                anim_playing: true,
-                                filename: &names[0],
-                                format_badge: "JPEG",
-                                img_w: w as u32,
-                                img_h: 600,
-                                zoom: 1.0,
-                                library_id: 1,
-                                item_index: (hover_u.floor() as usize).min(folder_n - 1),
-                                item_count: folder_n,
-                                frame_index: 0,
-                                frame_count: 1,
-                                hover_hit: OscHit::ThumbDockItem(0),
-                                pressed_hit: OscHit::None,
-                                hit_springs: &[],
-                                hover_x: w * 0.5,
-                                playlist_names: &names,
-                                thumb_aspects: &aspects,
-                                playlist_scroll_pos: 0.0,
-                                dock_scroll_pos: scroll,
-                                dock_mag_amt: mag,
-                                dock_hover_u: hover_u,
-                            };
+                        let active_idx = (scroll.floor() as usize).min(folder_n - 1);
+                        let make_data = |hx: f32, hit: OscHit| OscViewData {
+                            vis_rect: [0.0, 0.0, w, 600.0],
+                            dpi_scale: 1.0,
+                            lang: UiLang::ZhCn,
+                            ui_theme: UiTheme::LightCard,
+                            glass_optics: GlassOptics::default(),
+                            backdrop_is_light: false,
+                            card_is_dark: true,
+                            accent_rgb: [0.92, 0.27, 0.49],
+                            accent_fg_dark: false,
+                            has_image: true,
+                            top_alpha: 1.0,
+                            top_slide: 1.0,
+                            bot_alpha: 1.0,
+                            bot_slide: 1.0,
+                            welcome_enter: 1.0,
+                            playlist_visible: false,
+                            playlist_anim: 0.0,
+                            osd_anim: 0.0,
+                            is_fullscreen: false,
+                            always_on_top: false,
+                            show_osd: false,
+                            is_animated: false,
+                            anim_playing: true,
+                            filename: &names[active_idx],
+                            format_badge: "JPEG",
+                            img_w: w as u32,
+                            img_h: 600,
+                            zoom: 1.0,
+                            library_id: 1,
+                            item_index: active_idx,
+                            item_count: folder_n,
+                            frame_index: 0,
+                            frame_count: 1,
+                            hover_hit: hit,
+                            pressed_hit: OscHit::None,
+                            hit_springs: &[],
+                            hover_x: hx,
+                            playlist_names: &names,
+                            thumb_aspects: &aspects,
+                            playlist_scroll_pos: 0.0,
+                            dock_scroll_pos: scroll,
+                            dock_wrap_shake_px: 0.0,
+                            loop_folder,
+                        };
 
-                            let lay = OscLayout::compute(&data);
-                            let td = lay.thumb_dock.as_ref().expect("thumb_dock must exist");
-                            assert!(!td.items.is_empty());
+                        let lay_a = OscLayout::compute(&make_data(w * 0.15, OscHit::ThumbDockItem(0)));
+                        let lay_b = OscLayout::compute(&make_data(w * 0.85, OscHit::ThumbDockItem(folder_n - 1)));
+                        let td = lay_a.thumb_dock.as_ref().expect("thumb_dock must exist");
+                        let td_b = lay_b.thumb_dock.as_ref().expect("thumb_dock must exist");
 
-                            // 1. EVERY visible card sits strictly inside inner_clip with exact uncropped aspect ratio!
-                            for it in &td.items {
-                                assert!(
-                                    it.card.l >= td.inner_clip.l - 0.5
-                                        && it.card.r <= td.inner_clip.r + 0.5,
-                                    "n={folder_n} w={w} pl={pl_open} scroll={scroll} mag={mag}: item {} card {:?} outside clip {:?}",
-                                    it.idx,
-                                    it.card,
-                                    td.inner_clip
-                                );
-                                let expected_ar = {
-                                    let (dw_i, dh_i, _) = dock_item_base_dims(aspects[it.idx], 42.0, 1.0, 7.0);
-                                    dw_i / dh_i
-                                };
-                                let actual_ar = it.card.w() / it.card.h().max(1e-4);
-                                assert!(
-                                    (actual_ar - expected_ar).abs() / expected_ar < 0.04,
-                                    "n={folder_n} w={w} scroll={scroll} mag={mag}: item {} aspect warped {actual_ar} vs {expected_ar}",
-                                    it.idx
-                                );
+                        // 1. Hovering anywhere across the Dock MUST NOT alter any card's size or position!
+                        assert_eq!(td.items.len(), td_b.items.len());
+                        for (a, b) in td.items.iter().zip(td_b.items.iter()) {
+                            assert_eq!(a.idx, b.idx);
+                            assert!((a.scale - b.scale).abs() < 1e-6);
+                            assert!((a.card.l - b.card.l).abs() < 1e-4 && (a.card.r - b.card.r).abs() < 1e-4);
+                        }
+
+                        // 2. Zero duplicate indices on screen even in small cyclic folders!
+                        let mut seen = std::collections::HashSet::new();
+                        for it in &td.items {
+                            assert!(seen.insert(it.idx), "duplicate item {} in Dock (n={folder_n}, loop={loop_folder})", it.idx);
+                            assert!(
+                                it.card.l >= td.inner_clip.l - 0.5 && it.card.r <= td.inner_clip.r + 0.5,
+                                "item {} outside clip {:?}", it.idx, td.inner_clip
+                            );
+                        }
+
+                        // 3. Active item sits dead-center at td.cx and is strictly the largest thumbnail!
+                        let active = td.items.iter().find(|it| it.idx == active_idx).expect("active must be visible");
+                        let active_cx = (active.card.l + active.card.r) * 0.5;
+                        assert!((active_cx - td.cx).abs() < 0.75, "active center {active_cx} != dock_cx {}", td.cx);
+                        assert!((active.alpha - 1.0).abs() < 1e-3);
+                        for it in &td.items {
+                            if it.idx != active_idx {
+                                assert!(active.scale > it.scale + 0.05, "active scale {} must exceed neighbor {}", active.scale, it.scale);
                             }
+                        }
 
-                            // 2. First item at start scroll must be 100% present & full alpha (unclipped)
-                            if scroll <= 0.5 {
-                                let first = td
-                                    .items
-                                    .iter()
-                                    .find(|it| it.idx == 0)
-                                    .expect("first item #0 must be visible at start");
-                                assert!(
-                                    (first.alpha - 1.0).abs() < 1e-3,
-                                    "n={folder_n} w={w} pl={pl_open} mag={mag}: first item alpha {} != 1.0 (card {:?}, clip {:?})",
-                                    first.alpha,
-                                    first.card,
-                                    td.inner_clip
-                                );
-                            }
-
-                            // 3. Last item at end scroll must be 100% present & full alpha (unclipped)
-                            if scroll >= folder_n as f32 - 0.5 {
-                                let last = td
-                                    .items
-                                    .iter()
-                                    .find(|it| it.idx == folder_n - 1)
-                                    .expect("last item must be visible at end");
-                                assert!(
-                                    (last.alpha - 1.0).abs() < 1e-3,
-                                    "n={folder_n} w={w} pl={pl_open} mag={mag}: last item alpha {} != 1.0 (card {:?}, clip {:?})",
-                                    last.alpha,
-                                    last.card,
-                                    td.inner_clip
-                                );
-                            }
+                        // 4. Loop mode invariants:
+                        //    - loop_folder = true: at #0, #N-1 wraps to the LEFT of center!
+                        //    - loop_folder = false: at #0, LEFT half is empty (no item left of #0); at #N-1, RIGHT half is empty!
+                        if loop_folder && active_idx == 0 {
+                            let prev = td.items.iter().find(|it| it.idx == folder_n - 1).expect("cyclic wrap must show #N-1 left of #0");
+                            assert!(prev.card.r <= active.card.l + 0.5);
+                        }
+                        if !loop_folder && active_idx == 0 {
+                            assert!(td.items.iter().all(|it| it.idx == 0 || it.card.l >= active.card.r - 0.5));
+                        }
+                        if !loop_folder && active_idx == folder_n - 1 {
+                            assert!(td.items.iter().all(|it| it.idx == folder_n - 1 || it.card.r <= active.card.l + 0.5));
                         }
                     }
                 }

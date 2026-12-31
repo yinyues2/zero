@@ -96,11 +96,12 @@ impl ThumbPool {
                     for d in 0..=radius {
                         let cands = if d == 0 {
                             [Some(focus), None]
+                        } else if d < total {
+                            let fwd = (focus + d) % total;
+                            let bwd = (focus + total - d) % total;
+                            [Some(fwd), if bwd != fwd { Some(bwd) } else { None }]
                         } else {
-                            [
-                                focus.checked_add(d).filter(|&i| i < total),
-                                focus.checked_sub(d),
-                            ]
+                            [None, None]
                         };
                         for cand in cands.into_iter().flatten() {
                             if !map.contains_key(&cand) && !infl.contains(&cand) {
@@ -147,10 +148,10 @@ impl ThumbPool {
                     let focus = focus_w.load(Ordering::Relaxed);
                     if let Ok(mut map) = thumbs_w.lock() {
                         if map.len() >= THUMB_RAM_CAPACITY && !map.contains_key(&idx) {
-                            if let Some(&evict_k) = map
-                                .keys()
-                                .max_by_key(|&&k| k.abs_diff(focus))
-                            {
+                            if let Some(&evict_k) = map.keys().max_by_key(|&&k| {
+                                let lin = k.abs_diff(focus);
+                                lin.min(total.saturating_sub(lin))
+                            }) {
                                 map.remove(&evict_k);
                             }
                         }

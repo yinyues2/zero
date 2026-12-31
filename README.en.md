@@ -4,7 +4,7 @@
 
 **Ultra-Fast Native Borderless Image Viewer for Windows 11**
 
-[![Release](https://img.shields.io/badge/Release-v1.2.2-eb457d?style=flat-square)](https://github.com/yinyues2/zero/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v1.2.3-eb457d?style=flat-square)](https://github.com/yinyues2/zero/releases/latest)
 [![Platform](https://img.shields.io/badge/Windows%2011-x64-0078d4?style=flat-square&logo=windows11&logoColor=white)](https://github.com/yinyues2/zero/releases/latest)
 [![Built with Rust](https://img.shields.io/badge/Rust-Direct3D%2011%20%2B%20DComp-dea584?style=flat-square&logo=rust&logoColor=white)](./Cargo.toml)
 [![Formats](https://img.shields.io/badge/Formats-55%2B%20Native%20%2B%20Shell%20Thumbs-16a34a?style=flat-square)](#supported-formats-55-formats--explorer-thumbnails)
@@ -13,13 +13,13 @@
 
 [简体中文](./README.md) · **English**
 
-[⬇️ Download v1.2.2 Portable](https://github.com/yinyues2/zero/releases/latest) · [✨ Screenshots](#screenshots) · [🌐 Languages](#7-languages-with-os-auto-detection) · [⌨️ Controls](#default-mouse--keyboard-controls) · [🛠️ Build from Source](#build-from-source)
+[⬇️ Download v1.2.3 Portable](https://github.com/yinyues2/zero/releases/latest) · [✨ Screenshots](#screenshots) · [🌐 Languages](#7-languages-with-os-auto-detection) · [⌨️ Controls](#default-mouse--keyboard-controls) · [🛠️ Build from Source](#build-from-source)
 
 <br/>
 
-<img src="./docs/screenshots/viewer_dock_hud_en.jpg" alt="Zero borderless image viewer with uncropped macOS-style thumbnail Dock, F6 file list, and Tab HUD" width="100%" />
+<img src="./docs/screenshots/viewer_dock_hud_en.jpg" alt="Zero borderless image viewer with center-locked uncropped thumbnail strip, F6 file list, and Tab HUD" width="100%" />
 
-<sub>Real Windows 11 capture: 100% pixel-exact borderless view · Uncropped macOS-style thumbnail Dock with wheel-to-switch · Non-overlapping F6 File List · Tab EXIF/metadata HUD</sub>
+<sub>Real Windows 11 capture: 100% pixel-exact borderless view · Center-locked uncropped thumbnail strip (centered focus spotlight, fixed center dot, infinite loop with subtle wrap nudge) · Non-overlapping F6 File List · Tab EXIF/metadata HUD</sub>
 
 </div>
 
@@ -36,7 +36,7 @@ Zero is engineered from scratch in **Rust + DirectComposition + Direct3D 11 + Di
 | **Zero File Lock** | Reads files in milliseconds with `FILE_SHARE_READ \| WRITE \| DELETE` and closes OS handles immediately — **delete, rename, or move images and parent folders while viewing** |
 | **Flicker-Free & Silent VSync** | Persistent DirectComposition transparent stage + dual-locked `DwmFlush()` & Win11 high-res physical VBlank pacing (`60–540 Hz`), eliminating zoom flicker, taskbar flash, and GPU coil whine |
 | **Pixel-Exact Pipeline** | Bit-exact `1:1` path, branchless Horner Mitchell-Netravali 4×4 HLSL resampling, live background SVG re-rasterization at any zoom, automatic `>8192px` GPU tiling, ICC color management, and full EXIF orientation |
-| **Portable & Private** | Single portable binary, zero network telemetry, zero registry writes by default; optional `HKCU`-only shell integration cleans up with zero residue when disabled |
+| **Portable & Seamless Updates** | Single portable binary, zero telemetry, zero default registry writes; built-in `F5 → About` one-click updater via native `WinHTTP` never overwrites `zero.toml` and losslessly migrates older configs |
 
 ---
 
@@ -144,13 +144,23 @@ On first launch, Zero automatically detects your Windows UI language (`GetUserDe
 
 ## Highlights
 
-- **Borderless macOS-Style Uncropped Thumbnail Dock**: Hover the bottom edge to reveal the compact control capsule with an uncropped, borderless thumbnail Dock right above it. Features smooth cosine-bell magnification, **scroll-wheel / trackpad photo switching right over the Dock** backed by a latest-wins async decoder, zero edge slicing, and automatic split layout alongside the `F6` File List and `Tab` HUD.
-- **Auto-Fill Fullscreen Cover & Image-Anchored Menus**: Entering fullscreen automatically fills BOTH monitor width and height edge-to-edge (zero black bars) for effortless wallpaper presentation, while top/bottom bars, Dock, and file list track the actual visible image rectangle whenever you zoom out.
-- **Bulletproof Always-on-Top**: Pinning (`Ctrl+T`) lets Zero float smoothly over the Windows 11 taskbar without taskbar flicker, never leaks `WS_EX_TOPMOST` to other apps or modal dialogs, and self-recovers cleanly after Windows "Show Desktop" (`Win+D` / bottom-right corner).
-- **Interactive Set as Wallpaper**: Right-click any image → **Set as Wallpaper...** for aspect-locked pan/resize framing with Lanczos3 lossless PNG export and per-monitor / all-monitor `IDesktopWallpaper` application.
-- **Stable Window Size on Image Switch**: Switching photos or rotating keeps your window geometry and overlay positions steady for rapid clicking (press `0` to refit, or toggle in `F5 → Browse`).
-- **Context-Aware Corners & Edge Snapping**: `10px` antialiased rounded corners on the welcome card, sharp `0px` corners when viewing images; `8px` magnetic screen-edge snapping while dragging (hold `Shift` to bypass); unrestricted top-edge zooming for ultra-long strips (e.g. `960×9600`).
-- **Single-Window Embedded Settings & Portable Config Migration**: Clean `860×620` 5-tab settings panel with one-click `zero.toml` Export/Import (plus CLI `--export-config` / `--import-config`).
+- **Center-Locked Uncropped Thumbnail Strip (Infinite Loop + Subtle Wrap Nudge)**:
+  - Hover the bottom edge to reveal the compact control capsule with a borderless, uncropped thumbnail strip directly above it.
+  - **Calm Hover, Smooth Center Glide**: The active photo is always locked dead-center as the largest thumbnail with the indicator dot anchored beneath it. Hovering across thumbnails never wobbles or changes sizes; clicking any thumbnail or scrolling the mouse wheel smoothly glides the target photo into center at native monitor Hz.
+  - **Seamless Loop Mode**: Enabled by default (toggle in Context Menu → Browse or `F5 → Browse`). When enabled, the strip wraps seamlessly with zero duplicate clones on small folders and gives a subtle damped micro-shake when crossing the `#last ↔ #first` boundary; when disabled, the first and last photos remain centered with a clean empty outer half.
+- **Smart Menu Re-Adaptation on Dismiss & Re-Trigger**:
+  - While your cursor stays over the controls/thumbnail strip (or while the `F6` File List is open), switching between different image aspect ratios keeps the overlay geometry rock-steady for rapid clicking.
+  - The moment you move away and menus hide, re-triggering them re-measures strictly from the **current photo's actual bounds**, automatically selecting the right 4-tier responsive layout (or shrinking down to a micro close pill on narrow/tiny images) so menus never float in empty air.
+- **Auto-Fill Fullscreen Cover, Minimal Frameless Wallpaper Crop & Bulletproof Always-on-Top**:
+  - Fullscreen defaults to edge-to-edge Cover fill with image-anchored menus; right-click **Set as Wallpaper...** opens a zero-backdrop crop overlay right on the live photo (`Screen`, `16:9`, `16:10`, `21:9`, `4:3`, `9:16`); Always-on-Top (`Ctrl+T`) covers the taskbar without flicker, never leaks topmost to other apps, and self-recovers after Windows "Show Desktop".
+- **Magnetic Snapping for Both Window Drag & Border/Corner Resize**:
+  - Dragging the window OR dragging any of the 4 edges / 4 corners to resize magnetically snaps flush to monitor and taskbar boundaries (hold `Shift` to bypass). `10px` antialiased corners on the welcome card, sharp `0px` corners when viewing images; unrestricted top-edge zooming for ultra-long strips (e.g. `960×9600`).
+- **One-Click Auto-Update & Lossless Config Compatibility**:
+  - `F5 → About` includes direct **GitHub** repo access and an asynchronous native `WinHTTP` **Check Updates / Update Now** flow (opt-in — checks first, lets you choose whether to update, verifies and swaps silently, and relaunches). Existing `zero.toml` files are **never overwritten**, and a key-by-key tolerant parser seamlessly migrates older or partial configs across versions.
+
+<p align="center">
+  <img src="./docs/screenshots/settings_about_en.png" alt="F5 About tab with GitHub link and built-in one-click updater" width="76%" />
+</p>
 
 ---
 
@@ -168,8 +178,8 @@ On first launch, Zero automatically detects your Windows UI language (`GetUserDe
 
 ## Quick Start
 
-1. Download `Zero-v1.2.2-win11-x64.zip` from [GitHub Releases](https://github.com/yinyues2/zero/releases/latest) (portable, no installer, no background service).
-2. Extract anywhere and launch `Zero.exe`, or drag & drop any image, folder, or `.cbz`/`.zip` archive onto the window.
+1. Download `Zero-v1.2.3-win11-x64.zip` from [GitHub Releases](https://github.com/yinyues2/zero/releases/latest) (portable, no installer, no background service).
+2. Extract anywhere and launch `Zero.exe`, or drag & drop any image, folder, or `.cbz`/`.zip` archive onto the window. Future updates can be installed in one click via **`F5 → About → Check Updates`** while preserving your `zero.toml`.
 3. Press `F5 → System` to toggle **"Open with Zero"** in Explorer's context menu, Windows Default App registration, or missing-format Explorer thumbnails (`HKCU`-only, no admin required, cleanly removed when turned off).
 
 ---
@@ -180,10 +190,10 @@ Every mouse button and hotkey is customizable via dropdowns in **`F5 → Control
 
 | Input | Default Action |
 | :--- | :--- |
-| **Wheel Up / Down** | On image: whole-window zoom in / out with centered `%` HUD; hovering over Dock: switch previous / next photo |
+| **Wheel Up / Down** | On image: whole-window zoom in / out with centered `%` HUD; over thumbnail strip: smooth center-locked previous / next photo switch |
 | **Middle Click** | Exit immediately and release all resources |
 | **Side Button Up / Down** | Next / Previous image (swappable in Settings) |
-| **Left Hold + Drag** | Smooth borderless window drag (`8px` snap, `Shift` bypass) or pan when zoomed past screen |
+| **Left Hold + Drag** | Borderless window drag & edge/corner resize (magnetic 4-edge snapping, hold `Shift` to bypass), or pan when zoomed past screen |
 | **Left Click** | Dismiss open overlay / file list; otherwise unassigned (customizable) |
 | **Left Double-Click** | Toggle Fullscreen (auto-fill cover, image-anchored menus) |
 | **Right Click** | Context Menu (incl. Set as Wallpaper, Always on Top, Copy, View, Settings; rebindable) |

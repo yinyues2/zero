@@ -10,6 +10,7 @@ mod popup_menu;
 mod prefs_window;
 mod renderer;
 mod typography;
+mod updater;
 mod wallpaper;
 mod window;
 
@@ -30,6 +31,9 @@ fn main() {
     let mut import_cfg_path: Option<PathBuf> = None;
     let mut reg_ctx: Option<bool> = None;
     let mut reg_thumbs: Option<bool> = None;
+    let mut apply_update: Option<(u32, PathBuf)> = None;
+    let mut reopen_arg: Option<PathBuf> = None;
+    let mut cleanup_dir_arg: Option<PathBuf> = None;
     let mut file_arg: Option<PathBuf> = None;
 
     let mut it = raw_args.drain(..).peekable();
@@ -37,6 +41,22 @@ fn main() {
         match arg.as_str() {
             "--no-activate" => no_activate = true,
             "--self-test-gpu" => self_test_gpu = true,
+            "--apply-update" => {
+                if let (Some(pid_s), Some(dir_s)) = (it.next(), it.next()) {
+                    let pid = pid_s.parse::<u32>().unwrap_or(0);
+                    apply_update = Some((pid, PathBuf::from(dir_s)));
+                }
+            }
+            "--reopen" => {
+                if let Some(p_str) = it.next() {
+                    reopen_arg = Some(PathBuf::from(p_str));
+                }
+            }
+            "--cleanup-dir" => {
+                if let Some(p_str) = it.next() {
+                    cleanup_dir_arg = Some(PathBuf::from(p_str));
+                }
+            }
             "--self-test-prefs" => {
                 let parsed = it.peek().and_then(|s| s.parse::<u32>().ok());
                 if parsed.is_some() {
@@ -88,6 +108,16 @@ fn main() {
 
     // 2. IMMEDIATELY detach working directory so Explorer NEVER reports "folder in use"
     detach_working_directory();
+
+    if let Some((parent_pid, target_dir)) = apply_update {
+        let code = updater::run_apply_update_cli(parent_pid, &target_dir, reopen_arg.as_deref());
+        std::process::exit(code);
+    }
+
+    // Clean up any leftover Zero.exe.old or finished temp update staging directory
+    let startup_exe_dir = integration::get_current_exe_dir();
+    updater::cleanup_update_leftovers(&startup_exe_dir, cleanup_dir_arg.as_deref());
+
     // Self-heal any stale mojibake Windows Shell MuiCache entry for Zero.exe
     integration::heal_shell_mui_cache_for_current_exe();
 

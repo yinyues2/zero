@@ -458,13 +458,110 @@ impl ZeroConfig {
         if !path.exists() {
             return Self::default();
         }
-        match read_bytes_unlocked(&path)
-            .ok()
-            .and_then(|b| String::from_utf8(b).ok())
-            .and_then(|s| toml::from_str::<ZeroConfig>(s.trim_start_matches('\u{feff}')).ok())
+        let Ok(bytes) = read_bytes_unlocked(&path) else {
+            return Self::default();
+        };
+        let Ok(raw) = String::from_utf8(bytes) else {
+            return Self::default();
+        };
+        let text = raw.trim_start_matches('\u{feff}');
+        Self::parse_compatible(text, exe_dir).unwrap_or_default()
+    }
+
+    /// Parse a `zero.toml` string with lossless backward & forward compatibility:
+    /// - Missing newer fields automatically receive current defaults.
+    /// - Unknown / removed legacy sections or fields are ignored safely.
+    /// - If any single field in an older or hand-edited config has an unrecognized value,
+    ///   ONLY that invalid field falls back to default while all other user settings stay intact!
+    pub fn parse_compatible(text: &str, _exe_dir: &Path) -> Result<Self, String> {
+        let mut cfg = match toml::from_str::<ZeroConfig>(text) {
+            Ok(c) => c,
+            Err(direct_err) => {
+                let root: toml::Value = toml::from_str(text)
+                    .map_err(|e| format!("配置文件格式解析失败：{e}"))?;
+                let Some(root_tbl) = root.as_table() else {
+                    return Err(format!("配置文件格式解析失败：{direct_err}"));
+                };
+                let mut merged = ZeroConfig::default();
+
+                // Merge `[general]` key-by-key so one obsolete/invalid field never resets the rest
+                if let Some(gen_tbl) = root_tbl.get("general").and_then(|v| v.as_table()) {
+                    if let Ok(mut def_gen) = toml::Value::try_from(&merged.general) {
+                        if let Some(def_tbl) = def_gen.as_table_mut() {
+                            for (k, v) in gen_tbl {
+                                let mut probe = toml::map::Map::new();
+                                probe.insert(k.clone(), v.clone());
+                                if toml::Value::Table(probe).try_into::<GeneralConfig>().is_ok() {
+                                    def_tbl.insert(k.clone(), v.clone());
+                                }
+                            }
+                            if let Ok(g) = def_gen.try_into::<GeneralConfig>() {
+                                merged.general = g;
+                            }
+                        }
+                    }
+                }
+
+                // Merge `[mouse]` key-by-key
+                if let Some(mouse_tbl) = root_tbl.get("mouse").and_then(|v| v.as_table()) {
+                    if let Ok(mut def_m) = toml::Value::try_from(&merged.mouse) {
+                        if let Some(def_tbl) = def_m.as_table_mut() {
+                            for (k, v) in mouse_tbl {
+                                let mut probe = toml::map::Map::new();
+                                probe.insert(k.clone(), v.clone());
+                                if toml::Value::Table(probe).try_into::<MouseConfig>().is_ok() {
+                                    def_tbl.insert(k.clone(), v.clone());
+                                }
+                            }
+                            if let Ok(m) = def_m.try_into::<MouseConfig>() {
+                                merged.mouse = m;
+                            }
+                        }
+                    }
+                }
+
+                // Merge `[keyboard]` entry-by-entry (if present in file, keep every valid binding)
+                if let Some(kb_tbl) = root_tbl.get("keyboard").and_then(|v| v.as_table()) {
+                    let mut parsed_kb = BTreeMap::new();
+                    for (k, v) in kb_tbl {
+                        if let Ok(act) = v.clone().try_into::<Action>() {
+                            parsed_kb.insert(k.clone(), act);
+                        }
+                    }
+                    merged.keyboard = parsed_kb;
+                }
+
+                merged
+            }
+        };
+        cfg.sanitize_bounds();
+        Ok(cfg)
+    }
+
+    /// Defensively clamp numeric ranges & preset IDs for cross-version / hand-edited configs.
+    pub fn sanitize_bounds(&mut self) {
+        self.general.window_opacity = self.general.window_opacity.clamp(30, 100);
+        self.general.zoom_step = if self.general.zoom_step.is_finite() {
+            self.general.zoom_step.clamp(1.05, 1.50)
+        } else {
+            1.15
+        };
+        self.general.card_bg_preset = self
+            .general
+            .card_bg_preset
+            .min(CARD_BG_PRESETS.len().saturating_sub(1) as u8);
+        self.general.glass_refraction = self.general.glass_refraction.min(100);
+        self.general.glass_dispersion = self.general.glass_dispersion.min(100);
+        self.general.glass_frost = self.general.glass_frost.min(100);
+        self.general.glass_tint = self.general.glass_tint.min(100);
+        if !DYNAMIC_WALLPAPERS
+            .iter()
+            .any(|(slug, _, _)| slug.eq_ignore_ascii_case(self.general.dynamic_wallpaper.trim()))
         {
-            Some(cfg) => cfg,
-            None => Self::default(),
+            self.general.dynamic_wallpaper = "warp_default".to_string();
+        }
+        if parse_hex_color(&self.general.accent_hex).is_none() {
+            self.general.accent_hex = "#EB457D".to_string();
         }
     }
 
@@ -510,40 +607,14 @@ impl ZeroConfig {
     }
 
     /// Import full global configuration from an external `.toml` file with zero file locking,
-    /// numeric safety clamping, and cross-device path fallback.
+    /// cross-version backward/forward compatibility, numeric safety clamping, and cross-device path fallback.
     pub fn import_from_file(src: &Path, exe_dir: &Path) -> Result<(Self, String), String> {
         let bytes = read_bytes_unlocked(src)
             .map_err(|e| format!("读取配置文件失败：{e}"))?;
         let raw = String::from_utf8(bytes)
             .map_err(|_| "配置文件不是有效的 UTF-8 文本".to_string())?;
         let text = raw.trim_start_matches('\u{feff}');
-        let mut cfg: ZeroConfig = toml::from_str(text)
-            .map_err(|e| format!("配置文件格式解析失败：{e}"))?;
-
-        // Clamp numeric & preset bounds defensively for cross-version / hand-edited files
-        cfg.general.window_opacity = cfg.general.window_opacity.clamp(30, 100);
-        cfg.general.zoom_step = if cfg.general.zoom_step.is_finite() {
-            cfg.general.zoom_step.clamp(1.05, 1.50)
-        } else {
-            1.15
-        };
-        cfg.general.card_bg_preset = cfg
-            .general
-            .card_bg_preset
-            .min(CARD_BG_PRESETS.len().saturating_sub(1) as u8);
-        cfg.general.glass_refraction = cfg.general.glass_refraction.min(100);
-        cfg.general.glass_dispersion = cfg.general.glass_dispersion.min(100);
-        cfg.general.glass_frost = cfg.general.glass_frost.min(100);
-        cfg.general.glass_tint = cfg.general.glass_tint.min(100);
-        if !DYNAMIC_WALLPAPERS
-            .iter()
-            .any(|(slug, _, _)| slug.eq_ignore_ascii_case(cfg.general.dynamic_wallpaper.trim()))
-        {
-            cfg.general.dynamic_wallpaper = "warp_default".to_string();
-        }
-        if parse_hex_color(&cfg.general.accent_hex).is_none() {
-            cfg.general.accent_hex = "#EB457D".to_string();
-        }
+        let mut cfg = Self::parse_compatible(text, exe_dir)?;
 
         let mut notes: Vec<&'static str> = Vec::new();
         let wp = cfg.general.wallpaper_path.trim().to_string();
@@ -718,6 +789,238 @@ pub fn snap_window_rect(mut rc: WinRect, work: WinRect, mon: WinRect, snap_px: i
     }
 
     rc
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResizeSnapEdge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+fn nearest_snap_target(val: f64, targets: &[f64], snap_px: f64) -> Option<(f64, f64)> {
+    let mut best: Option<(f64, f64)> = None;
+    for &t in targets {
+        let d = (val - t).abs();
+        if d <= snap_px && best.map(|(_, bd)| d < bd).unwrap_or(true) {
+            best = Some((t, d));
+        }
+    }
+    best
+}
+
+/// Magnetic screen-edge snapping when dragging window borders or corners to resize.
+/// Supports both aspect-locked image windows (`aspect_ratio = Some(iw / ih)`) and free-aspect windows
+/// (`aspect_ratio = None`). Pass `snap_px <= 0.0` when `Shift` is held to temporarily bypass snapping.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_snapped_resize_rect(
+    start: [f64; 4],
+    edge: ResizeSnapEdge,
+    dx: f64,
+    dy: f64,
+    work: WinRect,
+    mon: WinRect,
+    snap_px: f64,
+    aspect_ratio: Option<f64>,
+    min_w: f64,
+    min_h: f64,
+    max_w: f64,
+    max_h: f64,
+) -> [f64; 4] {
+    let [sl, st, sr, sb] = start;
+    let work_l = work.left as f64;
+    let work_t = work.top as f64;
+    let work_r = work.right as f64;
+    let work_b = work.bottom as f64;
+    let mon_l = mon.left as f64;
+    let mon_t = mon.top as f64;
+    let mon_r = mon.right as f64;
+    let mon_b = mon.bottom as f64;
+    let snap = snap_px.max(0.0);
+
+    let left_targets = [work_l, mon_l];
+    let right_targets = [work_r, mon_r];
+    let top_targets = [work_t, mon_t];
+    let bottom_targets = [work_b, mon_b];
+
+    let has_l = matches!(
+        edge,
+        ResizeSnapEdge::Left | ResizeSnapEdge::TopLeft | ResizeSnapEdge::BottomLeft
+    );
+    let has_r = matches!(
+        edge,
+        ResizeSnapEdge::Right | ResizeSnapEdge::TopRight | ResizeSnapEdge::BottomRight
+    );
+    let has_t = matches!(
+        edge,
+        ResizeSnapEdge::Top | ResizeSnapEdge::TopLeft | ResizeSnapEdge::TopRight
+    );
+    let has_b = matches!(
+        edge,
+        ResizeSnapEdge::Bottom | ResizeSnapEdge::BottomLeft | ResizeSnapEdge::BottomRight
+    );
+
+    let mut nl = if has_l { (sl + dx).min(sr - min_w) } else { sl };
+    let mut nr = if has_r { (sr + dx).max(sl + min_w) } else { sr };
+    let mut nt = if has_t { (st + dy).min(sb - min_h) } else { st };
+    let mut nb = if has_b { (sb + dy).max(st + min_h) } else { sb };
+
+    let Some(ratio) = aspect_ratio.filter(|r| r.is_finite() && *r > 1e-4) else {
+        if snap > 0.0 {
+            if has_l {
+                if let Some((t, _)) = nearest_snap_target(nl, &left_targets, snap) {
+                    if sr - t >= min_w && sr - t <= max_w {
+                        nl = t;
+                    }
+                }
+            } else if has_r {
+                if let Some((t, _)) = nearest_snap_target(nr, &right_targets, snap) {
+                    if t - sl >= min_w && t - sl <= max_w {
+                        nr = t;
+                    }
+                }
+            }
+            if has_t {
+                if let Some((t, _)) = nearest_snap_target(nt, &top_targets, snap) {
+                    if sb - t >= min_h && sb - t <= max_h {
+                        nt = t;
+                    }
+                }
+            } else if has_b {
+                if let Some((t, _)) = nearest_snap_target(nb, &bottom_targets, snap) {
+                    if t - st >= min_h && t - st <= max_h {
+                        nb = t;
+                    }
+                }
+            }
+        }
+        if has_l {
+            nl = nl.clamp(sr - max_w, sr - min_w);
+        } else if has_r {
+            nr = nr.clamp(sl + min_w, sl + max_w);
+        }
+        if has_t {
+            nt = nt.clamp(sb - max_h, sb - min_h);
+        } else if has_b {
+            nb = nb.clamp(st + min_h, st + max_h);
+        }
+        return [nl, nt, nr, nb];
+    };
+
+    let eff_min_w = min_w.max(min_h * ratio);
+    let eff_max_w = max_w.min(max_h * ratio).max(eff_min_w);
+
+    let place_for_w = |w_raw: f64| -> [f64; 4] {
+        let fw = w_raw.clamp(eff_min_w, eff_max_w);
+        let fh = fw / ratio;
+        let fl = if has_l {
+            sr - fw
+        } else if has_r {
+            sl
+        } else {
+            (sl + sr) * 0.5 - fw * 0.5
+        };
+        let ft = if has_t {
+            sb - fh
+        } else if has_b {
+            st
+        } else {
+            (st + sb) * 0.5 - fh * 0.5
+        };
+        [fl, ft, fl + fw, ft + fh]
+    };
+
+    let raw_w = match edge {
+        ResizeSnapEdge::Left | ResizeSnapEdge::Right => nr - nl,
+        ResizeSnapEdge::Top | ResizeSnapEdge::Bottom => (nb - nt) * ratio,
+        _ => {
+            let rw = (nr - nl).max(min_w);
+            let rh = (nb - nt).max(min_h);
+            let proj_h = (rw * ratio + rh) / (ratio * ratio + 1.0);
+            proj_h * ratio
+        }
+    };
+
+    let mut rect = place_for_w(raw_w);
+    if snap > 0.0 {
+        let mut best_snap: Option<(f64, f64)> = None;
+        let consider = |best: &mut Option<(f64, f64)>, cand_w: f64, dist: f64| {
+            if cand_w >= eff_min_w - 0.5 && cand_w <= eff_max_w + 0.5 {
+                if best.map(|(_, bd)| dist < bd - 1e-4).unwrap_or(true) {
+                    *best = Some((cand_w, dist));
+                }
+            }
+        };
+
+        if has_l {
+            if let Some((t, d)) = nearest_snap_target(rect[0], &left_targets, snap) {
+                consider(&mut best_snap, sr - t, d);
+            }
+        }
+        if has_r {
+            if let Some((t, d)) = nearest_snap_target(rect[2], &right_targets, snap) {
+                consider(&mut best_snap, t - sl, d);
+            }
+        }
+        if has_t {
+            if let Some((t, d)) = nearest_snap_target(rect[1], &top_targets, snap) {
+                consider(&mut best_snap, (sb - t) * ratio, d);
+            }
+        }
+        if has_b {
+            if let Some((t, d)) = nearest_snap_target(rect[3], &bottom_targets, snap) {
+                consider(&mut best_snap, (t - st) * ratio, d);
+            }
+        }
+
+        // Only snap passive perpendicular edges if no actively dragged edge snapped!
+        if best_snap.is_none() {
+            if !has_t && !has_b {
+                let cy = (st + sb) * 0.5;
+                if st > work_t + 0.5 {
+                    if let Some((t, d)) = nearest_snap_target(rect[1], &top_targets, snap) {
+                        if cy > t {
+                            consider(&mut best_snap, 2.0 * (cy - t) * ratio, d);
+                        }
+                    }
+                }
+                if sb < work_b - 0.5 {
+                    if let Some((t, d)) = nearest_snap_target(rect[3], &bottom_targets, snap) {
+                        if t > cy {
+                            consider(&mut best_snap, 2.0 * (t - cy) * ratio, d);
+                        }
+                    }
+                }
+            } else if !has_l && !has_r {
+                let cx = (sl + sr) * 0.5;
+                if sl > work_l + 0.5 {
+                    if let Some((t, d)) = nearest_snap_target(rect[0], &left_targets, snap) {
+                        if cx > t {
+                            consider(&mut best_snap, 2.0 * (cx - t), d);
+                        }
+                    }
+                }
+                if sr < work_r - 0.5 {
+                    if let Some((t, d)) = nearest_snap_target(rect[2], &right_targets, snap) {
+                        if t > cx {
+                            consider(&mut best_snap, 2.0 * (t - cx), d);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some((sw, _)) = best_snap {
+            rect = place_for_w(sw);
+        }
+    }
+
+    rect
 }
 
 /// Decompose a desired screen-space image origin (`desired_img_origin`, where `img_pixel 0` sits
@@ -1010,5 +1313,104 @@ mod tests {
             (img_bot_screen - 1392.0).abs() <= 2.0,
             "bottom pixel should stay near 1392, got {img_bot_screen}"
         );
+    }
+
+    #[test]
+    fn edge_and_corner_resize_snaps_to_all_four_edges_and_respects_shift_bypass() {
+        let work = WinRect { left: 0, top: 0, right: 1920, bottom: 1040 };
+        let mon = WinRect { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let start = [400.0, 200.0, 1200.0, 650.0]; // 800x450 (16:9)
+        let ratio = 16.0 / 9.0;
+
+        // 1. Right edge dragged within 6px of work.right (1920) -> snaps exact to 1920
+        let r_right = compute_snapped_resize_rect(
+            start, ResizeSnapEdge::Right, 714.0, 0.0, work, mon, 10.0, Some(ratio), 120.0, 80.0, 4096.0, 4096.0,
+        );
+        assert!((r_right[2] - 1920.0).abs() < 1e-3, "right edge should snap to 1920, got {:?}", r_right);
+        assert!(((r_right[2] - r_right[0]) / (r_right[3] - r_right[1]) - ratio).abs() < 1e-4);
+
+        // 2. Left edge dragged within 5px of work.left (0) -> snaps exact to 0
+        let r_left = compute_snapped_resize_rect(
+            start, ResizeSnapEdge::Left, -395.0, 0.0, work, mon, 10.0, Some(ratio), 120.0, 80.0, 4096.0, 4096.0,
+        );
+        assert!(r_left[0].abs() < 1e-3, "left edge should snap to 0, got {:?}", r_left);
+
+        // 3. Top edge dragged within 7px of work.top (0) -> snaps exact to 0
+        let r_top = compute_snapped_resize_rect(
+            start, ResizeSnapEdge::Top, 0.0, -193.0, work, mon, 10.0, Some(ratio), 120.0, 80.0, 4096.0, 4096.0,
+        );
+        assert!(r_top[1].abs() < 1e-3, "top edge should snap to 0, got {:?}", r_top);
+
+        // 4. Bottom edge dragged within 6px of taskbar top (work.bottom = 1040) -> snaps exact to 1040
+        let r_bot = compute_snapped_resize_rect(
+            start, ResizeSnapEdge::Bottom, 0.0, 384.0, work, mon, 10.0, Some(ratio), 120.0, 80.0, 4096.0, 4096.0,
+        );
+        assert!((r_bot[3] - 1040.0).abs() < 1e-3, "bottom edge should snap to 1040, got {:?}", r_bot);
+
+        // 5. BottomRight corner dragged close to work.bottom -> snaps exact to 1040 while preserving 16:9
+        let r_br = compute_snapped_resize_rect(
+            start, ResizeSnapEdge::BottomRight, 680.0, 385.0, work, mon, 10.0, Some(ratio), 120.0, 80.0, 4096.0, 4096.0,
+        );
+        assert!((r_br[3] - 1040.0).abs() < 1e-3, "corner bottom should snap to 1040, got {:?}", r_br);
+        assert!(((r_br[2] - r_br[0]) / (r_br[3] - r_br[1]) - ratio).abs() < 1e-4);
+
+        // 6. Shift bypass (`snap_px = 0.0`) does NOT snap
+        let r_nosnap = compute_snapped_resize_rect(
+            start, ResizeSnapEdge::Right, 714.0, 0.0, work, mon, 0.0, Some(ratio), 120.0, 80.0, 4096.0, 4096.0,
+        );
+        assert!((r_nosnap[2] - 1914.0).abs() < 1e-3, "shift bypass should remain 1914, got {:?}", r_nosnap);
+
+        // 7. Free-aspect welcome window snaps both Right and Bottom independently
+        let r_free = compute_snapped_resize_rect(
+            start, ResizeSnapEdge::BottomRight, 715.0, 386.0, work, mon, 10.0, None, 420.0, 300.0, 4096.0, 4096.0,
+        );
+        assert!((r_free[2] - 1920.0).abs() < 1e-3 && (r_free[3] - 1040.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn old_or_partial_config_migrates_losslessly_without_losing_user_settings() {
+        let exe_dir = Path::new(".");
+        // Simulate an older v1.0 config with renamed aliases, removed legacy sections,
+        // missing newer fields, and one unrecognized future/legacy enum value!
+        let legacy_toml = r#"
+[thumbnails]
+cache_dir = "D:\\OldCache"
+enabled = true
+
+[general]
+ui_theme = "telegram_k"
+zoom_step = 1.25
+always_on_top = true
+loop_folder = false
+window_opacity = 85
+removed_old_flag = "legacy_value"
+
+[mouse]
+left_click = "toggle_maximize"
+side_up = "prev_image"
+middle_click = "unknown_future_action_v9"
+
+[keyboard]
+Escape = "exit"
+Space = "next_image"
+F9 = "nonexistent_old_action"
+"#;
+        let cfg = ZeroConfig::parse_compatible(legacy_toml, exe_dir).expect("must migrate cleanly");
+        assert_eq!(cfg.general.ui_theme, UiTheme::LightCard);
+        assert!((cfg.general.zoom_step - 1.25).abs() < 1e-6);
+        assert!(cfg.general.always_on_top);
+        assert!(!cfg.general.loop_folder);
+        assert_eq!(cfg.general.window_opacity, 85);
+        // Newer missing fields receive modern defaults seamlessly
+        assert!(cfg.general.keep_window_size_on_switch);
+        assert_eq!(cfg.general.language, LanguagePref::Auto);
+        // Valid mouse bindings preserved; obsolete alias mapped to None; unrecognized value falls back cleanly
+        assert_eq!(cfg.mouse.left_click, Action::None);
+        assert_eq!(cfg.mouse.side_up, Action::PrevImage);
+        assert_eq!(cfg.mouse.middle_click, Action::Exit);
+        // Valid keyboard bindings preserved; invalid one skipped without wiping valid bindings
+        assert_eq!(cfg.keyboard.get("Space"), Some(&Action::NextImage));
+        assert_eq!(cfg.keyboard.get("Escape"), Some(&Action::Exit));
+        assert!(!cfg.keyboard.contains_key("F9"));
     }
 }
