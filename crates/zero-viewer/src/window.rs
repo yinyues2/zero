@@ -518,14 +518,14 @@ fn step_cyclic_scroll_target(
 }
 
 const DOCK_WRAP_SHAKE_DUR: f32 = 0.44;
-const DOCK_COAST_DRAG: f32 = 1.85;
-const DOCK_SNAP_VEL: f32 = 1.15;
-const DOCK_SPRING_W: f32 = 12.5;
-const DOCK_STREAK_WINDOW_MS: f32 = 420.0;
+const DOCK_COAST_DRAG: f32 = 2.75;
+const DOCK_SNAP_VEL: f32 = 1.30;
+const DOCK_SPRING_W: f32 = 13.5;
+const DOCK_STREAK_WINDOW_MS: f32 = 340.0;
 
-/// Compute Apple Photos-style speed-amplified flywheel velocity on the Thumbnail Dock:
-/// the faster the user spins the wheel, the faster it flies across albums, with low-friction
-/// inertial coasting ("余量") scaled naturally to folder size.
+/// Compute poised, Apple Photos-style speed-amplified flywheel velocity on the Thumbnail Dock:
+/// gentle rolls stay controlled (~4-5 cards), while rapid spins ramp up cleanly along a power-2.2
+/// curve without feeling slippery or skating out of control.
 fn compute_dock_wheel_momentum(
     cur_vel: f32,
     raw_notches: isize,
@@ -537,16 +537,16 @@ fn compute_dock_wheel_momentum(
         return cur_vel;
     }
     let dir = if raw_notches > 0 { 1.0f32 } else { -1.0f32 };
-    let folder_scale = ((len as f32).sqrt() / 5.2).clamp(0.65, 3.6);
-    // Non-linear cadence amplification: slow continuous roll (~320ms) gives gentle glide;
-    // rapid flick (<80ms) amplifies speed dramatically just like iOS Photos filmstrip scrubbing!
+    let folder_scale = ((len as f32).sqrt() / 5.8).clamp(0.60, 3.2);
+    // Power-2.2 cadence curve: relaxed continuous rolling stays calm (~1.4x),
+    // while fast flicks (<80ms) smoothly open up (~3.0-4.4x) for large albums.
     let norm_fast = (DOCK_STREAK_WINDOW_MS - elapsed_ms.clamp(0.0, DOCK_STREAK_WINDOW_MS))
         / DOCK_STREAK_WINDOW_MS;
-    let cadence = 1.0 + norm_fast.powf(1.55) * 4.2;
-    let ramp = (0.85 + 0.32 * (streak.min(10).saturating_sub(1) as f32)).min(3.5);
-    let impulse = (raw_notches as f32) * 8.5 * cadence * ramp * folder_scale;
-    let max_vel = (len as f32 * 1.65).clamp(11.0, 240.0);
-    let min_cruise = (9.5 * folder_scale).clamp(6.5, 24.0) * dir;
+    let cadence = 1.0 + norm_fast.powf(2.2) * 3.4;
+    let ramp = (0.80 + 0.25 * (streak.min(9).saturating_sub(1) as f32)).min(2.8);
+    let impulse = (raw_notches as f32) * 5.6 * cadence * ramp * folder_scale;
+    let max_vel = (len as f32 * 1.15).clamp(11.0, 175.0);
+    let min_cruise = (7.8 * folder_scale).clamp(5.5, 20.0) * dir;
     let base_v = if cur_vel * dir > 0.0 { cur_vel } else { 0.0 };
     let next_v = (base_v + impulse).clamp(-max_vel, max_vel);
     if next_v.abs() < min_cruise.abs() {
@@ -4487,10 +4487,10 @@ impl ViewerApp {
         // Smooth sub-notch feeding for precision touchpads / free-spin wheels during active inertial coasting
         if already_coasting && signed.abs() < 120 {
             let frac = signed as f32 / 120.0;
-            let folder_scale = ((len as f32).sqrt() / 5.2).clamp(0.65, 3.6);
-            let max_vel = (len as f32 * 1.65).clamp(11.0, 240.0);
+            let folder_scale = ((len as f32).sqrt() / 5.8).clamp(0.60, 3.2);
+            let max_vel = (len as f32 * 1.15).clamp(11.0, 175.0);
             self.dock_scroll_vel =
-                (self.dock_scroll_vel + frac * 16.0 * folder_scale).clamp(-max_vel, max_vel);
+                (self.dock_scroll_vel + frac * 11.5 * folder_scale).clamp(-max_vel, max_vel);
             self.dock_wheel_last_dir = dir;
             self.needs_redraw = true;
             return;
@@ -7947,20 +7947,21 @@ mod tests {
         }
         assert!(settled && (pos - target).abs() < 1e-4);
 
-        // 2. Speed amplification & folder-size scaling: faster spin => much faster glide (Apple Photos feel!)
-        let v_slow_spin = compute_dock_wheel_momentum(3.0, 1, 260.0, 2, 52);
-        let v_fast_spin = compute_dock_wheel_momentum(3.0, 1, 55.0, 2, 52);
+        // 2. Speed amplification & folder-size scaling: gentle roll stays poised, fast spin accelerates cleanly!
+        let v_slow_spin = compute_dock_wheel_momentum(3.0, 1, 220.0, 2, 52);
+        let v_fast_spin = compute_dock_wheel_momentum(3.0, 1, 50.0, 2, 52);
         assert!(v_fast_spin > v_slow_spin * 1.5, "faster wheel spin must accelerate strongly: slow={v_slow_spin} fast={v_fast_spin}");
+        assert!(v_slow_spin <= 18.0, "gentle 2-click roll should stay controlled, not slippery: {v_slow_spin}");
 
         let v_small = compute_dock_wheel_momentum(3.0, 1, 70.0, 3, 6);
         let v_med = compute_dock_wheel_momentum(3.0, 1, 70.0, 3, 52);
         let v_large = compute_dock_wheel_momentum(3.0, 1, 70.0, 3, 250);
         assert!(v_large > v_med && v_med > v_small && v_small > 5.0);
 
-        // 3. Generous low-friction flywheel coasting ("余量") in 52-photo folder + framerate independence (60Hz vs 180Hz)
+        // 3. Poised sweet-spot flywheel coasting in 52-photo folder + framerate independence (60Hz vs 180Hz)
         let sim_coast = |fps: usize| -> (f32, bool) {
             let mut p = 10.5f32;
-            let mut v = compute_dock_wheel_momentum(18.0, 1, 55.0, 4, 52);
+            let mut v = compute_dock_wheel_momentum(16.0, 1, 55.0, 4, 52);
             let mut tgt: Option<f32> = None;
             let dt = 1.0 / fps as f32;
             for _ in 0..(fps * 5) {
@@ -7983,7 +7984,8 @@ mod tests {
         let (end_60, ok_60) = sim_coast(60);
         let (end_180, ok_180) = sim_coast(180);
         assert!(ok_60 && ok_180, "inertial coast must cleanly settle into center-lock");
-        assert!(end_60 - 10.5 >= 20.0, "brisk 52-photo flick should coast >= 20 slots with iOS flywheel feel, got {}", end_60 - 10.5);
+        let dist = end_60 - 10.5;
+        assert!(dist >= 12.0 && dist <= 26.0, "brisk 52-photo flick should coast 12..26 slots (poised, not ice-skating), got {dist}");
         assert!((end_60 - end_180).abs() <= 1.001, "60Hz vs 180Hz coast mismatch: {end_60} vs {end_180}");
         assert!(((end_180 - 0.5) - (end_180 - 0.5).round()).abs() < 1e-4, "must land dead-center on k+0.5");
 

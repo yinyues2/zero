@@ -4,7 +4,7 @@
 
 **Windows 11 原生极速无边框图片查看器**
 
-[![Release](https://img.shields.io/badge/Release-v1.2.9-eb457d?style=flat-square)](https://github.com/yinyues2/zero/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v1.2.10-eb457d?style=flat-square)](https://github.com/yinyues2/zero/releases/latest)
 [![Platform](https://img.shields.io/badge/Windows%2011-x64-0078d4?style=flat-square&logo=windows11&logoColor=white)](https://github.com/yinyues2/zero/releases/latest)
 [![Built with Rust](https://img.shields.io/badge/Rust-Direct3D%2011%20%2B%20DComp-dea584?style=flat-square&logo=rust&logoColor=white)](./Cargo.toml)
 [![Formats](https://img.shields.io/badge/Formats-55%2B%20Native%20%2B%20Shell%20Thumbs-16a34a?style=flat-square)](#支持格式全景55-格式原片直出--资源管理器缩略图)
@@ -13,7 +13,7 @@
 
 **简体中文** · [English](./README.en.md)
 
-[⬇️ 下载 v1.2.9 便携绿色版](https://github.com/yinyues2/zero/releases/latest) · [✨ 界面预览](#界面预览) · [🌐 多语言支持](#7-国语言原生适配与实时热切换) · [⌨️ 键鼠操作](#默认键鼠操作) · [🛠️ 从源码构建](#从源码构建)
+[⬇️ 下载 v1.2.10 便携绿色版](https://github.com/yinyues2/zero/releases/latest) · [✨ 界面预览](#界面预览) · [🌐 多语言支持](#7-国语言原生适配与实时热切换) · [⌨️ 键鼠操作](#默认键鼠操作) · [🛠️ 从源码构建](#从源码构建)
 
 <br/>
 
@@ -200,7 +200,7 @@ Zero 首次启动自动识别 Windows 系统显示语言（`GetUserDefaultUILang
 
 ## 快速上手
 
-1. 前往 [GitHub Releases](https://github.com/yinyues2/zero/releases/latest) 下载 `Zero-v1.2.9-win11-x64.zip`（便携绿色版，解压即用，不写后台服务）。
+1. 前往 [GitHub Releases](https://github.com/yinyues2/zero/releases/latest) 下载 `Zero-v1.2.10-win11-x64.zip`（便携绿色版，解压即用，不写后台服务）。
 2. 双击运行 `Zero.exe`，或直接将图片、文件夹、`.cbz`/`.zip` 拖入窗口即可查看。后续更新可在 **`F5 → 关于 → 检查更新`** 一键自动升级，无需手动覆盖，原有 `zero.toml` 完整保留并自动兼容新版。
 3. 如需开启右键菜单「在 Zero 中打开」、设为 Windows 默认看图程序或补全资源管理器缺失格式缩略图，按 `F5` 打开「设置 → 关联」一键开关（仅当前用户 `HKCU`，无需管理员权限，关闭即零残留清理）。
 
