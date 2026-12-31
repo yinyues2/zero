@@ -3796,14 +3796,19 @@ impl ViewerApp {
             };
             let vh = (vb - vt).max(1.0);
             let s = self.dpi_scale();
-            let in_x = cx >= vl - 4.0 * s && cx <= vr + 4.0 * s;
+            let in_x = cx >= vl - 12.0 * s && cx <= vr + 12.0 * s;
             let has_dock = self.library.as_ref().map(|l| l.len() > 1).unwrap_or(false);
-            let top_zone = (44.0 * s).min(vh * 0.24);
-            let bot_entry = (36.0 * s).min(vh * 0.18);
-            let bot_stay = if has_dock {
-                (154.0 * s).min(vh * 0.50)
+            let top_zone = (48.0 * s).min(vh * 0.24);
+            // Generous bottom entry zone reaching up to the 2nd-tallest thumbnail height (~118dp)
+            let bot_entry = if has_dock {
+                (118.0 * s).min(vh * 0.44)
             } else {
-                (58.0 * s).min(vh * 0.26)
+                (78.0 * s).min(vh * 0.34)
+            };
+            let bot_stay = if has_dock {
+                (160.0 * s).min(vh * 0.52)
+            } else {
+                (78.0 * s).min(vh * 0.34)
             };
             let bot_zone = if self.bot_osc_visible { bot_stay } else { bot_entry };
             let (want_top, want_bot) = match self.config.general.auto_hide_osc {

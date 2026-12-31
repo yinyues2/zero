@@ -263,13 +263,15 @@ fn dock_item_base_dims(aspect: f32, base_h: f32, s: f32, gap: f32) -> (f32, f32,
     } else {
         1.33
     };
-    let max_w = (base_h * 1.90).round().max(base_h);
-    let (draw_w, draw_h) = if base_h * a <= max_w {
-        ((base_h * a).max(4.0 * s), base_h)
+    // Uniform horizontal slot pitch keeps left/right wings 100% mirror-symmetric while
+    // fitting every photo completely UNCROPPED inside its slot!
+    let box_w = (base_h * 1.46).round().max(base_h);
+    let (draw_w, draw_h) = if base_h * a <= box_w {
+        ((base_h * a).max(6.0 * s), base_h)
     } else {
-        (max_w, (max_w / a).max(10.0 * s))
+        (box_w, (box_w / a).max(10.0 * s))
     };
-    let slot_w = draw_w.max(18.0 * s) + gap;
+    let slot_w = box_w + gap;
     (draw_w, draw_h, slot_w)
 }
 
@@ -573,15 +575,33 @@ impl OscLayout {
                 bot_chrome_static_top = bot_chrome_static_top.min(dock_static_top);
 
                 let dock_pad = (4.0 * s).round();
-                let max_dock_w = (avail_w - dock_pad * 2.0)
+                let uniform_slot_w = (base_h * 1.46).round().max(base_h) + gap;
+                let radius_u = 1.85f32;
+                let max_budget_w = (avail_w - dock_pad * 2.0)
                     .min(760.0 * s)
-                    .max(base_h + 24.0 * s);
-                let dock_l = (bot_cx - max_dock_w * 0.5).max(avail_l + dock_pad);
-                let dock_r = (bot_cx + max_dock_w * 0.5)
+                    .max(uniform_slot_w);
+
+                // Size the visible strip to an EXACT odd number of complete slots (2 * half_wing + 1)
+                // so at rest the leftmost & rightmost thumbnails are 100% mirror-symmetric and full-sized
+                // (never a tiny squished mini-card on one end and a full-size card on the other!).
+                let w_center = uniform_slot_w * (1.0 + peak_mag);
+                let c1 = (std::f32::consts::FRAC_PI_2 / radius_u).cos();
+                let w_pair1 = 2.0 * uniform_slot_w * (1.0 + peak_mag * c1 * c1);
+                let exact_sym_w = if w_center + w_pair1 > max_budget_w {
+                    w_center.min(max_budget_w)
+                } else {
+                    let extra_pairs = ((max_budget_w - (w_center + w_pair1)) / (2.0 * uniform_slot_w))
+                        .floor()
+                        .max(0.0);
+                    w_center + w_pair1 + extra_pairs * 2.0 * uniform_slot_w
+                };
+                let sym_dock_w = (exact_sym_w + 4.0 * s).min(max_budget_w);
+                let dock_l = (bot_cx - sym_dock_w * 0.5).max(avail_l + dock_pad);
+                let dock_r = (bot_cx + sym_dock_w * 0.5)
                     .min(avail_r - dock_pad)
                     .max(dock_l + 1.0);
                 let dock_cx = (dock_l + dock_r) * 0.5;
-                let eff_dock_w = (dock_r - dock_l).max(base_h + 16.0 * s);
+                let eff_dock_w = (dock_r - dock_l).max(uniform_slot_w);
 
                 let n = data.item_count;
                 let is_cyclic = data.loop_folder && n > 1;
@@ -599,8 +619,7 @@ impl OscLayout {
                 };
 
                 let k0 = scroll.floor() as isize;
-                let min_slot_w = (18.0 * s + gap).max(16.0 * s);
-                let max_half = ((eff_dock_w * 0.5) / min_slot_w).ceil() as isize + 4;
+                let max_half = ((eff_dock_w * 0.5) / uniform_slot_w.max(16.0 * s)).ceil() as isize + 3;
 
                 let (k_lo, k_hi) = if is_cyclic {
                     // Exact half-open window of length `n` centered on `scroll` -> EVERY real photo appears at most ONCE!
@@ -621,15 +640,12 @@ impl OscLayout {
                 let mut draw_dims = Vec::with_capacity(count);
                 let mut mag_slot_ws = Vec::with_capacity(count);
                 let mut real_indices = Vec::with_capacity(count);
-                let mut sum_base_slot = 0.0f32;
-                let radius_u = 1.85f32;
 
                 // Center-locked magnification strictly around `scroll` (dock_cx): mouse hover NEVER alters scale!
                 for k in k_lo..=k_hi {
                     let idx = k.rem_euclid(n as isize) as usize;
                     let a = data.thumb_aspects.get(idx).copied().unwrap_or(1.33);
                     let (dw_i, dh_i, sw_i) = dock_item_base_dims(a, base_h, s, gap);
-                    sum_base_slot += sw_i;
                     let d = ((k as f32 + 0.5) - scroll).abs();
                     let sc = if peak_mag > 0.001 && d < radius_u {
                         let c = (std::f32::consts::FRAC_PI_2 * d / radius_u).cos();
@@ -642,7 +658,7 @@ impl OscLayout {
                     draw_dims.push((dw_i, dh_i));
                     mag_slot_ws.push(sw_i * sc);
                 }
-                let avg_slot = (sum_base_slot / count.max(1) as f32).max(20.0 * s);
+                let avg_slot = uniform_slot_w.max(20.0 * s);
 
                 let mut slot_l = vec![0.0f32; count];
                 let mut slot_r = vec![0.0f32; count];
@@ -665,10 +681,15 @@ impl OscLayout {
                     slot_l[j] = slot_r[j] - mag_slot_ws[j];
                 }
 
+                // Shift symmetric aperture rigidly with `shake_dx` during wrap micro-shake so outermost
+                // cards shake cleanly as one cohesive unit without popping or squishing at the ends!
+                let win_l = (dock_l + shake_dx).max(avail_l + dock_pad);
+                let win_r = (dock_r + shake_dx).min(avail_r - dock_pad).max(win_l + 1.0);
+
                 let content_l = slot_l.first().copied().unwrap_or(dock_cx - avg_slot * 0.5);
                 let content_r = slot_r.last().copied().unwrap_or(dock_cx + avg_slot * 0.5);
-                let shelf_l = safe_clamp_f32(content_l, dock_l, dock_cx.min(dock_r));
-                let shelf_r = safe_clamp_f32(content_r, dock_cx.max(dock_l), dock_r).max(shelf_l);
+                let shelf_l = safe_clamp_f32(content_l, win_l, dock_cx.min(win_r));
+                let shelf_r = safe_clamp_f32(content_r, dock_cx.max(win_l), win_r).max(shelf_l);
                 let shelf_t = (baseline_y - base_h).max(safe_top);
                 let shelf = Rect4 {
                     l: shelf_l,
@@ -677,16 +698,18 @@ impl OscLayout {
                     b: dock_bottom,
                 };
                 let inner_clip = Rect4 {
-                    l: dock_l,
+                    l: win_l,
                     t: safe_top,
-                    r: dock_r,
+                    r: win_r,
                     b: dock_bottom + 4.0 * s,
                 };
 
-                // Whole-Card Uncropped Genie Edge Fit: cards straddling dock_l / dock_r scale proportionally
-                // into the remaining space with gentle alpha fade -> ZERO half-sliced thumbnails at either end!
-                let safe_l = dock_l + 1.0 * s;
-                let safe_r = (dock_r - 1.0 * s).max(safe_l + 1.0);
+                // Symmetric Whole-Slot Edge Fit:
+                // - At rest (`scroll = idx + 0.5`), every visible slot sits 100% inside [safe_l, safe_r]
+                //   with identical full resting size & alpha on both outer ends.
+                // - While scrolling, entering/exiting outer slots fade & scale smoothly without microscopic slivers.
+                let safe_l = win_l + 1.0 * s;
+                let safe_r = (win_r - 1.0 * s).max(safe_l + 1.0);
                 let mut items = Vec::with_capacity(count);
                 for j in 0..count {
                     let i = real_indices[j];
@@ -694,35 +717,42 @@ impl OscLayout {
                     let (dw_i, dh_i) = draw_dims[j];
                     let cw = (dw_i * sc).max(2.0 * s);
                     let ch = (dh_i * sc).max(2.0 * s);
-                    let scx = (slot_l[j] + slot_r[j]) * 0.5;
-                    let raw_l = scx - cw * 0.5;
-                    let raw_r = scx + cw * 0.5;
-                    if raw_r <= safe_l || raw_l >= safe_r {
+                    let sl_j = slot_l[j];
+                    let sr_j = slot_r[j];
+                    let slot_span = (sr_j - sl_j).max(1.0);
+                    let vis_slot_l = sl_j.max(safe_l);
+                    let vis_slot_r = sr_j.min(safe_r);
+                    if vis_slot_r <= vis_slot_l {
+                        continue;
+                    }
+                    // Measure slot visibility symmetrically by slot bounds (independent of portrait vs landscape aspect!)
+                    let slot_vis_frac = safe_clamp_f32((vis_slot_r - vis_slot_l) / slot_span, 0.0, 1.0);
+                    if slot_vis_frac < 0.25 {
                         continue;
                     }
 
-                    let (card_l, card_r, eff_h, edge_alpha) = if raw_l < safe_l && raw_r > safe_r {
+                    let scx = (sl_j + sr_j) * 0.5;
+                    let raw_l = scx - cw * 0.5;
+                    let raw_r = scx + cw * 0.5;
+                    let edge_alpha = if slot_vis_frac >= 0.96 {
+                        1.0f32
+                    } else {
+                        safe_clamp_f32((slot_vis_frac - 0.25) / 0.71, 0.0, 1.0)
+                    };
+                    let (card_l, card_r, eff_h) = if raw_l >= safe_l && raw_r <= safe_r {
+                        (raw_l, raw_r, ch)
+                    } else if raw_l < safe_l && raw_r > safe_r {
                         let avail_card_w = (safe_r - safe_l).max(2.0 * s);
                         let fit_frac = safe_clamp_f32(avail_card_w / cw, 0.0, 1.0);
-                        (safe_l, safe_r, ch * fit_frac, 1.0f32)
+                        (safe_l, safe_r, ch * fit_frac)
                     } else if raw_l < safe_l {
-                        let avail_card_w = raw_r - safe_l;
+                        let avail_card_w = (raw_r - safe_l).max(2.0 * s);
                         let fit_frac = safe_clamp_f32(avail_card_w / cw, 0.0, 1.0);
-                        if fit_frac < 0.14 {
-                            continue;
-                        }
-                        let alpha = safe_clamp_f32((fit_frac - 0.14) / 0.34, 0.18, 1.0);
-                        (safe_l, safe_l + avail_card_w, ch * fit_frac, alpha)
-                    } else if raw_r > safe_r {
-                        let avail_card_w = safe_r - raw_l;
-                        let fit_frac = safe_clamp_f32(avail_card_w / cw, 0.0, 1.0);
-                        if fit_frac < 0.14 {
-                            continue;
-                        }
-                        let alpha = safe_clamp_f32((fit_frac - 0.14) / 0.34, 0.18, 1.0);
-                        (safe_r - avail_card_w, safe_r, ch * fit_frac, alpha)
+                        (safe_l, safe_l + avail_card_w, ch * fit_frac)
                     } else {
-                        (raw_l, raw_r, ch, 1.0f32)
+                        let avail_card_w = (safe_r - raw_l).max(2.0 * s);
+                        let fit_frac = safe_clamp_f32(avail_card_w / cw, 0.0, 1.0);
+                        (safe_r - avail_card_w, safe_r, ch * fit_frac)
                     };
 
                     let lift = (3.0 * s * (sc - 1.0).max(0.0) * edge_alpha)
@@ -1180,8 +1210,11 @@ fn compute_thumb_dock_tip(
     let tip_text = format!("{} / {}  {}", it.idx + 1, data.item_count.max(1), name);
     let tip_h = (26.0 * s).round();
     let slide_dy = (1.0 - safe_clamp_f32(eased_alpha, 0.0, 1.0)) * 4.0 * s;
-    let ty = it.card.t - tip_h - 8.0 * s + slide_dy;
-    if ty <= td.inner_clip.t - 2.0 * s {
+    // Always float strictly ABOVE the tallest thumbnail in the entire Dock (including the centered
+    // spotlight card!) so hovering any shorter side thumbnail is NEVER obscured by taller neighbors!
+    let dock_peak_top = td.items.iter().map(|c| c.card.t).fold(td.shelf.t, f32::min);
+    let ty = dock_peak_top.min(it.card.t) - tip_h - 10.0 * s + slide_dy;
+    if ty <= lay.vt + 4.0 * s {
         return None;
     }
     let min_l = td.avail_l + 4.0 * s;
@@ -1969,33 +2002,6 @@ pub unsafe fn draw_osc_with_layout(
                 }
 
                 rt.PopAxisAlignedClip();
-
-                // Delayed 1.0s fade-in / smooth fade-out macOS Dock filename tooltip pill above the hovered thumbnail
-                let tip_eased = smoothstep01(data.dock_tip_alpha);
-                let tip_a = (ba * tip_eased).clamp(0.0, 1.0);
-                if tip_a > 0.004 {
-                    if let Some(hidx) = data.dock_tip_item {
-                        if let Some(it) = td.items.iter().find(|it| it.idx == hidx) {
-                            if let Some((tip_r, tip_text)) =
-                                compute_thumb_dock_tip(lay, data, td, it, tip_eased)
-                            {
-                                if let Ok(tip_br) =
-                                    rt.CreateSolidColorBrush(&c(248, 250, 252, 0.98 * tip_a), None)
-                                {
-                                    draw_glass_text(
-                                        rt,
-                                        &tip_text,
-                                        &fonts.ui_11_center,
-                                        &rect(tip_r.l + 8.0 * s, tip_r.t, tip_r.r - 8.0 * s, tip_r.b),
-                                        &tip_br,
-                                        0.48 * tip_a,
-                                        s,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
                 let _ = &text_br;
             }
         }
@@ -2323,6 +2329,38 @@ pub unsafe fn draw_osc_with_layout(
             }
         }
     }
+
+    // ========== 5. TOPMOST Z-LAYER: DELAYED 1.0s THUMBNAIL DOCK FILENAME TOOLTIP ==========
+    // Rendered strictly ABOVE every thumbnail & playlist panel so nothing can ever occlude the filename pill!
+    if ba > 0.004 {
+        if let Some(ref td) = lay.thumb_dock {
+            let tip_eased = smoothstep01(data.dock_tip_alpha);
+            let tip_a = (ba * tip_eased).clamp(0.0, 1.0);
+            if tip_a > 0.004 {
+                if let Some(hidx) = data.dock_tip_item {
+                    if let Some(it) = td.items.iter().find(|it| it.idx == hidx) {
+                        if let Some((tip_r, tip_text)) =
+                            compute_thumb_dock_tip(lay, data, td, it, tip_eased)
+                        {
+                            if let Ok(tip_br) =
+                                rt.CreateSolidColorBrush(&c(248, 250, 252, 0.98 * tip_a), None)
+                            {
+                                draw_glass_text(
+                                    rt,
+                                    &tip_text,
+                                    &fonts.ui_11_center,
+                                    &rect(tip_r.l + 8.0 * s, tip_r.t, tip_r.r - 8.0 * s, tip_r.b),
+                                    &tip_br,
+                                    0.48 * tip_a,
+                                    s,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     let _ = D2D1_DRAW_TEXT_OPTIONS_CLIP;
 }
 
@@ -2633,6 +2671,32 @@ mod tests {
                         }
                         if !loop_folder && active_idx == folder_n - 1 {
                             assert!(td.items.iter().all(|it| it.idx == folder_n - 1 || it.card.r <= active.card.l + 0.5));
+                        }
+
+                        // 5. Left/Right Wing Mirror Symmetry & Topmost Tooltip Clearance:
+                        //    - On large folders (`n = 52`), resting centered strip has EQUAL left & right counts
+                        //      and BOTH outermost cards sit at full alpha=1.0 & scale=1.0 (zero squished stub!).
+                        if folder_n == 52 && (loop_folder || active_idx == 25) {
+                            let left_cnt = td.items.iter().filter(|it| (it.card.l + it.card.r) * 0.5 < td.cx - 1.0).count();
+                            let right_cnt = td.items.iter().filter(|it| (it.card.l + it.card.r) * 0.5 > td.cx + 1.0).count();
+                            assert_eq!(left_cnt, right_cnt, "w={w} loop={loop_folder}: left ({left_cnt}) != right ({right_cnt})");
+                            let first = td.items.first().unwrap();
+                            let last = td.items.last().unwrap();
+                            assert!((first.alpha - 1.0).abs() < 1e-3 && (last.alpha - 1.0).abs() < 1e-3);
+                            assert!((first.scale - last.scale).abs() < 1e-4);
+                        }
+                        //    - Tooltip for EVERY thumbnail (including shorter side cards!) must sit strictly ABOVE
+                        //      the tallest thumbnail in the entire Dock -> ZERO occlusion by center card!
+                        let dock_peak_top = td.items.iter().map(|c| c.card.t).fold(td.shelf.t, f32::min);
+                        for it in &td.items {
+                            if let Some((tip_r, _)) = compute_thumb_dock_tip(&lay_a, &make_data(w * 0.5, OscHit::ThumbDockItem(it.idx)), td, it, 1.0) {
+                                assert!(
+                                    tip_r.b <= dock_peak_top - 4.0,
+                                    "w={w}: tooltip bottom {} collided with dock peak top {}",
+                                    tip_r.b,
+                                    dock_peak_top
+                                );
+                            }
                         }
                     }
                 }
