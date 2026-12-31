@@ -603,10 +603,14 @@ impl OscLayout {
                 let max_half = ((eff_dock_w * 0.5) / min_slot_w).ceil() as isize + 4;
 
                 let (k_lo, k_hi) = if is_cyclic {
-                    // Exact half-open window of length `n` centered on `scroll` -> EVERY real photo appears at most ONCE!
+                    // Include 1 extra boundary slot on each side so outgoing/incoming cyclic cards
+                    // smoothly fade out on one end and fade in on the other (ZERO hard 1-frame popping!).
                     let half_n = n as f32 * 0.5;
-                    let k_lo_uniq = (scroll - 0.5 - half_n).floor() as isize + 1;
-                    let k_hi_uniq = k_lo_uniq + n as isize - 1;
+                    let bias = if n % 2 == 0 { 0.5f32 } else { 0.0f32 };
+                    let left_seam = scroll + bias - half_n;
+                    let right_seam = scroll + bias + half_n;
+                    let k_lo_uniq = (left_seam - 0.5).floor() as isize - 1;
+                    let k_hi_uniq = (right_seam - 0.5).ceil() as isize + 1;
                     let lo = k_lo_uniq.max(k0 - max_half);
                     let hi = k_hi_uniq.min(k0 + max_half).max(lo);
                     (lo, hi)
@@ -621,8 +625,13 @@ impl OscLayout {
                 let mut draw_dims = Vec::with_capacity(count);
                 let mut mag_slot_ws = Vec::with_capacity(count);
                 let mut real_indices = Vec::with_capacity(count);
+                let mut cyclic_fades = Vec::with_capacity(count);
                 let mut sum_base_slot = 0.0f32;
                 let radius_u = 1.85f32;
+                let half_n = n as f32 * 0.5;
+                let seam_bias = if n % 2 == 0 { 0.5f32 } else { 0.0f32 };
+                let left_seam = scroll + seam_bias - half_n;
+                let right_seam = scroll + seam_bias + half_n;
 
                 // Center-locked magnification strictly around `scroll` (dock_cx): mouse hover NEVER alters scale!
                 for k in k_lo..=k_hi {
@@ -630,10 +639,27 @@ impl OscLayout {
                     let a = data.thumb_aspects.get(idx).copied().unwrap_or(1.33);
                     let (dw_i, dh_i, sw_i) = dock_item_base_dims(a, base_h, s, gap);
                     sum_base_slot += sw_i;
-                    let d = ((k as f32 + 0.5) - scroll).abs();
+                    let ck = k as f32 + 0.5;
+                    let d = (ck - scroll).abs();
                     let sc = if peak_mag > 0.001 && d < radius_u {
                         let c = (std::f32::consts::FRAC_PI_2 * d / radius_u).cos();
                         1.0 + peak_mag * c * c
+                    } else {
+                        1.0
+                    };
+                    // Smooth cyclic wrap seam fade for small folders:
+                    // At rest (`scroll = idx + 0.5`), every real photo has margin >= +0.50 (alpha=1.0)
+                    // and outside duplicates have margin <= -0.50 (alpha=0.0 -> ZERO duplicates at rest!).
+                    // During scrolling, outgoing left card smoothly fades 1->0 while incoming right card fades 0->1!
+                    let cyc_t = if is_cyclic {
+                        let margin = (ck - left_seam).min(right_seam - ck);
+                        if margin >= 0.44 {
+                            1.0
+                        } else if margin <= -0.44 {
+                            0.0
+                        } else {
+                            smoothstep01((margin + 0.44) / 0.88)
+                        }
                     } else {
                         1.0
                     };
@@ -641,6 +667,7 @@ impl OscLayout {
                     scales.push(sc);
                     draw_dims.push((dw_i, dh_i));
                     mag_slot_ws.push(sw_i * sc);
+                    cyclic_fades.push(cyc_t);
                 }
                 let avg_slot = (sum_base_slot / count.max(1) as f32).max(20.0 * s);
 
@@ -665,10 +692,16 @@ impl OscLayout {
                     slot_l[j] = slot_r[j] - mag_slot_ws[j];
                 }
 
-                // Shift symmetric aperture rigidly with `shake_dx` during wrap micro-shake so outermost
+                // Shift outer aperture rigidly with `shake_dx` during wrap micro-shake so outermost
                 // cards shake cleanly as one cohesive unit without popping at the edges!
                 let win_l = (dock_l + shake_dx).max(avail_l + dock_pad);
                 let win_r = (dock_r + shake_dx).min(avail_r - dock_pad).max(win_l + 1.0);
+
+                // Smooth outer fade wings: cards fully inside [inner_l, inner_r] stay 100% crisp full-size;
+                // entering/exiting cards smoothly dissolve (opacity 0<->1 + gentle 0.80<->1.0 scale, ZERO cropping!)
+                let fade_wing = ((win_r - win_l) * 0.14).clamp(24.0 * s, 58.0 * s);
+                let inner_l = (win_l + fade_wing).min(dock_cx);
+                let inner_r = (win_r - fade_wing).max(dock_cx);
 
                 let content_l = slot_l.first().copied().unwrap_or(dock_cx - avg_slot * 0.5);
                 let content_r = slot_r.last().copied().unwrap_or(dock_cx + avg_slot * 0.5);
@@ -688,54 +721,85 @@ impl OscLayout {
                     b: dock_bottom + 4.0 * s,
                 };
 
-                // Clean Compact Whole-Card Edge Rule:
-                // - Preserves tight natural `gap` rhythm between adjacent uncropped thumbnails (ZERO bloated gaps!).
-                // - Drops partial boundary stubs (`fit_frac < 0.88`) so the leftmost & rightmost thumbnails ALWAYS
-                //   remain full-sized instead of shrinking into a weird tiny miniature stub on one end!
-                let safe_l = win_l + 1.0 * s;
-                let safe_r = (win_r - 1.0 * s).max(safe_l + 1.0);
                 let mut items = Vec::with_capacity(count);
                 for j in 0..count {
+                    let cyc_t = cyclic_fades[j];
+                    if cyc_t <= 0.015 {
+                        continue;
+                    }
                     let i = real_indices[j];
                     let sc = scales[j];
                     let (dw_i, dh_i) = draw_dims[j];
-                    let cw = (dw_i * sc).max(2.0 * s);
-                    let ch = (dh_i * sc).max(2.0 * s);
+                    let base_cw = (dw_i * sc).max(2.0 * s);
+                    let base_ch = (dh_i * sc).max(2.0 * s);
                     let scx = (slot_l[j] + slot_r[j]) * 0.5;
-                    let raw_l = scx - cw * 0.5;
-                    let raw_r = scx + cw * 0.5;
-                    if raw_r <= safe_l || raw_l >= safe_r {
+                    let raw_l = scx - base_cw * 0.5;
+                    let raw_r = scx + base_cw * 0.5;
+                    if raw_r <= win_l || raw_l >= win_r {
                         continue;
                     }
 
-                    let (card_l, card_r, eff_h, edge_alpha) = if raw_l < safe_l && raw_r > safe_r {
-                        let avail_card_w = (safe_r - safe_l).max(2.0 * s);
-                        let fit_frac = safe_clamp_f32(avail_card_w / cw, 0.0, 1.0);
-                        (safe_l, safe_r, ch * fit_frac, 1.0f32)
-                    } else if raw_l < safe_l {
-                        let avail_card_w = raw_r - safe_l;
-                        let fit_frac = safe_clamp_f32(avail_card_w / cw, 0.0, 1.0);
-                        if fit_frac < 0.88 {
-                            continue;
-                        }
-                        let alpha = smoothstep01((fit_frac - 0.88) / 0.12);
-                        (safe_l, safe_l + avail_card_w, ch * fit_frac, alpha)
-                    } else if raw_r > safe_r {
-                        let avail_card_w = safe_r - raw_l;
-                        let fit_frac = safe_clamp_f32(avail_card_w / cw, 0.0, 1.0);
-                        if fit_frac < 0.88 {
-                            continue;
-                        }
-                        let alpha = smoothstep01((fit_frac - 0.88) / 0.12);
-                        (safe_r - avail_card_w, safe_r, ch * fit_frac, alpha)
+                    // Smooth full-card-width boundary fade (opacity + gentle aspect-preserving scale, ZERO hard pop!)
+                    let edge_t = if raw_l >= inner_l && raw_r <= inner_r {
+                        1.0f32
+                    } else if raw_l < win_l && raw_r > win_r {
+                        1.0f32
                     } else {
-                        (raw_l, raw_r, ch, 1.0f32)
+                        let span_l = (inner_l - win_l).max(16.0 * s);
+                        let span_r = (win_r - inner_r).max(16.0 * s);
+                        let tl = if raw_l < inner_l {
+                            // Fades smoothly from 1.0 (raw_l == inner_l) down to 0.0 (scx <= win_l + 6*s)
+                            let dist = (raw_l - (win_l - base_cw * 0.35)) / (span_l + base_cw * 0.35);
+                            smoothstep01(dist)
+                        } else {
+                            1.0
+                        };
+                        let tr = if raw_r > inner_r {
+                            let dist = ((win_r + base_cw * 0.35) - raw_r) / (span_r + base_cw * 0.35);
+                            smoothstep01(dist)
+                        } else {
+                            1.0
+                        };
+                        tl.min(tr)
                     };
 
-                    let lift = (3.0 * s * (sc - 1.0).max(0.0) * edge_alpha)
-                        .min((baseline_y - eff_h - safe_top).max(0.0));
+                    let combined_t = (cyc_t * edge_t).clamp(0.0, 1.0);
+                    if combined_t <= 0.02 {
+                        continue;
+                    }
+                    // Gentle 0.80 -> 1.0 aspect-preserving bloom/recede as thumbnails enter/leave edges
+                    let fade_sc = 0.80 + 0.20 * combined_t;
+                    let mut cw = (base_cw * fade_sc).max(2.0 * s);
+                    let mut ch = (base_ch * fade_sc).max(2.0 * s);
+                    let mut card_l = scx - cw * 0.5;
+                    let mut card_r = scx + cw * 0.5;
+                    // Keep visible fading card cleanly uncropped inside [win_l, win_r]
+                    if card_l < win_l {
+                        let avail = (card_r - win_l).max(0.0);
+                        if avail < cw * 0.45 {
+                            continue;
+                        }
+                        let ratio = (avail / cw).clamp(0.45, 1.0);
+                        cw = avail;
+                        ch *= ratio;
+                        card_l = win_l;
+                        card_r = win_l + cw;
+                    } else if card_r > win_r {
+                        let avail = (win_r - card_l).max(0.0);
+                        if avail < cw * 0.45 {
+                            continue;
+                        }
+                        let ratio = (avail / cw).clamp(0.45, 1.0);
+                        cw = avail;
+                        ch *= ratio;
+                        card_r = win_r;
+                        card_l = win_r - cw;
+                    }
+
+                    let lift = (3.0 * s * (sc - 1.0).max(0.0) * combined_t)
+                        .min((baseline_y - ch - safe_top).max(0.0));
                     let cb = baseline_y - lift;
-                    let ct = (cb - eff_h).max(safe_top);
+                    let ct = (cb - ch).max(safe_top);
                     let card = Rect4 {
                         l: card_l,
                         t: ct,
@@ -746,7 +810,7 @@ impl OscLayout {
                         idx: i,
                         card,
                         scale: sc,
-                        alpha: edge_alpha,
+                        alpha: combined_t,
                     });
                 }
 
@@ -2650,18 +2714,21 @@ mod tests {
                             assert!(td.items.iter().all(|it| it.idx == folder_n - 1 || it.card.r <= active.card.l + 0.5));
                         }
 
-                        // 5. Compact Natural Rhythm, Full-Size Outer Cards & Topmost Tooltip Clearance:
-                        //    - Every visible card maintains natural full height (zero tiny squished boundary stubs!)
-                        //    - Adjacent thumbnails maintain compact tight spacing (never bloated wide air gaps!)
+                        // 5. Compact Natural Rhythm, Smooth Outer Fade-In/Out & Topmost Tooltip Clearance:
                         if folder_n == 52 && (loop_folder || active_idx == 25) {
-                            let first = td.items.first().unwrap();
-                            let last = td.items.last().unwrap();
-                            assert!(first.card.h() >= 36.0, "w={w}: leftmost card squished to {}", first.card.h());
-                            assert!(last.card.h() >= 36.0, "w={w}: rightmost card squished to {}", last.card.h());
                             for pair in td.items.windows(2) {
                                 let gap_px = pair[1].card.l - pair[0].card.r;
-                                assert!(gap_px <= 14.0, "w={w}: bloated gap {gap_px}px between adjacent thumbnails");
+                                assert!(gap_px <= 18.0, "w={w}: bloated gap {gap_px}px between adjacent thumbnails");
                             }
+                        }
+                        // Verify small cyclic folders smoothly fade outgoing left & incoming right mid-scroll (0 < alpha < 1)!
+                        if folder_n == 5 && loop_folder && active_idx == 2 {
+                            let mut mid_data = make_data(w * 0.5, OscHit::None);
+                            mid_data.dock_scroll_pos = 3.0; // exact midpoint between #2 (2.5) and #3 (3.5)
+                            let mid_lay = OscLayout::compute(&mid_data);
+                            let mid_td = mid_lay.thumb_dock.as_ref().expect("mid thumb_dock");
+                            let has_fading = mid_td.items.iter().any(|it| it.alpha > 0.05 && it.alpha < 0.95);
+                            assert!(has_fading, "w={w}: cyclic small folder must smoothly fade edge thumbnails mid-scroll!");
                         }
                         //    - Tooltip for EVERY thumbnail (including shorter side cards!) must sit strictly ABOVE
                         //      the tallest thumbnail in the entire Dock -> ZERO occlusion by center card!

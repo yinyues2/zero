@@ -2027,7 +2027,7 @@ impl ViewerApp {
                     let a = 1.0 - (-18.0 * dt).exp();
                     let next_pos = cur_vis + (eff_tgt - cur_vis) * a;
                     dock_moved = true;
-                    if (eff_tgt - next_pos).abs() < 0.008 {
+                    if (eff_tgt - next_pos).abs() < 0.0015 {
                         self.dock_scroll_pos = if is_cyclic {
                             eff_tgt.rem_euclid(nf)
                         } else {
