@@ -1083,6 +1083,7 @@ pub fn compute_window_zoom_rect(
             .min(1.0)
             .max(0.02)
     };
+    let min_zoom = min_zoom.min(32.0);
     let new_zoom = desired_zoom.clamp(min_zoom, 32.0);
 
     let sw_f = (iw * new_zoom).max(1.0);
@@ -1113,7 +1114,9 @@ pub fn compute_window_zoom_rect(
         let nl = ((win_cx - new_w as f64 * 0.5).round() as i32).clamp(min_win_x, max_win_x);
         (nl, 0.0)
     } else {
-        let cx_cur = (cursor_screen_x as f64).clamp(old_win.left as f64, old_win.right as f64);
+        let cx_lo = old_win.left as f64;
+        let cx_hi = (old_win.right as f64).max(cx_lo);
+        let cx_cur = (cursor_screen_x as f64).clamp(cx_lo, cx_hi);
         let u = ((cx_cur - old_img_left) / old_zoom.max(1e-6)).clamp(0.0, iw);
         let desired_img_left = cx_cur - u * new_zoom;
         let pref_left = work.left + (work_w - new_w) / 2;
@@ -1133,17 +1136,16 @@ pub fn compute_window_zoom_rect(
         let nt = ((win_cy - new_h as f64 * 0.5).round() as i32).clamp(min_win_y, max_win_y);
         (nt, 0.0)
     } else {
-        let cy_cur = (cursor_screen_y as f64).clamp(
-            old_win.top.max(work.top) as f64,
-            old_win.bottom.min(work.bottom) as f64,
-        );
+        let cy_lo = old_win.top.max(work.top) as f64;
+        let cy_hi = (old_win.bottom.min(work.bottom) as f64).max(cy_lo);
+        let cy_cur = (cursor_screen_y as f64).clamp(cy_lo, cy_hi);
         let v = ((cy_cur - old_img_top) / old_zoom.max(1e-6)).clamp(0.0, ih);
         let mut desired_img_top = cy_cur - v * new_zoom;
         let was_within_or_filling = (ih * old_zoom <= work_h as f64 + 4.0)
             || (old_img_top <= work.top as f64 + 4.0 && old_img_bot >= work.bottom as f64 - 4.0);
         if was_within_or_filling {
             let min_top = work.bottom as f64 - sh_f;
-            let max_top = work.top as f64;
+            let max_top = (work.top as f64).max(min_top);
             desired_img_top = desired_img_top.clamp(min_top, max_top);
         }
         let pref_top = work.top + (work_h - new_h) / 2;

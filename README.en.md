@@ -4,7 +4,7 @@
 
 **Ultra-Fast Native Borderless Image Viewer for Windows 11**
 
-[![Release](https://img.shields.io/badge/Release-v1.2.3-eb457d?style=flat-square)](https://github.com/yinyues2/zero/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v1.2.4-eb457d?style=flat-square)](https://github.com/yinyues2/zero/releases/latest)
 [![Platform](https://img.shields.io/badge/Windows%2011-x64-0078d4?style=flat-square&logo=windows11&logoColor=white)](https://github.com/yinyues2/zero/releases/latest)
 [![Built with Rust](https://img.shields.io/badge/Rust-Direct3D%2011%20%2B%20DComp-dea584?style=flat-square&logo=rust&logoColor=white)](./Cargo.toml)
 [![Formats](https://img.shields.io/badge/Formats-55%2B%20Native%20%2B%20Shell%20Thumbs-16a34a?style=flat-square)](#supported-formats-55-formats--explorer-thumbnails)
@@ -13,13 +13,13 @@
 
 [简体中文](./README.md) · **English**
 
-[⬇️ Download v1.2.3 Portable](https://github.com/yinyues2/zero/releases/latest) · [✨ Screenshots](#screenshots) · [🌐 Languages](#7-languages-with-os-auto-detection) · [⌨️ Controls](#default-mouse--keyboard-controls) · [🛠️ Build from Source](#build-from-source)
+[⬇️ Download v1.2.4 Portable](https://github.com/yinyues2/zero/releases/latest) · [✨ Screenshots](#screenshots) · [🌐 Languages](#7-languages-with-os-auto-detection) · [⌨️ Controls](#default-mouse--keyboard-controls) · [🛠️ Build from Source](#build-from-source)
 
 <br/>
 
-<img src="./docs/screenshots/viewer_dock_hud_en.jpg" alt="Zero borderless image viewer with center-locked uncropped thumbnail strip, F6 file list, and Tab HUD" width="100%" />
+<img src="./docs/screenshots/viewer_dock_hud_en.jpg" alt="Zero borderless image viewer with centered uncropped thumbnail strip, non-squeezing F6 file list, and Tab HUD" width="100%" />
 
-<sub>Real Windows 11 capture: 100% pixel-exact borderless view · Center-locked uncropped thumbnail strip (centered focus spotlight, fixed center dot, infinite loop with subtle wrap nudge) · Non-overlapping F6 File List · Tab EXIF/metadata HUD</sub>
+<sub>Real Windows 11 capture: 100% pixel-exact borderless view · Clean shadowless center-locked thumbnail strip (1s delayed fade-in/out info pill, crisp wrap-seam micro-shake) · Non-squeezing F6 File List bounded strictly between top and bottom bars · Tab EXIF/metadata HUD</sub>
 
 </div>
 
@@ -144,13 +144,13 @@ On first launch, Zero automatically detects your Windows UI language (`GetUserDe
 
 ## Highlights
 
-- **Center-Locked Uncropped Thumbnail Strip (Infinite Loop + Subtle Wrap Nudge)**:
-  - Hover the bottom edge to reveal the compact control capsule with a borderless, uncropped thumbnail strip directly above it.
-  - **Calm Hover, Smooth Center Glide**: The active photo is always locked dead-center as the largest thumbnail with the indicator dot anchored beneath it. Hovering across thumbnails never wobbles or changes sizes; clicking any thumbnail or scrolling the mouse wheel smoothly glides the target photo into center at native monitor Hz.
-  - **Seamless Loop Mode**: Enabled by default (toggle in Context Menu → Browse or `F5 → Browse`). When enabled, the strip wraps seamlessly with zero duplicate clones on small folders and gives a subtle damped micro-shake when crossing the `#last ↔ #first` boundary; when disabled, the first and last photos remain centered with a clean empty outer half.
-- **Smart Menu Re-Adaptation on Dismiss & Re-Trigger**:
-  - While your cursor stays over the controls/thumbnail strip (or while the `F6` File List is open), switching between different image aspect ratios keeps the overlay geometry rock-steady for rapid clicking.
-  - The moment you move away and menus hide, re-triggering them re-measures strictly from the **current photo's actual bounds**, automatically selecting the right 4-tier responsive layout (or shrinking down to a micro close pill on narrow/tiny images) so menus never float in empty air.
+- **Center-Locked Uncropped Thumbnail Strip (Shadowless · 1s Delayed Fade Tooltip · Crisp Wrap Micro-Shake)**:
+  - Hover close to the bottom edge (tightened edge trigger zone prevents accidental popups while viewing the lower image) to reveal the centered control capsule with a borderless, shadowless, uncropped thumbnail strip directly above it.
+  - **Calm Hover & 1-Second Explorer-Style Fade Pill**: The active photo stays locked dead-center as the largest thumbnail with the white indicator dot fixed beneath it. Gliding across thumbnails never wobbles sizes or flashes text; resting on a thumbnail for **1.0 second** smoothly fades in its index & filename pill, and moving away or scrolling smoothly fades it out (`0.00%` idle CPU while waiting).
+  - **Seamless Loop Mode**: Enabled by default (toggle in Context Menu → Browse or `F5 → Browse`). Wraps seamlessly with zero duplicate clones on small folders and plays a clear damped micro-shake strictly on the thumbnail strip when crossing the `#last ↔ #first` boundary (main photo stays rock-still); when disabled, the first and last photos stay centered with a clean empty outer half.
+- **Non-Squeezing F6 File List & Smart Menu Re-Adaptation**:
+  - **Vertical Partitioning Without Squeezing**: The `F6` File List strictly occupies the height between the Top Bar and Bottom Control Bar / Thumbnail Strip — opening or closing it shifts centered bottom menus by `0 px` with zero overlap.
+  - **Re-Measure on Dismiss & Re-Trigger**: While interacting with open controls, switching across mixed-aspect images keeps menus steady; once dismissed, re-triggering re-measures strictly from the **current photo's actual bounds** across 4 responsive tiers so menus never float outside small or narrow images.
 - **Auto-Fill Fullscreen Cover, Minimal Frameless Wallpaper Crop & Bulletproof Always-on-Top**:
   - Fullscreen defaults to edge-to-edge Cover fill with image-anchored menus; right-click **Set as Wallpaper...** opens a zero-backdrop crop overlay right on the live photo (`Screen`, `16:9`, `16:10`, `21:9`, `4:3`, `9:16`); Always-on-Top (`Ctrl+T`) covers the taskbar without flicker, never leaks topmost to other apps, and self-recovers after Windows "Show Desktop".
 - **Magnetic Snapping for Both Window Drag & Border/Corner Resize**:
@@ -178,7 +178,7 @@ On first launch, Zero automatically detects your Windows UI language (`GetUserDe
 
 ## Quick Start
 
-1. Download `Zero-v1.2.3-win11-x64.zip` from [GitHub Releases](https://github.com/yinyues2/zero/releases/latest) (portable, no installer, no background service).
+1. Download `Zero-v1.2.4-win11-x64.zip` from [GitHub Releases](https://github.com/yinyues2/zero/releases/latest) (portable, no installer, no background service).
 2. Extract anywhere and launch `Zero.exe`, or drag & drop any image, folder, or `.cbz`/`.zip` archive onto the window. Future updates can be installed in one click via **`F5 → About → Check Updates`** while preserving your `zero.toml`.
 3. Press `F5 → System` to toggle **"Open with Zero"** in Explorer's context menu, Windows Default App registration, or missing-format Explorer thumbnails (`HKCU`-only, no admin required, cleanly removed when turned off).
 

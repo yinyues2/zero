@@ -802,8 +802,8 @@ impl EmbeddedWallpaperCrop {
             nw = nh * ar;
         }
         let (min_w, min_h) = CropBox::min_dims(self.img_w, self.img_h, ar);
-        nw = nw.clamp(min_w, max_b.w);
-        nh = nh.clamp(min_h, max_b.h);
+        nw = nw.clamp(min_w.min(max_b.w), max_b.w);
+        nh = nh.clamp(min_h.min(max_b.h), max_b.h);
         self.crop = CropBox {
             x: old_cx - nw * 0.5,
             y: old_cy - nh * 0.5,

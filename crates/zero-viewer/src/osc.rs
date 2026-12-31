@@ -101,7 +101,27 @@ pub struct OscViewData<'a> {
     pub playlist_scroll_pos: f32,
     pub dock_scroll_pos: f32,
     pub dock_wrap_shake_px: f32,
+    pub dock_tip_item: Option<usize>,
+    pub dock_tip_alpha: f32,
     pub loop_folder: bool,
+}
+
+#[inline]
+fn safe_clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if !v.is_finite() {
+        return lo;
+    }
+    if lo >= hi {
+        lo
+    } else {
+        v.clamp(lo, hi)
+    }
+}
+
+#[inline]
+fn smoothstep01(t: f32) -> f32 {
+    let x = safe_clamp_f32(t, 0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
 }
 
 impl<'a> OscViewData<'a> {
@@ -377,7 +397,7 @@ impl OscLayout {
             }
         }
 
-        // ========== 1. F6 FLOATING PLAYLIST DRAWER & HORIZONTAL PARTITIONING (Computed BEFORE Bottom Bar & Dock!) ==========
+        // ========== 1. FULL-WIDTH HORIZONTAL BUDGET (NEVER squeezed by F6 File List!) ==========
         let inset = if dw >= 520.0 { (14.0 * s).round() } else { (10.0 * s).round() };
         let top_bar_bottom = top_left
             .or(top_right)
@@ -385,32 +405,13 @@ impl OscLayout {
             .unwrap_or(vt + inset + m.top_h);
         let pl_top = top_bar_bottom + (10.0 * s).round();
 
-        let split_playlist = data.has_image && dw >= 540.0 && dh >= 230.0;
-        let mut playlist: Option<Rect4> = None;
         let avail_l = vl + inset;
-        let mut avail_r = (vr - inset).max(avail_l + 1.0);
-
-        if split_playlist && data.playlist_anim > 0.005 {
-            let pa = data.playlist_anim.clamp(0.0, 1.0);
-            let pl_w = ((dw * 0.265).clamp(210.0, 252.0) * s).round();
-            let pl_b = vb - inset;
-            if pl_b > pl_top + 68.0 * s {
-                let pl_dx = (1.0 - pa) * (pl_w + inset + 8.0 * s);
-                playlist = Some(Rect4 {
-                    l: vr - inset - pl_w + pl_dx,
-                    t: pl_top,
-                    r: vr - inset + pl_dx,
-                    b: pl_b,
-                });
-                avail_r = ((vr - inset) - (pl_w + (12.0 * s).round()) * pa).max(avail_l + 1.0);
-            }
-        }
-
+        let avail_r = (vr - inset).max(avail_l + 1.0);
         let avail_w = (avail_r - avail_l).max(1.0);
         let avail_dw = avail_w / s;
         let bot_cx = (avail_l + avail_r) * 0.5;
 
-        // ========== 2. BOTTOM CONTROL MENU BAR (Now at the VERY BOTTOM inside [avail_l, avail_r]!) ==========
+        // ========== 2. BOTTOM CONTROL MENU BAR (Always centered on full [avail_l, avail_r]!) ==========
         let mut bot = None;
         let mut bot_has_scrub = false;
         let mut scrub_l = 0.0;
@@ -535,61 +536,50 @@ impl OscLayout {
             }
         }
 
-        // Compact / Narrow window Playlist placement (clamped strictly above Bottom Control Bar!)
-        if !split_playlist && data.has_image && data.playlist_anim > 0.005 && dw >= 180.0 && dh >= 150.0 {
-            let pa = data.playlist_anim.clamp(0.0, 1.0);
-            let max_pl_w = (vw - inset * 2.0).max(140.0 * s);
-            let pl_w = if dw >= 330.0 {
-                ((vw - inset * 2.0) * 0.64).round().clamp(184.0 * s, (236.0 * s).min(max_pl_w))
-            } else {
-                max_pl_w
-            };
-            let bot_static_top = bot
-                .map(|b| (b.t - bot_dy) - (10.0 * s).round())
-                .unwrap_or(vb - inset);
-            if bot_static_top > pl_top + 64.0 * s {
-                let pl_dx = (1.0 - pa) * (pl_w + inset + 8.0 * s);
-                playlist = Some(Rect4 {
-                    l: (vr - inset - pl_w + pl_dx).max(vl + inset),
-                    t: pl_top,
-                    r: (vr - inset + pl_dx).min(vr - inset + pl_dx),
-                    b: bot_static_top,
-                });
-            }
-        }
-
-        // ========== 3. BORDERLESS UNCROPPED macOS DOCK THUMBNAIL BAR (Directly ABOVE Bottom Control Bar!) ==========
+        // ========== 3. BORDERLESS UNCROPPED macOS DOCK THUMBNAIL BAR (Always centered above Bottom Control Bar!) ==========
         let mut thumb_dock: Option<ThumbDockLayout> = None;
-        let hide_dock_for_narrow_pl = !split_playlist && data.playlist_anim > 0.05;
-        if data.has_image
-            && data.item_count > 1
-            && avail_dw >= 240.0
-            && dh >= 235.0
-            && !hide_dock_for_narrow_pl
-        {
+        let bot_static_top = bot.map(|b| b.t - bot_dy).unwrap_or(vb - inset);
+        let mut bot_chrome_static_top = bot_static_top;
+
+        if data.has_image && data.item_count > 1 && avail_dw >= 240.0 && dh >= 235.0 {
             let full_dock = dh >= 320.0 && avail_dw >= 400.0;
             let base_h = if full_dock { (42.0 * s).round() } else { (32.0 * s).round() };
             let gap = if full_dock { (7.0 * s).round() } else { (5.0 * s).round() };
             let dock_bottom = bot
                 .map(|b| b.t - (6.0 * s).round())
                 .unwrap_or(vb - inset + bot_dy);
+            let dock_static_bottom = if bot.is_some() {
+                bot_static_top - (6.0 * s).round()
+            } else {
+                vb - inset
+            };
             let baseline_y = dock_bottom - (7.0 * s).round();
+            let baseline_static = dock_static_bottom - (7.0 * s).round();
             let dot_cy = dock_bottom - 2.5 * s;
             let safe_top = top_bar_bottom + (8.0 * s).round();
             let headroom_for_cards = (baseline_y - safe_top).max(0.0);
+            let static_headroom = (baseline_static - safe_top).max(0.0);
 
             if headroom_for_cards >= base_h + 6.0 * s {
                 let raw_peak = if full_dock { 0.58f32 } else { 0.40f32 };
                 // Dynamically cap center spotlight magnification on short windows so it never touches Top Bar
                 let max_allowed_mag_h = (headroom_for_cards - 4.0 * s).max(base_h);
-                let peak_mag = ((max_allowed_mag_h / base_h) - 1.0).clamp(0.0, raw_peak);
+                let peak_mag = safe_clamp_f32((max_allowed_mag_h / base_h) - 1.0, 0.0, raw_peak);
+
+                let static_max_mag_h = (static_headroom - 4.0 * s).max(base_h);
+                let static_peak_mag = safe_clamp_f32((static_max_mag_h / base_h) - 1.0, 0.0, raw_peak);
+                let static_peak_h = base_h * (1.0 + static_peak_mag) + 3.0 * s * static_peak_mag;
+                let dock_static_top = (baseline_static - static_peak_h).max(safe_top);
+                bot_chrome_static_top = bot_chrome_static_top.min(dock_static_top);
 
                 let dock_pad = (4.0 * s).round();
                 let max_dock_w = (avail_w - dock_pad * 2.0)
                     .min(760.0 * s)
                     .max(base_h + 24.0 * s);
                 let dock_l = (bot_cx - max_dock_w * 0.5).max(avail_l + dock_pad);
-                let dock_r = (bot_cx + max_dock_w * 0.5).min(avail_r - dock_pad);
+                let dock_r = (bot_cx + max_dock_w * 0.5)
+                    .min(avail_r - dock_pad)
+                    .max(dock_l + 1.0);
                 let dock_cx = (dock_l + dock_r) * 0.5;
                 let eff_dock_w = (dock_r - dock_l).max(base_h + 16.0 * s);
 
@@ -597,10 +587,15 @@ impl OscLayout {
                 let is_cyclic = data.loop_folder && n > 1;
                 let min_scroll = 0.5f32;
                 let max_scroll = (n as f32 - 0.5).max(0.5);
-                let scroll = if is_cyclic {
+                let raw_scroll = if data.dock_scroll_pos.is_finite() {
                     data.dock_scroll_pos
                 } else {
-                    data.dock_scroll_pos.clamp(min_scroll, max_scroll)
+                    min_scroll
+                };
+                let scroll = if is_cyclic {
+                    raw_scroll
+                } else {
+                    safe_clamp_f32(raw_scroll, min_scroll, max_scroll)
                 };
 
                 let k0 = scroll.floor() as isize;
@@ -653,8 +648,12 @@ impl OscLayout {
                 let mut slot_r = vec![0.0f32; count];
                 let anchor_k = k0.clamp(k_lo, k_hi);
                 let ak = (anchor_k - k_lo) as usize;
-                let frac = (scroll - anchor_k as f32).clamp(0.0, 1.0);
-                let shake_dx = data.dock_wrap_shake_px;
+                let frac = safe_clamp_f32(scroll - anchor_k as f32, 0.0, 1.0);
+                let shake_dx = if data.dock_wrap_shake_px.is_finite() {
+                    data.dock_wrap_shake_px
+                } else {
+                    0.0
+                };
                 slot_l[ak] = dock_cx + shake_dx - frac * mag_slot_ws[ak];
                 slot_r[ak] = dock_cx + shake_dx + (1.0 - frac) * mag_slot_ws[ak];
                 for j in (ak + 1)..count {
@@ -668,8 +667,8 @@ impl OscLayout {
 
                 let content_l = slot_l.first().copied().unwrap_or(dock_cx - avg_slot * 0.5);
                 let content_r = slot_r.last().copied().unwrap_or(dock_cx + avg_slot * 0.5);
-                let shelf_l = content_l.clamp(dock_l, dock_cx.min(dock_r));
-                let shelf_r = content_r.clamp(dock_cx.max(dock_l), dock_r);
+                let shelf_l = safe_clamp_f32(content_l, dock_l, dock_cx.min(dock_r));
+                let shelf_r = safe_clamp_f32(content_r, dock_cx.max(dock_l), dock_r).max(shelf_l);
                 let shelf_t = (baseline_y - base_h).max(safe_top);
                 let shelf = Rect4 {
                     l: shelf_l,
@@ -687,7 +686,7 @@ impl OscLayout {
                 // Whole-Card Uncropped Genie Edge Fit: cards straddling dock_l / dock_r scale proportionally
                 // into the remaining space with gentle alpha fade -> ZERO half-sliced thumbnails at either end!
                 let safe_l = dock_l + 1.0 * s;
-                let safe_r = dock_r - 1.0 * s;
+                let safe_r = (dock_r - 1.0 * s).max(safe_l + 1.0);
                 let mut items = Vec::with_capacity(count);
                 for j in 0..count {
                     let i = real_indices[j];
@@ -704,23 +703,23 @@ impl OscLayout {
 
                     let (card_l, card_r, eff_h, edge_alpha) = if raw_l < safe_l && raw_r > safe_r {
                         let avail_card_w = (safe_r - safe_l).max(2.0 * s);
-                        let fit_frac = (avail_card_w / cw).clamp(0.0, 1.0);
+                        let fit_frac = safe_clamp_f32(avail_card_w / cw, 0.0, 1.0);
                         (safe_l, safe_r, ch * fit_frac, 1.0f32)
                     } else if raw_l < safe_l {
                         let avail_card_w = raw_r - safe_l;
-                        let fit_frac = (avail_card_w / cw).clamp(0.0, 1.0);
+                        let fit_frac = safe_clamp_f32(avail_card_w / cw, 0.0, 1.0);
                         if fit_frac < 0.14 {
                             continue;
                         }
-                        let alpha = ((fit_frac - 0.14) / 0.34).clamp(0.18, 1.0);
+                        let alpha = safe_clamp_f32((fit_frac - 0.14) / 0.34, 0.18, 1.0);
                         (safe_l, safe_l + avail_card_w, ch * fit_frac, alpha)
                     } else if raw_r > safe_r {
                         let avail_card_w = safe_r - raw_l;
-                        let fit_frac = (avail_card_w / cw).clamp(0.0, 1.0);
+                        let fit_frac = safe_clamp_f32(avail_card_w / cw, 0.0, 1.0);
                         if fit_frac < 0.14 {
                             continue;
                         }
-                        let alpha = ((fit_frac - 0.14) / 0.34).clamp(0.18, 1.0);
+                        let alpha = safe_clamp_f32((fit_frac - 0.14) / 0.34, 0.18, 1.0);
                         (safe_r - avail_card_w, safe_r, ch * fit_frac, alpha)
                     } else {
                         (raw_l, raw_r, ch, 1.0f32)
@@ -759,6 +758,34 @@ impl OscLayout {
                     k_hi,
                     item_count: n,
                     items,
+                });
+            }
+        }
+
+        // ========== 4. F6 FLOATING PLAYLIST DRAWER (Strictly BETWEEN Top Bar & Bottom Menus — ZERO squeezing!) ==========
+        let mut playlist: Option<Rect4> = None;
+        if data.has_image && data.playlist_anim > 0.005 && dw >= 180.0 && dh >= 150.0 {
+            let pa = safe_clamp_f32(data.playlist_anim, 0.0, 1.0);
+            let max_pl_w = (vw - inset * 2.0).max(120.0 * s);
+            let pl_w = if dw >= 540.0 {
+                (safe_clamp_f32(dw * 0.265, 210.0, 252.0) * s)
+                    .round()
+                    .min(max_pl_w)
+            } else if dw >= 330.0 {
+                let hi = (236.0 * s).min(max_pl_w);
+                let lo = (184.0 * s).min(hi);
+                safe_clamp_f32(((vw - inset * 2.0) * 0.64).round(), lo, hi)
+            } else {
+                max_pl_w
+            };
+            let pl_b = bot_chrome_static_top - (10.0 * s).round();
+            if pl_b >= pl_top + 64.0 * s {
+                let pl_dx = (1.0 - pa) * (pl_w + inset + 8.0 * s);
+                playlist = Some(Rect4 {
+                    l: (vr - inset - pl_w + pl_dx).max(vl + inset),
+                    t: pl_top,
+                    r: vr - inset + pl_dx,
+                    b: pl_b,
                 });
             }
         }
@@ -951,13 +978,14 @@ fn compute_playlist_hover_tip(lay: &OscLayout, data: &OscViewData<'_>) -> Option
     let text = format!("[{}/{}]  {name}", idx + 1, data.playlist_names.len());
     let est_w = (text.chars().count() as f32) * 7.6 * s + 26.0 * s;
     let max_w = (360.0 * s).min(avail_left);
-    let tip_w = est_w.clamp(112.0 * s, max_w);
-    let wrapped_lines = ((est_w - 20.0 * s) / (tip_w - 20.0 * s).max(40.0)).ceil().clamp(1.0, 3.0);
+    let min_w = (112.0 * s).min(max_w);
+    let tip_w = safe_clamp_f32(est_w, min_w, max_w);
+    let wrapped_lines = safe_clamp_f32(((est_w - 20.0 * s) / (tip_w - 20.0 * s).max(40.0)).ceil(), 1.0, 3.0);
     let tip_h = (wrapped_lines * 18.0 * s + 14.0 * s).round();
     let tr = pl.l - 10.0 * s;
     let tl = (tr - tip_w).max(lay.vl + 12.0 * s);
     let cy = row_y + lay.m.playlist_row_h * 0.5;
-    let tt = (cy - tip_h * 0.5).clamp(lay.vt + 12.0 * s, (lay.vb - tip_h - 12.0 * s).max(lay.vt + 12.0 * s));
+    let tt = safe_clamp_f32(cy - tip_h * 0.5, lay.vt + 12.0 * s, (lay.vb - tip_h - 12.0 * s).max(lay.vt + 12.0 * s));
     Some((Rect4 { l: tl, t: tt, r: tr, b: tt + tip_h }, text))
 }
 
@@ -1094,21 +1122,25 @@ pub fn collect_glass_quads_with_layout(
         }
     }
 
-    let ba = data.bot_alpha.clamp(0.0, 1.0);
+    let ba = safe_clamp_f32(data.bot_alpha, 0.0, 1.0);
     if ba > 0.004 {
-        // Borderless macOS Dock: NO outer frosted shelf box! Only the hovered filename tooltip pill gets a glass quad.
+        // Borderless macOS Dock: NO outer frosted shelf box! Only the delayed 1s fade-in filename tooltip pill gets a glass quad.
         if let Some(ref td) = lay.thumb_dock {
-            if let OscHit::ThumbDockItem(hidx) = data.hover_hit {
-                if let Some(it) = td.items.iter().find(|it| it.idx == hidx) {
-                    if let Some((tip_r, _)) = compute_thumb_dock_tip(&lay, data, td, it) {
-                        quads.push(mk_sheet(
-                            tip_r.l,
-                            tip_r.t,
-                            tip_r.w(),
-                            tip_r.h(),
-                            tip_r.h() * 0.5,
-                            ba,
-                        ));
+            let tip_eased = smoothstep01(data.dock_tip_alpha);
+            let tip_a = (ba * tip_eased).clamp(0.0, 1.0);
+            if tip_a > 0.004 {
+                if let Some(hidx) = data.dock_tip_item {
+                    if let Some(it) = td.items.iter().find(|it| it.idx == hidx) {
+                        if let Some((tip_r, _)) = compute_thumb_dock_tip(lay, data, td, it, tip_eased) {
+                            quads.push(mk_sheet(
+                                tip_r.l,
+                                tip_r.t,
+                                tip_r.w(),
+                                tip_r.h(),
+                                tip_r.h() * 0.5,
+                                tip_a,
+                            ));
+                        }
                     }
                 }
             }
@@ -1141,21 +1173,29 @@ fn compute_thumb_dock_tip(
     data: &OscViewData<'_>,
     td: &ThumbDockLayout,
     it: &ThumbDockItemGeom,
+    eased_alpha: f32,
 ) -> Option<(Rect4, String)> {
     let s = lay.s;
     let name = data.playlist_names.get(it.idx).map(|n| n.as_str()).unwrap_or("");
     let tip_text = format!("{} / {}  {}", it.idx + 1, data.item_count.max(1), name);
-    let min_l = td.avail_l + 4.0 * s;
-    let max_r = (td.avail_r - 4.0 * s).max(min_l + 60.0 * s);
-    let max_w = (max_r - min_l).min(380.0 * s).max(72.0 * s);
-    let tip_w = ((tip_text.chars().count() as f32) * 7.3 * s + 24.0 * s).clamp(72.0 * s, max_w);
     let tip_h = (26.0 * s).round();
-    let cx = (it.card.l + it.card.r) * 0.5;
-    let tx = (cx - tip_w * 0.5).clamp(min_l, (max_r - tip_w).max(min_l));
-    let ty = it.card.t - tip_h - 8.0 * s;
+    let slide_dy = (1.0 - safe_clamp_f32(eased_alpha, 0.0, 1.0)) * 4.0 * s;
+    let ty = it.card.t - tip_h - 8.0 * s + slide_dy;
     if ty <= td.inner_clip.t - 2.0 * s {
         return None;
     }
+    let min_l = td.avail_l + 4.0 * s;
+    let mut max_r = (td.avail_r - 4.0 * s).max(min_l + 60.0 * s);
+    if let Some(pl) = lay.playlist {
+        if data.playlist_anim > 0.05 && ty < pl.b + 4.0 * s && pl.l - min_l >= 100.0 * s {
+            max_r = max_r.min(pl.l - 10.0 * s);
+        }
+    }
+    let max_w = (max_r - min_l).min(380.0 * s).max(60.0 * s);
+    let min_w = (72.0 * s).min(max_w);
+    let tip_w = safe_clamp_f32((tip_text.chars().count() as f32) * 7.3 * s + 24.0 * s, min_w, max_w);
+    let cx = (it.card.l + it.card.r) * 0.5;
+    let tx = safe_clamp_f32(cx - tip_w * 0.5, min_l, (max_r - tip_w).max(min_l));
     Some((
         Rect4 {
             l: tx,
@@ -1857,25 +1897,9 @@ pub unsafe fn draw_osc_with_layout(
                         it.card
                     };
                     let min_side = card.w().min(card.h());
-                    let rad = (min_side * 0.11).clamp(2.5 * s, 11.0 * s).min(min_side * 0.45);
+                    let rad = safe_clamp_f32(min_side * 0.11, 2.5 * s, 11.0 * s).min(min_side * 0.45);
 
-                    // Soft elevated contact shadow beneath floating borderless thumbnails (readable on both white & black photos)
-                    let lift_t = ((it.scale - 1.0) / 0.58).clamp(0.0, 1.0);
-                    let sh_alpha = (0.24 + 0.24 * lift_t) * item_a;
-                    if let Ok(sh_br) = rt.CreateSolidColorBrush(&c(0, 0, 0, sh_alpha), None) {
-                        let sh_r = rect(
-                            card.l + 0.5 * s,
-                            card.t + (2.2 + 3.0 * lift_t) * s,
-                            card.r + 0.5 * s,
-                            card.b + (2.8 + 3.6 * lift_t) * s,
-                        );
-                        rt.FillRoundedRectangle(
-                            &D2D1_ROUNDED_RECT { rect: sh_r, radiusX: rad, radiusY: rad },
-                            &sh_br,
-                        );
-                    }
-
-                    // Draw uncropped aspect-preserving ID2D1Bitmap with ZERO border strokes
+                    // Draw pure, clean uncropped aspect-preserving ID2D1Bitmap with ZERO border strokes or hard bottom gray shadow
                     let bmp_opt = thumb_bitmaps
                         .and_then(|m| m.get(&(data.library_id, it.idx)))
                         .map(|(b, _)| b);
@@ -1946,22 +1970,33 @@ pub unsafe fn draw_osc_with_layout(
 
                 rt.PopAxisAlignedClip();
 
-                // Floating macOS Dock filename tooltip pill above the hovered magnified thumbnail
-                if let OscHit::ThumbDockItem(hidx) = data.hover_hit {
-                    if let Some(it) = td.items.iter().find(|it| it.idx == hidx) {
-                        if let Some((tip_r, tip_text)) = compute_thumb_dock_tip(&lay, data, td, it) {
-                            draw_glass_text(
-                                rt,
-                                &tip_text,
-                                &fonts.ui_11_center,
-                                &rect(tip_r.l + 8.0 * s, tip_r.t, tip_r.r - 8.0 * s, tip_r.b),
-                                &text_br,
-                                0.48 * ba,
-                                s,
-                            );
+                // Delayed 1.0s fade-in / smooth fade-out macOS Dock filename tooltip pill above the hovered thumbnail
+                let tip_eased = smoothstep01(data.dock_tip_alpha);
+                let tip_a = (ba * tip_eased).clamp(0.0, 1.0);
+                if tip_a > 0.004 {
+                    if let Some(hidx) = data.dock_tip_item {
+                        if let Some(it) = td.items.iter().find(|it| it.idx == hidx) {
+                            if let Some((tip_r, tip_text)) =
+                                compute_thumb_dock_tip(lay, data, td, it, tip_eased)
+                            {
+                                if let Ok(tip_br) =
+                                    rt.CreateSolidColorBrush(&c(248, 250, 252, 0.98 * tip_a), None)
+                                {
+                                    draw_glass_text(
+                                        rt,
+                                        &tip_text,
+                                        &fonts.ui_11_center,
+                                        &rect(tip_r.l + 8.0 * s, tip_r.t, tip_r.r - 8.0 * s, tip_r.b),
+                                        &tip_br,
+                                        0.48 * tip_a,
+                                        s,
+                                    );
+                                }
+                            }
                         }
                     }
                 }
+                let _ = &text_br;
             }
         }
 
@@ -2238,9 +2273,10 @@ pub unsafe fn draw_osc_with_layout(
                 let t_bot = (list_bot - 4.0 * s).max(t_top + 12.0 * s);
                 let track_h = t_bot - t_top;
                 let max_scroll = total_rows.saturating_sub(vis_rows_cap).max(1) as f32;
-                let ratio = (vis_rows_f / total_rows as f32).clamp(0.08, 1.0);
-                let thumb_h = (track_h * ratio).clamp(24.0 * s, track_h);
-                let frac = (scroll_pos / max_scroll).clamp(0.0, 1.0);
+                let ratio = safe_clamp_f32(vis_rows_f / total_rows as f32, 0.08, 1.0);
+                let min_thumb = (24.0 * s).min(track_h);
+                let thumb_h = safe_clamp_f32(track_h * ratio, min_thumb, track_h);
+                let frac = safe_clamp_f32(scroll_pos / max_scroll, 0.0, 1.0);
                 let thumb_y = t_top + (track_h - thumb_h) * frac;
                 let sb_hot = matches!(data.hover_hit, OscHit::PlaylistScrollbar(_))
                     || matches!(data.pressed_hit, OscHit::PlaylistScrollbar(_));
@@ -2371,10 +2407,58 @@ mod tests {
                 playlist_scroll_pos: 0.0,
                 dock_scroll_pos: 25.5,
                 dock_wrap_shake_px: 0.0,
+                dock_tip_item: Some(25),
+                dock_tip_alpha: 1.0,
                 loop_folder: true,
             };
 
             let lay = OscLayout::compute(&data);
+
+            // 0. Opening F6 File List MUST NEVER squeeze or shift Bottom Control Bar or Thumbnail Dock!
+            let mut closed_data = data.clone();
+            closed_data.playlist_visible = false;
+            closed_data.playlist_anim = 0.0;
+            let lay_closed = OscLayout::compute(&closed_data);
+            if let (Some(b_open), Some(b_closed)) = (lay.bot, lay_closed.bot) {
+                assert!(
+                    (b_open.l - b_closed.l).abs() < 0.5 && (b_open.r - b_closed.r).abs() < 0.5,
+                    "size {w}x{h}: F6 File List squeezed Bottom Control Bar! open={b_open:?} closed={b_closed:?}"
+                );
+            }
+            if let (Some(ref td_open), Some(ref td_closed)) = (&lay.thumb_dock, &lay_closed.thumb_dock) {
+                assert!(
+                    (td_open.cx - td_closed.cx).abs() < 0.5
+                        && (td_open.inner_clip.l - td_closed.inner_clip.l).abs() < 0.5
+                        && (td_open.inner_clip.r - td_closed.inner_clip.r).abs() < 0.5,
+                    "size {w}x{h}: F6 File List squeezed Thumbnail Dock!"
+                );
+            }
+            if let Some(pl) = lay.playlist {
+                if let Some(tl) = lay.top_left.or(lay.top_right) {
+                    assert!(
+                        pl.t >= tl.b - 0.5,
+                        "size {w}x{h}: Playlist top {} must stay strictly below Top Bar bottom {}",
+                        pl.t,
+                        tl.b
+                    );
+                }
+                if let Some(ref td) = lay.thumb_dock {
+                    let min_card_t = td.items.iter().map(|it| it.card.t).fold(td.shelf.t, f32::min);
+                    assert!(
+                        pl.b <= min_card_t + 0.5,
+                        "size {w}x{h}: Playlist bottom {} must stay strictly above Dock top {}",
+                        pl.b,
+                        min_card_t
+                    );
+                } else if let Some(bot) = lay.bot {
+                    assert!(
+                        pl.b <= bot.t + 0.5,
+                        "size {w}x{h}: Playlist bottom {} must stay strictly above Bottom Bar top {}",
+                        pl.b,
+                        bot.t
+                    );
+                }
+            }
 
             // 1. Swapped order: Dock MUST sit strictly above Bottom Control Bar!
             if let (Some(ref td), Some(bot)) = (&lay.thumb_dock, lay.bot) {
@@ -2498,6 +2582,8 @@ mod tests {
                             playlist_scroll_pos: 0.0,
                             dock_scroll_pos: scroll,
                             dock_wrap_shake_px: 0.0,
+                            dock_tip_item: None,
+                            dock_tip_alpha: 0.0,
                             loop_folder,
                         };
 
@@ -2548,6 +2634,86 @@ mod tests {
                         if !loop_folder && active_idx == folder_n - 1 {
                             assert!(td.items.iter().all(|it| it.idx == folder_n - 1 || it.card.r <= active.card.l + 0.5));
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn osc_layout_and_tips_never_panic_across_extreme_sizes_and_states() {
+        let names: Vec<String> = (1..=60)
+            .map(|i| format!("{i:02}_super_long_stress_filename_with_unicode_测试图像.png"))
+            .collect();
+        let aspects: Vec<f32> = (0..60)
+            .map(|i| match i % 6 {
+                0 => 0.05,
+                1 => 0.5,
+                2 => 1.0,
+                3 => 1.77,
+                4 => 6.0,
+                _ => f32::NAN,
+            })
+            .collect();
+
+        for &dpi in &[1.0f32, 1.25, 1.5, 2.0] {
+            for w_step in (15..=620).step_by(23) {
+                for h_step in (15..=520).step_by(29) {
+                    let w = w_step as f32;
+                    let h = h_step as f32;
+                    for &scroll in &[0.5f32, -12.3, 59.5, 999.0, f32::NAN, f32::INFINITY] {
+                        let data = OscViewData {
+                            vis_rect: [0.0, 0.0, w, h],
+                            dpi_scale: dpi,
+                            lang: UiLang::ZhCn,
+                            ui_theme: UiTheme::LightCard,
+                            glass_optics: GlassOptics::default(),
+                            backdrop_is_light: false,
+                            card_is_dark: true,
+                            accent_rgb: [0.92, 0.27, 0.49],
+                            accent_fg_dark: false,
+                            has_image: true,
+                            top_alpha: 1.0,
+                            top_slide: 1.0,
+                            bot_alpha: 1.0,
+                            bot_slide: 1.0,
+                            welcome_enter: 1.0,
+                            playlist_visible: true,
+                            playlist_anim: 1.0,
+                            osd_anim: 1.0,
+                            is_fullscreen: false,
+                            always_on_top: false,
+                            show_osd: true,
+                            is_animated: true,
+                            anim_playing: true,
+                            filename: &names[0],
+                            format_badge: "PNG",
+                            img_w: w_step as u32,
+                            img_h: h_step as u32,
+                            zoom: 1.0,
+                            library_id: 1,
+                            item_index: 0,
+                            item_count: names.len(),
+                            frame_index: 0,
+                            frame_count: 12,
+                            hover_hit: OscHit::PlaylistItem(0),
+                            pressed_hit: OscHit::None,
+                            hit_springs: &[],
+                            hover_x: w * 0.5,
+                            playlist_names: &names,
+                            thumb_aspects: &aspects,
+                            playlist_scroll_pos: 0.0,
+                            dock_scroll_pos: scroll,
+                            dock_wrap_shake_px: if scroll.is_finite() { 11.0 } else { f32::NAN },
+                            dock_tip_item: Some(0),
+                            dock_tip_alpha: 0.75,
+                            loop_folder: true,
+                        };
+                        let lay = OscLayout::compute(&data);
+                        let _ = collect_glass_quads_with_layout(&lay, &data, Some([10.0, 10.0, 120.0, 80.0]));
+                        let _ = hit_test(&data, w * 0.5, h * 0.8);
+                        let _ = compute_playlist_hover_tip(&lay, &data);
+                        let _ = playlist_scrollbar_metrics(&data);
                     }
                 }
             }

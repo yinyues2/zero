@@ -2561,7 +2561,8 @@ impl EmbeddedPrefs {
                     let sb_hit = rect(cx0 + cw - 18.0 * s, list_r.top + 4.0 * s, cx0 + cw - 2.0 * s, list_r.bottom - 4.0 * s);
                     self.hotkey_sb_rect = sb_track;
                     let tr_h = (sb_track.bottom - sb_track.top).max(16.0);
-                    let th_h = (tr_h * (max_vis as f32 / KEYBOARD_EDIT_ACTIONS.len() as f32)).clamp(24.0 * s, tr_h);
+                    let min_th = (24.0 * s).min(tr_h);
+                    let th_h = (tr_h * (max_vis as f32 / KEYBOARD_EDIT_ACTIONS.len() as f32)).clamp(min_th, tr_h);
                     let frac = (self.hotkey_scroll_spring.val / max_scroll.max(1) as f32).clamp(0.0, 1.0);
                     let th_y = sb_track.top + (tr_h - th_h) * frac;
                     let sb_thumb = rect(sb_track.left, th_y, sb_track.right, th_y + th_h);
@@ -3176,7 +3177,8 @@ impl EmbeddedPrefs {
                 let tr = sl.track;
                 let rad = (tr.bottom - tr.top) * 0.5;
                 rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: tr, radiusX: rad, radiusY: rad }, &seg_bg);
-                let fill_w = ((tr.right - tr.left) * sl.fill_frac).clamp(0.0, tr.right - tr.left);
+                let tr_w = (tr.right - tr.left).max(0.0);
+            let fill_w = (tr_w * sl.fill_frac).clamp(0.0, tr_w);
                 if fill_w > 1.0 {
                     let fr = rect(tr.left, tr.top, tr.left + fill_w, tr.bottom);
                     rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: fr, radiusX: rad, radiusY: rad }, &primary_bg);

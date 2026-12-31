@@ -1850,15 +1850,15 @@ fn build_shell_thumb(rgba: &[u8], src_w: u32, src_h: u32, box_edge: u32) -> Deco
         for dy in 0..dst_h {
             let v0 = (dy as f32 / dh_f).clamp(0.0, 1.0);
             let v1 = ((dy + 1) as f32 / dh_f).clamp(0.0, 1.0);
-            let sy0 = (v0 * sh_f).floor().clamp(0.0, sh_f - 1.0) as u32;
-            let sy1 = (v1 * sh_f).ceil().clamp(sy0 as f32 + 1.0, sh_f) as u32;
+            let sy0 = (v0 * sh_f).floor().clamp(0.0, (sh_f - 1.0).max(0.0)) as u32;
+            let sy1 = (v1 * sh_f).ceil().clamp((sy0 as f32 + 1.0).min(sh_f), sh_f) as u32;
             let step_y = ((sy1 - sy0) / 4).max(1);
 
             for dx in 0..dst_w {
                 let u0 = (dx as f32 / dw_f).clamp(0.0, 1.0);
                 let u1 = ((dx + 1) as f32 / dw_f).clamp(0.0, 1.0);
-                let sx0 = (u0 * sw_f).floor().clamp(0.0, sw_f - 1.0) as u32;
-                let sx1 = (u1 * sw_f).ceil().clamp(sx0 as f32 + 1.0, sw_f) as u32;
+                let sx0 = (u0 * sw_f).floor().clamp(0.0, (sw_f - 1.0).max(0.0)) as u32;
+                let sx1 = (u1 * sw_f).ceil().clamp((sx0 as f32 + 1.0).min(sw_f), sw_f) as u32;
                 let step_x = ((sx1 - sx0) / 4).max(1);
 
                 let mut sr = 0.0f32;
@@ -2033,8 +2033,8 @@ fn build_uncropped_thumb(
         let ry = (py - half_h).abs() - inner_hh;
         let v0 = (dy as f32 / dh_f).clamp(0.0, 1.0);
         let v1 = ((dy + 1) as f32 / dh_f).clamp(0.0, 1.0);
-        let sy0 = (v0 * sh).floor().clamp(0.0, sh - 1.0) as u32;
-        let sy1 = (v1 * sh).ceil().clamp(sy0 as f32 + 1.0, sh) as u32;
+        let sy0 = (v0 * sh).floor().clamp(0.0, (sh - 1.0).max(0.0)) as u32;
+        let sy1 = (v1 * sh).ceil().clamp((sy0 as f32 + 1.0).min(sh), sh) as u32;
         let step_y = ((sy1 - sy0) / 4).max(1);
 
         for dx in 0..dst_w {
@@ -2050,8 +2050,8 @@ fn build_uncropped_thumb(
 
             let u0 = (dx as f32 / dw_f).clamp(0.0, 1.0);
             let u1 = ((dx + 1) as f32 / dw_f).clamp(0.0, 1.0);
-            let sx0 = (u0 * sw).floor().clamp(0.0, sw - 1.0) as u32;
-            let sx1 = (u1 * sw).ceil().clamp(sx0 as f32 + 1.0, sw) as u32;
+            let sx0 = (u0 * sw).floor().clamp(0.0, (sw - 1.0).max(0.0)) as u32;
+            let sx1 = (u1 * sw).ceil().clamp((sx0 as f32 + 1.0).min(sw), sw) as u32;
             let step_x = ((sx1 - sx0) / 4).max(1);
 
             // Area-average up to 4x4 grid inside source footprint for crisp anti-aliased thumbnails

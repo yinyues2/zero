@@ -111,6 +111,8 @@ const TIMER_MODAL_ANIM_ID: usize = 3;
 const TIMER_ZOOM_SETTLE_ID: usize = 4;
 const TIMER_SELFTEST_CLOSE_ID: usize = 5;
 const TIMER_TOPMOST_HEAL_ID: usize = 6;
+const TIMER_DOCK_TIP_ID: usize = 7;
+const DOCK_TIP_DELAY_MS: u32 = 1000;
 const OSC_HIDE_DELAY_MS: u32 = 1500;
 const ZOOM_ENVELOPE_SETTLE_IDLE_MS: u32 = 480;
 const ZOOM_TOAST_DURATION_MS: u64 = 750;
@@ -514,16 +516,18 @@ fn step_cyclic_scroll_target(
     base + k * nf
 }
 
-const DOCK_WRAP_SHAKE_DUR: f32 = 0.32;
+const DOCK_WRAP_SHAKE_DUR: f32 = 0.44;
 
-/// Subtle damped horizontal micro-shake for the Thumbnail Dock when crossing the circular wrap seam (`#N <-> #1`).
+/// Tactile damped horizontal micro-shake strictly on the Thumbnail Dock when crossing the circular wrap seam (`#N <-> #1`).
+/// Ramps in smoothly over ~60ms as the slot glide arrives at center, then performs clear alternating micro-reversals.
 fn compute_dock_wrap_shake_px(elapsed: f32, dir: f32, dpi_scale: f32) -> f32 {
-    if elapsed < 0.0 || elapsed >= DOCK_WRAP_SHAKE_DUR || dir == 0.0 {
+    if elapsed <= 0.0 || elapsed >= DOCK_WRAP_SHAKE_DUR || dir == 0.0 || !elapsed.is_finite() {
         return 0.0;
     }
     let u = (elapsed / DOCK_WRAP_SHAKE_DUR).clamp(0.0, 1.0);
-    let env = (-3.2 * u).exp() * (1.0 - u);
-    dir * (u * 3.0 * std::f32::consts::PI).sin() * env * 11.5 * dpi_scale
+    let rise = (u / 0.14).clamp(0.0, 1.0);
+    let decay = (1.0 - u).powf(1.55);
+    dir * (u * 5.0 * std::f32::consts::PI).sin() * rise * decay * 18.0 * dpi_scale.clamp(1.0, 2.5)
 }
 
 /// Detect whether transitioning from `old_scroll` to `new_scroll` crosses the `#N-1 <-> #0` folder wrap boundary.
@@ -665,6 +669,10 @@ struct ViewerApp {
     dock_scroll_target: Option<f32>,
     dock_wrap_shake_t: f32,
     dock_wrap_shake_dir: f32,
+    dock_tip_hover_idx: Option<usize>,
+    dock_tip_shown_idx: Option<usize>,
+    dock_tip_alpha: f32,
+    dock_tip_target: f32,
     dock_last_wheel_at: Option<Instant>,
     dock_wheel_boost: f32,
     dock_wheel_accum: i32,
@@ -798,8 +806,8 @@ impl ViewerApp {
             let min_w = ((560.0 * init_dpi).round() as i32).min(work_w);
             let min_h = ((420.0 * init_dpi).round() as i32).min(work_h);
             let (ww, wh) = if mem_enabled {
-                let rw = config.general.last_welcome_w.unwrap_or(def_w).clamp(min_w, work_w);
-                let rh = config.general.last_welcome_h.unwrap_or(def_h).clamp(min_h, work_h);
+                let rw = config.general.last_welcome_w.unwrap_or(def_w).clamp(min_w, work_w.max(min_w));
+                let rh = config.general.last_welcome_h.unwrap_or(def_h).clamp(min_h, work_h.max(min_h));
                 (rw, rh)
             } else {
                 (def_w, def_h)
@@ -952,6 +960,10 @@ impl ViewerApp {
             dock_scroll_target: None,
             dock_wrap_shake_t: DOCK_WRAP_SHAKE_DUR,
             dock_wrap_shake_dir: 0.0,
+            dock_tip_hover_idx: None,
+            dock_tip_shown_idx: None,
+            dock_tip_alpha: 0.0,
+            dock_tip_target: 0.0,
             dock_last_wheel_at: None,
             dock_wheel_boost: 1.0,
             dock_wheel_accum: 0,
@@ -1398,10 +1410,12 @@ impl ViewerApp {
         let (win_cx, win_cy) = center;
         let min_vis_x = 80.min(nw).min(work_w);
         let min_vis_y = 60.min(nh).min(work_h);
-        let nx = ((win_cx - nw as f64 * 0.5).round() as i32)
-            .clamp(work.left - nw + min_vis_x, work.right - min_vis_x);
-        let ny = ((win_cy - nh as f64 * 0.5).round() as i32)
-            .clamp(work.top - nh + min_vis_y, work.bottom - min_vis_y);
+        let min_x = work.left - nw + min_vis_x;
+        let max_x = (work.right - min_vis_x).max(min_x);
+        let min_y = work.top - nh + min_vis_y;
+        let max_y = (work.bottom - min_vis_y).max(min_y);
+        let nx = ((win_cx - nw as f64 * 0.5).round() as i32).clamp(min_x, max_x);
+        let ny = ((win_cy - nh as f64 * 0.5).round() as i32).clamp(min_y, max_y);
         (nx, ny, nw, nh)
     }
 
@@ -1502,10 +1516,10 @@ impl ViewerApp {
                     (self.client_h as f64 - sh) * 0.5 + self.target_pan_y,
                 )
             };
-            let vis_u0 = (-ox / sw).clamp(0.0, 1.0);
-            let vis_v0 = (-oy / sh).clamp(0.0, 1.0);
-            let vis_u1 = ((vp_w - ox) / sw).clamp(vis_u0 + 1e-4, 1.0);
-            let vis_v1 = ((vp_h - oy) / sh).clamp(vis_v0 + 1e-4, 1.0);
+            let vis_u0 = (-ox / sw).clamp(0.0, 0.9999);
+            let vis_v0 = (-oy / sh).clamp(0.0, 0.9999);
+            let vis_u1 = ((vp_w - ox) / sw).clamp((vis_u0 + 1e-4).min(1.0), 1.0);
+            let vis_v1 = ((vp_h - oy) / sh).clamp((vis_v0 + 1e-4).min(1.0), 1.0);
 
             let max_du = (MAX_PATCH_EDGE / sw).min(1.0);
             let max_dv = (MAX_PATCH_EDGE / sh).min(1.0);
@@ -1613,14 +1627,12 @@ impl ViewerApp {
         let work_h = (work.bottom - work.top).max(128) as f64;
         let min_vis_x = 80.0_f64.min(eff_w).min(work_w);
         let min_vis_y = 60.0_f64.min(eff_h).min(work_h);
-        let cx = self.win_zoom_center.0.clamp(
-            work.left as f64 - eff_w * 0.5 + min_vis_x,
-            work.right as f64 + eff_w * 0.5 - min_vis_x,
-        );
-        let cy = self.win_zoom_center.1.clamp(
-            work.top as f64 - eff_h * 0.5 + min_vis_y,
-            work.bottom as f64 + eff_h * 0.5 - min_vis_y,
-        );
+        let cx_lo = work.left as f64 - eff_w * 0.5 + min_vis_x;
+        let cx_hi = (work.right as f64 + eff_w * 0.5 - min_vis_x).max(cx_lo);
+        let cy_lo = work.top as f64 - eff_h * 0.5 + min_vis_y;
+        let cy_hi = (work.bottom as f64 + eff_h * 0.5 - min_vis_y).max(cy_lo);
+        let cx = self.win_zoom_center.0.clamp(cx_lo, cx_hi);
+        let cy = self.win_zoom_center.1.clamp(cy_lo, cy_hi);
         (
             (cx - self.zoom_envelope_origin.0 as f64) as f32,
             (cy - self.zoom_envelope_origin.1 as f64) as f32,
@@ -1895,6 +1907,7 @@ impl ViewerApp {
             || self.dock_scroll_vel.abs() > 0.04
             || self.dock_scroll_target.is_some()
             || self.dock_wrap_shake_t < DOCK_WRAP_SHAKE_DUR
+            || (self.dock_tip_target - self.dock_tip_alpha).abs() > 0.002
             || self.welcome_enter.is_active()
             || self.playlist_spring.is_active()
             || self.osd_spring.is_active()
@@ -1965,6 +1978,19 @@ impl ViewerApp {
 
         if self.dock_wrap_shake_t < DOCK_WRAP_SHAKE_DUR {
             self.dock_wrap_shake_t = (self.dock_wrap_shake_t + dt).min(DOCK_WRAP_SHAKE_DUR);
+        }
+
+        // Smooth 200ms fade-in & 180ms fade-out for delayed 1s Thumbnail Dock hover details pill
+        if (self.dock_tip_target - self.dock_tip_alpha).abs() > 0.001 {
+            if self.dock_tip_target > self.dock_tip_alpha {
+                self.dock_tip_alpha = (self.dock_tip_alpha + dt / 0.20).min(self.dock_tip_target);
+            } else {
+                self.dock_tip_alpha = (self.dock_tip_alpha - dt / 0.18).max(self.dock_tip_target);
+            }
+            if self.dock_tip_target <= 0.001 && self.dock_tip_alpha <= 0.002 {
+                self.dock_tip_alpha = 0.0;
+                self.dock_tip_shown_idx = None;
+            }
         }
 
         // Once all menus & playlist have finished hiding, release the frozen menu anchor so the next
@@ -2060,6 +2086,9 @@ impl ViewerApp {
                         osc_hit_test(&osc, self.hover_x, self.hover_y)
                     };
                     self.hover_hit = new_hit;
+                    if self.dock_scroll_target.is_none() && self.dock_scroll_vel.abs() <= 0.08 {
+                        self.sync_dock_tip_hover(new_hit);
+                    }
                 }
             }
             if let Some(idx) = snap_drag_photo {
@@ -2226,6 +2255,7 @@ impl ViewerApp {
     fn apply_loaded_image(&mut self, img: Arc<DecodedImage>) {
         self.stop_anim_timer();
         self.cancel_zoom_settle_timer();
+        self.reset_dock_tip(true);
         self.win_zoom_anim = false;
         self.zoom_envelope_active = false;
         self.zoom_anim_union_bounds = None;
@@ -2951,7 +2981,7 @@ impl ViewerApp {
             let min_z = (fs_fit * 0.25)
                 .max(220.0 / iw.max(ih).max(1) as f64)
                 .min(fs_fit)
-                .max(0.02);
+                .clamp(0.02, 32.0);
             let old_zoom = self.target_zoom;
             let new_zoom = desired_zoom.clamp(min_z, 32.0);
             self.show_zoom_toast(new_zoom);
@@ -3049,8 +3079,10 @@ impl ViewerApp {
             if same_img && rw >= 120 && rh >= 80 && self.pre_fs_zoom > 0.01 {
                 let min_vx = 80.min(rw).min(work_w);
                 let min_vy = 60.min(rh).min(work_h);
-                let rx = r.left.clamp(work.left - rw + min_vx, work.right - min_vx);
-                let ry = r.top.clamp(work.top - rh + min_vy, work.bottom - min_vy);
+                let rx_lo = work.left - rw + min_vx;
+                let ry_lo = work.top - rh + min_vy;
+                let rx = r.left.clamp(rx_lo, (work.right - min_vx).max(rx_lo));
+                let ry = r.top.clamp(ry_lo, (work.bottom - min_vy).max(ry_lo));
                 self.zoom = self.pre_fs_zoom;
                 self.target_zoom = self.pre_fs_zoom;
                 self.pan_x = 0.0;
@@ -3088,8 +3120,10 @@ impl ViewerApp {
         {
             let min_vx = 80.min(rw).min(work_w);
             let min_vy = 60.min(rh).min(work_h);
-            let rx = r.left.clamp(work.left - rw + min_vx, work.right - min_vx);
-            let ry = r.top.clamp(work.top - rh + min_vy, work.bottom - min_vy);
+            let rx_lo = work.left - rw + min_vx;
+            let ry_lo = work.top - rh + min_vy;
+            let rx = r.left.clamp(rx_lo, (work.right - min_vx).max(rx_lo));
+            let ry = r.top.clamp(ry_lo, (work.bottom - min_vy).max(ry_lo));
             self.zoom = self.pre_fs_zoom;
             self.target_zoom = self.pre_fs_zoom;
             self.pan_x = self.pre_fs_pan_x;
@@ -3493,8 +3527,8 @@ impl ViewerApp {
             let (qcx, qcy) = self.live_envelope_quad_center();
             let l = (qcx - sw * 0.5).clamp(0.0, cw);
             let t = (qcy - sh * 0.5).clamp(0.0, ch);
-            let r = (qcx + sw * 0.5).clamp(l + 1.0, cw);
-            let b = (qcy + sh * 0.5).clamp(t + 1.0, ch);
+            let r = (qcx + sw * 0.5).clamp((l + 1.0).min(cw), cw);
+            let b = (qcy + sh * 0.5).clamp((t + 1.0).min(ch), ch);
             return [l, t, r, b];
         }
         let mut wr = RECT::default();
@@ -3684,7 +3718,51 @@ impl ViewerApp {
                 self.dock_wrap_shake_dir,
                 self.dpi_scale(),
             ),
+            dock_tip_item: self.dock_tip_shown_idx,
+            dock_tip_alpha: self.dock_tip_alpha,
             loop_folder: self.config.general.loop_folder,
+        }
+    }
+
+    fn reset_dock_tip(&mut self, immediate: bool) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_DOCK_TIP_ID);
+        }
+        self.dock_tip_hover_idx = None;
+        self.dock_tip_target = 0.0;
+        if immediate {
+            self.dock_tip_alpha = 0.0;
+            self.dock_tip_shown_idx = None;
+        }
+    }
+
+    fn sync_dock_tip_hover(&mut self, new_hit: OscHit) {
+        let eligible = self.current_image.is_some()
+            && self.bot_osc_visible
+            && self.dock_drag.is_none()
+            && !self.scrubbing
+            && self.prefs.is_none()
+            && self.wallpaper_crop.is_none();
+        let cand = if eligible {
+            match new_hit {
+                OscHit::ThumbDockItem(idx) => Some(idx),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if cand != self.dock_tip_hover_idx {
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_DOCK_TIP_ID);
+            }
+            self.dock_tip_hover_idx = cand;
+            // Smoothly fade out any previously shown thumbnail tooltip before waiting 1.0s for the new card
+            self.dock_tip_target = 0.0;
+            if cand.is_some() {
+                unsafe {
+                    let _ = SetTimer(self.hwnd, TIMER_DOCK_TIP_ID, DOCK_TIP_DELAY_MS, None);
+                }
+            }
         }
     }
 
@@ -3720,12 +3798,12 @@ impl ViewerApp {
             let s = self.dpi_scale();
             let in_x = cx >= vl - 4.0 * s && cx <= vr + 4.0 * s;
             let has_dock = self.library.as_ref().map(|l| l.len() > 1).unwrap_or(false);
-            let top_zone = (52.0 * s).min(vh * 0.34);
-            let bot_entry = (78.0 * s).min(vh * 0.36);
+            let top_zone = (44.0 * s).min(vh * 0.24);
+            let bot_entry = (36.0 * s).min(vh * 0.18);
             let bot_stay = if has_dock {
-                (160.0 * s).min(vh * 0.54)
+                (154.0 * s).min(vh * 0.50)
             } else {
-                (78.0 * s).min(vh * 0.36)
+                (58.0 * s).min(vh * 0.26)
             };
             let bot_zone = if self.bot_osc_visible { bot_stay } else { bot_entry };
             let (want_top, want_bot) = match self.config.general.auto_hide_osc {
@@ -3745,6 +3823,9 @@ impl ViewerApp {
             }
             self.set_top_osc_visible(want_top);
             self.set_bot_osc_visible(want_bot);
+            if !want_bot {
+                self.reset_dock_tip(false);
+            }
         }
         prev_top != self.top_osc_visible || prev_bot != self.bot_osc_visible
     }
@@ -3884,6 +3965,8 @@ impl ViewerApp {
                     playlist_scroll_pos: self.playlist_scroll_spring.val,
                     dock_scroll_pos: self.dock_scroll_pos,
                     dock_wrap_shake_px: 0.0,
+                    dock_tip_item: None,
+                    dock_tip_alpha: 0.0,
                     loop_folder: self.config.general.loop_folder,
                 };
                 if let Some((k_lo, k_hi, indices)) = dock_visible_indices(&probe_osc) {
@@ -3947,6 +4030,8 @@ impl ViewerApp {
                 self.dock_wrap_shake_dir,
                 self.dpi_scale(),
             ),
+            dock_tip_item: self.dock_tip_shown_idx,
+            dock_tip_alpha: self.dock_tip_alpha,
             loop_folder: self.config.general.loop_folder,
         };
         let corner_radius = if self.current_image.is_some() || self.is_fullscreen {
@@ -4172,6 +4257,7 @@ impl ViewerApp {
         let fast_spin = elapsed.map(|d| d < Duration::from_millis(75)).unwrap_or(false);
         self.dock_last_wheel_at = Some(now);
         self.reset_osc_hide_timer();
+        self.reset_dock_tip(false);
 
         let loop_f = self.config.general.loop_folder;
         let Some((target_idx, step)) = compute_dock_wheel_step(
@@ -4267,6 +4353,7 @@ impl ViewerApp {
                 self.dock_scroll_vel = 0.0;
                 self.dock_scroll_target = None;
                 self.dock_wheel_accum = 0;
+                self.reset_dock_tip(true);
                 self.locked_viewport = None;
                 self.menu_anchor_rect = None;
                 self.zoom_anim_union_bounds = None;
@@ -4280,6 +4367,7 @@ impl ViewerApp {
     fn close_current_media(&mut self) {
         self.stop_anim_timer();
         self.cancel_zoom_settle_timer();
+        self.reset_dock_tip(true);
         self.win_zoom_anim = false;
         self.zoom_envelope_active = false;
         self.zoom_anim_union_bounds = None;
@@ -4388,6 +4476,7 @@ impl ViewerApp {
 
     fn open_preferences_window(&mut self, tab: PrefsTab) {
         self.settle_zoom_envelope_now();
+        self.reset_dock_tip(true);
         self.wallpaper_crop = None;
         let props = self.build_structured_props();
         if let Some(ref mut p) = self.prefs {
@@ -4509,6 +4598,7 @@ impl ViewerApp {
             return;
         }
         self.settle_zoom_envelope_now();
+        self.reset_dock_tip(true);
         self.prefs = None;
         self.saved_cfg_before_prefs = None;
         self.playlist_visible = false;
@@ -5971,6 +6061,7 @@ unsafe extern "system" fn wnd_proc(
                         }
                     };
                     app.drag.mode = DragMode::None;
+                    app.reset_dock_tip(false);
                     app.dock_scroll_pos = start_sc;
                     app.dock_scroll_vel = 0.0;
                     app.dock_scroll_target = None;
@@ -6552,6 +6643,7 @@ unsafe extern "system" fn wnd_proc(
                 };
                 let hit_changed = new_hit != app.hover_hit || matches!(new_hit, OscHit::ScrubBar(_));
                 app.hover_hit = new_hit;
+                app.sync_dock_tip_hover(new_hit);
                 if hit_changed {
                     app.sync_hit_spring_targets();
                 }
@@ -6574,6 +6666,7 @@ unsafe extern "system" fn wnd_proc(
                     return LRESULT(0);
                 }
                 app.hover_hit = OscHit::None;
+                app.reset_dock_tip(false);
                 app.sync_hit_spring_targets();
                 if app.current_image.is_some() && !app.scrubbing && app.dock_drag.is_none() {
                     app.set_top_osc_visible(false);
@@ -6995,7 +7088,27 @@ unsafe extern "system" fn wnd_proc(
                     if app.current_image.is_some() && app.hover_hit == OscHit::None && app.pressed_hit == OscHit::None {
                         app.set_top_osc_visible(false);
                         app.set_bot_osc_visible(false);
+                        app.reset_dock_tip(false);
                         app.needs_redraw = true;
+                    }
+                } else if wparam.0 == TIMER_DOCK_TIP_ID {
+                    let _ = KillTimer(hwnd, TIMER_DOCK_TIP_ID);
+                    if app.current_image.is_some()
+                        && app.bot_osc_visible
+                        && app.dock_drag.is_none()
+                        && !app.scrubbing
+                        && app.prefs.is_none()
+                        && app.wallpaper_crop.is_none()
+                    {
+                        if let (OscHit::ThumbDockItem(idx), Some(hidx)) =
+                            (app.hover_hit, app.dock_tip_hover_idx)
+                        {
+                            if idx == hidx {
+                                app.dock_tip_shown_idx = Some(idx);
+                                app.dock_tip_target = 1.0;
+                                app.needs_redraw = true;
+                            }
+                        }
                     }
                 } else if wparam.0 == TIMER_MODAL_ANIM_ID {
                     // Keeps dynamic wallpaper flowing continuously during DWM window move & right-click menu!
@@ -7530,8 +7643,10 @@ mod tests {
         assert_eq!(detect_wrap_seam_cross(10.5, 11.5, 52, true), 0.0);
         assert_eq!(detect_wrap_seam_cross(51.5, 52.5, 52, false), 0.0);
         assert_eq!(compute_dock_wrap_shake_px(0.0, 1.0, 1.0), 0.0);
-        assert!(compute_dock_wrap_shake_px(0.045, 1.0, 1.0) > 3.0);
-        assert!(compute_dock_wrap_shake_px(0.15, 1.0, 1.0) < -0.5);
+        assert!(compute_dock_wrap_shake_px(0.044, 1.0, 1.0) > 8.0);
+        assert!(compute_dock_wrap_shake_px(0.132, 1.0, 1.0) < -8.0);
+        assert!(compute_dock_wrap_shake_px(0.220, 1.0, 1.0) > 4.0);
+        assert!(compute_dock_wrap_shake_px(0.308, 1.0, 1.0) < -1.5);
         assert_eq!(compute_dock_wrap_shake_px(DOCK_WRAP_SHAKE_DUR, 1.0, 1.0), 0.0);
     }
 
