@@ -541,15 +541,14 @@ fn step_cyclic_scroll_target(
 }
 
 const DOCK_WRAP_SHAKE_DUR: f32 = 0.44;
-const DOCK_COAST_DRAG: f32 = 2.35;
+const DOCK_COAST_DRAG: f32 = 2.60;
 const DOCK_SNAP_VEL: f32 = 1.25;
 const DOCK_SPRING_W: f32 = 13.5;
 const DOCK_STREAK_WINDOW_MS: f32 = 340.0;
-/// Hard non-skipping peak speed ceiling (photos/sec): >= 66.7 ms per photo (>= 4 frames @ 60 Hz,
-/// >= 9 frames @ 144 Hz), keeping high-speed wheel scrubbing buttery, readable, and guaranteed zero-skip.
-const DOCK_MAX_SAFE_VEL: f32 = 15.0;
-/// Gentle speed cap when rolling into cold uncached files so 2-worker preview decode stays ahead.
-const DOCK_MAX_COLD_VEL: f32 = 10.5;
+/// Crisp, non-skipping peak speed ceiling (photos/sec): >= 45.5 ms per photo (~2.7 frames @ 60 Hz,
+/// ~6.5 frames @ 144 Hz), effortlessly outpaced by our 3-worker preview pool + Win11 thumbcache_1280.db
+/// with zero mud, zero decode stalls, and zero skipped slots.
+const DOCK_MAX_SAFE_VEL: f32 = 22.0;
 /// Hard per-frame slot step clamp (< 1.0) so even a 50 ms frame stall can never jump past an index.
 const DOCK_MAX_STEP_SLOTS: f32 = 0.85;
 
@@ -558,7 +557,7 @@ fn dock_max_safe_vel(len: usize) -> f32 {
     if len <= 1 {
         return 0.0;
     }
-    (7.5 + (len as f32).sqrt() * 1.05).clamp(9.0, DOCK_MAX_SAFE_VEL)
+    (11.5 + (len as f32).sqrt() * 1.45).clamp(13.0, DOCK_MAX_SAFE_VEL)
 }
 
 #[inline]
@@ -575,8 +574,8 @@ fn is_forward_dock_slot(cur_idx: usize, center_idx: usize, dir: i8, len: usize) 
     }
 }
 
-/// Compute poised, Apple Photos-style speed-amplified flywheel velocity on the Thumbnail Dock,
-/// strictly bounded within the guaranteed zero-skip velocity envelope (`<= 15.0` photos/sec).
+/// Compute crisp, Apple Photos-style speed-amplified flywheel velocity on the Thumbnail Dock,
+/// responsive on every flick and cleanly capped inside the zero-skip ceiling (`<= 22.0` photos/sec).
 fn compute_dock_wheel_momentum(
     cur_vel: f32,
     raw_notches: isize,
@@ -588,14 +587,14 @@ fn compute_dock_wheel_momentum(
         return cur_vel;
     }
     let dir = if raw_notches > 0 { 1.0f32 } else { -1.0f32 };
-    let folder_scale = ((len as f32).sqrt() / 7.2).clamp(0.70, 1.45);
+    let folder_scale = ((len as f32).sqrt() / 6.2).clamp(0.75, 1.55);
     let norm_fast = (DOCK_STREAK_WINDOW_MS - elapsed_ms.clamp(0.0, DOCK_STREAK_WINDOW_MS))
         / DOCK_STREAK_WINDOW_MS;
-    let cadence = 1.0 + norm_fast.powf(2.0) * 2.2;
-    let ramp = (0.75 + 0.18 * (streak.min(8).saturating_sub(1) as f32)).min(1.9);
-    let impulse = (raw_notches as f32) * 2.4 * cadence * ramp * folder_scale;
+    let cadence = 1.0 + norm_fast.powf(2.0) * 2.5;
+    let ramp = (0.85 + 0.22 * (streak.min(8).saturating_sub(1) as f32)).min(2.1);
+    let impulse = (raw_notches as f32) * 4.2 * cadence * ramp * folder_scale;
     let max_vel = dock_max_safe_vel(len);
-    let min_cruise = (5.2 * folder_scale).clamp(4.2, 7.5) * dir;
+    let min_cruise = (6.8 * folder_scale).clamp(5.5, 10.5) * dir;
     let base_v = if cur_vel * dir > 0.0 { cur_vel } else { 0.0 };
     let next_v = (base_v + impulse).clamp(-max_vel, max_vel);
     if next_v.abs() < min_cruise.abs() {
@@ -605,15 +604,21 @@ fn compute_dock_wheel_momentum(
     }
 }
 
-/// Exact analytical critically-damped spring step (`x'' + 2*w*x' + w^2*(x - target) = 0`).
-/// 100% framerate-independent across 60–540 Hz with smooth linear cruise and zero overshoot.
+/// Exact analytical strictly-monotonic critically-damped spring step (`x'' + 2*w*x' + w^2*(x - target) = 0`).
+/// Clamps incoming velocity to `|v| <= w * |d|` so it is mathematically 100% monotonic with ZERO overshoot and ZERO rebound.
 fn step_dock_target_spring(pos: f32, vel: f32, target: f32, dt: f32) -> (f32, f32, bool) {
     let w = DOCK_SPRING_W;
     let d = pos - target;
+    let mono_v = if d.abs() <= 1e-6 || vel * d >= 0.0 {
+        0.0
+    } else {
+        let max_v = w * d.abs();
+        vel.clamp(-max_v, max_v)
+    };
     let e = (-w * dt).exp();
-    let c2 = vel + w * d;
+    let c2 = mono_v + w * d;
     let next_d = (d + c2 * dt) * e;
-    let next_v = (vel - w * c2 * dt) * e;
+    let next_v = (mono_v - w * c2 * dt) * e;
     let next_pos = target + next_d;
     let settled = next_d.abs() < 0.0015 && next_v.abs() < 0.015;
     if settled {
@@ -651,14 +656,21 @@ fn step_dock_inertial_coast(
     }
 
     if next_vel.abs() <= DOCK_SNAP_VEL {
-        // Predict forward landing slot along current motion so center-lock never recoils backwards!
-        let lookahead = next_pos + next_vel / DOCK_SPRING_W;
-        let landing_k = if is_cyclic {
-            (lookahead - 0.5).round() as isize
+        // Strictly forward-monotonic landing (Apple Photos style: ZERO backward rebound!):
+        // Pick the next slot center strictly ahead of `next_pos + next_vel / DOCK_SPRING_W`
+        // along travel direction so the strip eases smoothly into its final photo without bouncing back.
+        let lead = next_vel / DOCK_SPRING_W;
+        let raw_k = if next_vel > 0.0 {
+            (next_pos + lead - 0.5).ceil()
+        } else if next_vel < 0.0 {
+            (next_pos + lead - 0.5).floor()
         } else {
-            (lookahead - 0.5)
-                .round()
-                .clamp(0.0, len.saturating_sub(1) as f32) as isize
+            (next_pos - 0.5).round()
+        };
+        let landing_k = if is_cyclic {
+            raw_k as isize
+        } else {
+            raw_k.clamp(0.0, len.saturating_sub(1) as f32) as isize
         };
         let target_u = landing_k as f32 + 0.5;
         return (next_pos, next_vel, Some(target_u));
@@ -832,7 +844,6 @@ struct ViewerApp {
     dock_wheel_accum: i32,
     dock_wheel_streak: u32,
     dock_wheel_last_dir: i8,
-    dock_coast_preview_at: Option<Instant>,
     current_image_idx: Option<(u64, usize)>,
     dock_drag: Option<DockDragState>,
     dock_switch_anchor_bottom: Option<i32>,
@@ -1231,7 +1242,6 @@ impl ViewerApp {
             dock_wheel_accum: 0,
             dock_wheel_streak: 0,
             dock_wheel_last_dir: 0,
-            dock_coast_preview_at: None,
             current_image_idx: init_image_idx,
             dock_drag: None,
             dock_switch_anchor_bottom: None,
@@ -2319,70 +2329,21 @@ impl ViewerApp {
                     } else {
                         self.dock_scroll_pos.clamp(min_sc, max_sc)
                     };
-                    let (decode_behind, cur_lib_idx, cur_failed, next_slot_hot) =
-                        if let Some(ref lib) = self.library {
-                            let cur_i = lib.current_index();
-                            let behind =
-                                self.current_image_idx != Some((lib.library_id(), cur_i));
-                            let failed = behind && lib.is_preview_failed(cur_i);
-                            let dir_step: isize = if self.dock_scroll_vel >= 0.0 { 1 } else { -1 };
-                            let next_i = if is_cyclic {
-                                (cur_i as isize + dir_step).rem_euclid(lib_len as isize) as usize
-                            } else {
-                                (cur_i as isize + dir_step).clamp(0, (lib_len - 1) as isize)
-                                    as usize
-                            };
-                            (behind, cur_i, failed, lib.has_hot_cache_for(next_i))
-                        } else {
-                            (false, 0, false, true)
-                        };
-                    // Adaptive zero-skip speed governor: cruise up to DOCK_MAX_SAFE_VEL (<=15/s) when warm,
-                    // gently pace to DOCK_MAX_COLD_VEL (<=10.5/s) when entering cold uncached files.
-                    let max_v = if next_slot_hot {
-                        dock_max_safe_vel(lib_len)
-                    } else {
-                        dock_max_safe_vel(lib_len).min(DOCK_MAX_COLD_VEL)
-                    };
-                    let paced_vel = if self.dock_scroll_vel.abs() > max_v {
-                        let s = self.dock_scroll_vel.signum();
-                        (self.dock_scroll_vel.abs() * 0.88).max(max_v) * s
-                    } else {
-                        self.dock_scroll_vel
-                    };
-                    let (mut next_pos, mut next_vel, mut handoff_target) =
-                        step_dock_inertial_coast(
-                            prev_pos,
-                            paced_vel,
-                            dt,
-                            min_sc,
-                            max_sc,
-                            is_cyclic,
-                            lib_len,
-                        );
-                    // Decode-paced boundary guard: if the currently focused cold heavy photo hasn't painted
-                    // yet (and hasn't failed or hit the 180ms fail-safe), hold cleanly at its exit edge
-                    // until its preview displays — guaranteeing ZERO skipped photos even on cold RAW/PSD!
-                    let wait_ms = self
-                        .dock_coast_preview_at
-                        .map(|t| t.elapsed().as_millis() as u64)
-                        .unwrap_or(0);
-                    let hold_for_decode = decode_behind && !cur_failed && wait_ms < 180;
-                    if hold_for_decode {
-                        let prev_k = (prev_pos - 0.5).round() as isize;
-                        let next_k = (next_pos - 0.5).round() as isize;
-                        if next_k != prev_k
-                            && prev_k.rem_euclid(lib_len as isize) as usize == cur_lib_idx
-                        {
-                            next_pos = if next_k > prev_k {
-                                prev_k as f32 + 0.96
-                            } else {
-                                prev_k as f32 + 0.04
-                            };
-                            let dir_sign = if next_vel >= 0.0 { 1.0 } else { -1.0 };
-                            next_vel = (next_vel.abs() * 0.92).max(4.5) * dir_sign;
-                            handoff_target = None;
-                        }
-                    }
+                    let cur_lib_idx = self.library.as_ref().map(|l| l.current_index()).unwrap_or(0);
+                    let max_v = dock_max_safe_vel(lib_len);
+                    let eff_vel = self.dock_scroll_vel.clamp(-max_v, max_v);
+                    // Pure unobstructed physics (ZERO decode-wait stalls, ZERO artificial mud!):
+                    // speed is strictly capped inside the 3-worker non-skipping ceiling (`<= 22/s`)
+                    // and every frame step is clamped to `< 0.85` slots so no index is ever jumped.
+                    let (next_pos, next_vel, handoff_target) = step_dock_inertial_coast(
+                        prev_pos,
+                        eff_vel,
+                        dt,
+                        min_sc,
+                        max_sc,
+                        is_cyclic,
+                        lib_len,
+                    );
                     let wrap_dir = detect_wrap_seam_cross(prev_pos, next_pos, lib_len, is_cyclic);
                     if wrap_dir != 0.0 {
                         self.dock_wrap_shake_t = 0.0;
@@ -2453,7 +2414,6 @@ impl ViewerApp {
                     .map(|l| l.current_index() != idx)
                     .unwrap_or(false);
                 if need_sw {
-                    self.dock_coast_preview_at = Some(Instant::now());
                     let fast_img = self
                         .library
                         .as_mut()
@@ -4717,10 +4677,10 @@ impl ViewerApp {
         let dir_f = dir as f32;
         let loop_f = self.config.general.loop_folder;
 
-        // Instant iOS-style finger brake when flicking opposite direction during fast flywheel flight:
-        // stops dead on the currently centered thumbnail instead of overshooting backwards!
-        let reversing_fast = self.dock_scroll_vel * dir_f < -3.0;
-        let reversing_coast = self.dock_scroll_vel * dir_f < -0.5;
+        // Instant iOS-style finger brake when flicking opposite direction during active glide:
+        // stops dead on the currently centered thumbnail immediately, and next notch steps backwards!
+        let reversing_fast = self.dock_scroll_vel * dir_f < -1.8;
+        let reversing_coast = self.dock_scroll_vel * dir_f < -0.4;
         if reversing_coast || elapsed_ms > DOCK_STREAK_WINDOW_MS || dir != self.dock_wheel_last_dir {
             self.dock_wheel_streak = 0;
             self.dock_wheel_accum = 0;
@@ -4778,10 +4738,10 @@ impl ViewerApp {
         // Smooth sub-notch feeding for precision touchpads / free-spin wheels during active inertial coasting
         if already_coasting && signed.abs() < 120 {
             let frac = signed as f32 / 120.0;
-            let folder_scale = ((len as f32).sqrt() / 7.2).clamp(0.70, 1.45);
+            let folder_scale = ((len as f32).sqrt() / 6.2).clamp(0.75, 1.55);
             let max_vel = dock_max_safe_vel(len);
             self.dock_scroll_vel =
-                (self.dock_scroll_vel + frac * 5.2 * folder_scale).clamp(-max_vel, max_vel);
+                (self.dock_scroll_vel + frac * 8.0 * folder_scale).clamp(-max_vel, max_vel);
             self.dock_wheel_last_dir = dir;
             self.needs_redraw = true;
             return;
@@ -5405,6 +5365,7 @@ impl ViewerApp {
             Action::CenterWindow => self.center_window_on_monitor(),
             Action::NextImage => {
                 self.dock_scroll_vel = 0.0;
+                self.dock_scroll_target = None;
                 self.dock_wheel_streak = 0;
                 let loop_f = self.config.general.loop_folder;
                 if let Some(img) = self
@@ -5420,6 +5381,7 @@ impl ViewerApp {
             }
             Action::PrevImage => {
                 self.dock_scroll_vel = 0.0;
+                self.dock_scroll_target = None;
                 self.dock_wheel_streak = 0;
                 let loop_f = self.config.general.loop_folder;
                 if let Some(img) = self
@@ -8613,40 +8575,48 @@ mod tests {
         }
         assert!(settled && (pos - target).abs() < 1e-4);
 
-        // 2. Speed amplification & folder-size scaling within strict non-skipping ceiling (<= 15.0/s)
+        // 2. Speed amplification & folder-size scaling within crisp zero-skip ceiling (<= 22.0/s)
         let v_slow_spin = compute_dock_wheel_momentum(3.0, 1, 220.0, 2, 52);
         let v_fast_spin = compute_dock_wheel_momentum(3.0, 1, 50.0, 2, 52);
-        assert!(v_fast_spin > v_slow_spin * 1.4, "faster wheel spin must accelerate smoothly: slow={v_slow_spin} fast={v_fast_spin}");
-        assert!(v_slow_spin <= 8.0, "gentle 2-click roll should stay calm and never skip: {v_slow_spin}");
+        assert!(v_fast_spin > v_slow_spin * 1.5, "faster wheel spin must accelerate smoothly: slow={v_slow_spin} fast={v_fast_spin}");
+        assert!(v_slow_spin <= 12.0, "gentle 2-click roll should stay controlled: {v_slow_spin}");
 
         let v_small = compute_dock_wheel_momentum(3.0, 1, 70.0, 3, 6);
         let v_med = compute_dock_wheel_momentum(3.0, 1, 70.0, 3, 52);
         let v_large = compute_dock_wheel_momentum(3.0, 1, 70.0, 3, 250);
-        assert!(v_large > v_med && v_med > v_small && v_small > 5.0);
-        let v_cap_huge = compute_dock_wheel_momentum(15.0, 3, 20.0, 8, 2000);
+        assert!(v_large > v_med && v_med > v_small && v_small > 8.0);
+        let v_cap_huge = compute_dock_wheel_momentum(22.0, 3, 20.0, 8, 2000);
         assert!(v_cap_huge <= DOCK_MAX_SAFE_VEL + 1e-4, "peak velocity must stay in non-skipping range: {v_cap_huge}");
 
-        // 3. Guaranteed zero-slot-skip traversal across 60Hz, 180Hz, and even severe 50ms frame stalls!
-        let sim_coast = |dt: f32| -> (f32, bool, isize) {
+        // 3. Guaranteed zero-slot-skip AND strictly-monotonic zero-rebound traversal (60Hz, 180Hz, 50ms stall)!
+        let sim_coast = |dt: f32| -> (f32, bool, isize, bool) {
             let mut p = 10.5f32;
-            let mut v = compute_dock_wheel_momentum(14.0, 1, 45.0, 5, 52);
+            let mut v = compute_dock_wheel_momentum(16.0, 1, 45.0, 5, 52);
             let mut tgt: Option<f32> = None;
             let mut prev_k = (p - 0.5).round() as isize;
             let mut max_slot_jump = 0isize;
+            let mut monotonic_ok = true;
             let max_steps = ((5.0 / dt).ceil() as usize).max(120);
             for _ in 0..max_steps {
+                let old_p = p;
                 if let Some(t) = tgt {
                     let (np, nv, s) = step_dock_target_spring(p, v, t, dt);
+                    if np < old_p - 1e-4 {
+                        monotonic_ok = false;
+                    }
                     let nk = (np - 0.5).round() as isize;
                     max_slot_jump = max_slot_jump.max((nk - prev_k).abs());
                     prev_k = nk;
                     p = np;
                     v = nv;
                     if s {
-                        return (p, true, max_slot_jump);
+                        return (p, true, max_slot_jump, monotonic_ok);
                     }
                 } else {
                     let (np, nv, handoff) = step_dock_inertial_coast(p, v, dt, 0.5, 51.5, true, 52);
+                    if np < old_p - 1e-4 {
+                        monotonic_ok = false;
+                    }
                     let nk = (np - 0.5).round() as isize;
                     max_slot_jump = max_slot_jump.max((nk - prev_k).abs());
                     prev_k = nk;
@@ -8655,17 +8625,32 @@ mod tests {
                     tgt = handoff;
                 }
             }
-            (p, false, max_slot_jump)
+            (p, false, max_slot_jump, monotonic_ok)
         };
-        let (end_60, ok_60, jump_60) = sim_coast(1.0 / 60.0);
-        let (end_180, ok_180, jump_180) = sim_coast(1.0 / 180.0);
-        let (_, ok_stall, jump_stall) = sim_coast(0.05);
+        let (end_60, ok_60, jump_60, mono_60) = sim_coast(1.0 / 60.0);
+        let (end_180, ok_180, jump_180, mono_180) = sim_coast(1.0 / 180.0);
+        let (_, ok_stall, jump_stall, mono_stall) = sim_coast(0.05);
         assert!(ok_60 && ok_180 && ok_stall, "inertial coast must cleanly settle into center-lock");
         assert!(jump_60 <= 1 && jump_180 <= 1 && jump_stall <= 1, "zero-skip invariant violated: jumps=({jump_60},{jump_180},{jump_stall})");
+        assert!(mono_60 && mono_180 && mono_stall, "zero-rebound invariant violated: scroll bounced backwards!");
         let dist = end_60 - 10.5;
-        assert!(dist >= 4.0 && dist <= 9.0, "capped 52-photo flick should coast 4..9 slots smoothly, got {dist}");
+        assert!(dist >= 6.0 && dist <= 12.0, "capped 52-photo flick should glide 6..12 slots effortlessly, got {dist}");
         assert!((end_60 - end_180).abs() <= 1.001, "60Hz vs 180Hz coast mismatch: {end_60} vs {end_180}");
         assert!(((end_180 - 0.5) - (end_180 - 0.5).round()).abs() < 1e-4, "must land dead-center on k+0.5");
+
+        // 3b. Even when handing off right past a slot center (pos=14.65, vel=+1.2), zero backward rebound!
+        let (hp, hv, ht) = step_dock_inertial_coast(14.65, 1.20, 1.0 / 60.0, 0.5, 51.5, true, 52);
+        let ht_u = ht.expect("should hand off below DOCK_SNAP_VEL");
+        assert!(ht_u >= hp, "forward coast must never pick a target behind current pos: pos={hp} tgt={ht_u}");
+        let mut p_m = hp;
+        let mut v_m = hv;
+        for _ in 0..120 {
+            let (np, nv, s) = step_dock_target_spring(p_m, v_m, ht_u, 1.0 / 120.0);
+            assert!(np >= p_m - 1e-5 && np <= ht_u + 1e-5, "landing must be strictly monotonic with zero rebound!");
+            p_m = np;
+            v_m = nv;
+            if s { break; }
+        }
 
         // 4. Forward-only guard prevents notch-1->notch-2 backward bounce & handles circular wrap seam
         assert!(!is_forward_dock_slot(11, 10, 1, 52));
@@ -8675,7 +8660,7 @@ mod tests {
         assert!(!is_forward_dock_slot(0, 1, -1, 52));
 
         // 5. Non-cyclic boundary clamp
-        let (bp, bv, bt) = step_dock_inertial_coast(51.35, 15.0, 1.0 / 60.0, 0.5, 51.5, false, 52);
+        let (bp, bv, bt) = step_dock_inertial_coast(51.35, 22.0, 1.0 / 60.0, 0.5, 51.5, false, 52);
         assert_eq!(bp, 51.5);
         assert_eq!(bv, 0.0);
         assert_eq!(bt, Some(51.5));

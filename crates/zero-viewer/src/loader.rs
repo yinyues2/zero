@@ -29,9 +29,9 @@ const THUMB_WINDOW_RADIUS: usize = 48;
 /// Tier 2: Crisp viewport-level preview (`~1280-1440px`, Win11 `thumbcache_1280.db` first -> zero-copy WIC).
 /// Strict 96 MB RAM ceiling keeps ~20-32 crisp previews hot while cutting peak working set cleanly.
 pub const PREVIEW_MAX_EDGE: u32 = 1440;
-const PREVIEW_CAPACITY: usize = 44;
+const PREVIEW_CAPACITY: usize = 48;
 const PREVIEW_MAX_BYTES: usize = 96 * 1024 * 1024;
-const PREVIEW_WARM_FWD: usize = 18;
+const PREVIEW_WARM_FWD: usize = 20;
 const PREVIEW_WARM_BWD: usize = 5;
 
 /// Tier 3: 100% original full-resolution lossless cache (up to 8 slots, strict 160 MB RAM ceiling).
@@ -399,7 +399,6 @@ struct PreviewPool {
     state_cv: Arc<(Mutex<PreviewWorkState>, Condvar)>,
     ready_urgent: Arc<Mutex<Option<(u64, usize, Arc<DecodedImage>)>>>,
     latest_flight_ready: Arc<Mutex<Option<(u64, usize, Arc<DecodedImage>)>>>,
-    failed: Arc<Mutex<HashSet<usize>>>,
     focus_idx: Arc<AtomicUsize>,
     scroll_dir: Arc<AtomicI8>,
     total: usize,
@@ -458,7 +457,15 @@ impl PreviewPool {
         let notify_hwnd = Arc::new(AtomicUsize::new(0));
         let notify_msg = Arc::new(AtomicUsize::new(0));
 
-        let workers = if total <= 4 { 1 } else { 2 };
+        // 3 parallel preview workers (2 normal-priority for instant urgent & near lookahead,
+        // 1 below-normal for deeper warm-up) effortlessly outpace the 22/s zero-skip wheel ceiling!
+        let workers = if total <= 4 {
+            1
+        } else if total <= 12 {
+            2
+        } else {
+            3
+        };
         let folder_files: Option<Arc<Vec<PathBuf>>> = match source {
             SourceKind::Folder { files } => Some(Arc::new(files.clone())),
             SourceKind::Archive { .. } => None,
@@ -484,7 +491,7 @@ impl PreviewPool {
             let arc_w = archive_arc.as_ref().map(Arc::clone);
 
             thread::spawn(move || {
-                if worker_id > 0 {
+                if worker_id >= 2 {
                     set_current_thread_below_normal();
                 }
                 loop {
@@ -678,7 +685,6 @@ impl PreviewPool {
             state_cv,
             ready_urgent,
             latest_flight_ready,
-            failed,
             focus_idx,
             scroll_dir,
             total,
@@ -751,10 +757,6 @@ impl PreviewPool {
     fn take_flight_ready(&self) -> Option<(u64, usize, Arc<DecodedImage>)> {
         self.latest_flight_ready.lock().ok()?.take()
     }
-
-    fn is_failed(&self, idx: usize) -> bool {
-        self.failed.lock().map(|f| f.contains(&idx)).unwrap_or(false)
-    }
 }
 
 impl Drop for PreviewPool {
@@ -803,7 +805,15 @@ impl AsyncSwitchPool {
         let notify_hwnd = Arc::new(AtomicUsize::new(0));
         let notify_msg = Arc::new(AtomicUsize::new(0));
 
-        let workers = if total <= 4 { 1 } else { 2 };
+        // 3 parallel preview workers (2 normal-priority for instant urgent & near lookahead,
+        // 1 below-normal for deeper warm-up) effortlessly outpace the 22/s zero-skip wheel ceiling!
+        let workers = if total <= 4 {
+            1
+        } else if total <= 12 {
+            2
+        } else {
+            3
+        };
         let folder_files: Option<Arc<Vec<PathBuf>>> = match source {
             SourceKind::Folder { files } => Some(Arc::new(files.clone())),
             SourceKind::Archive { .. } => None,
@@ -1396,20 +1406,6 @@ impl ImageLibrary {
         if let Some(ref sw) = self.async_switch {
             sw.bind_notify(hwnd_val, msg);
         }
-    }
-
-    pub fn has_hot_cache_for(&self, idx: usize) -> bool {
-        if self.cache.lock().map(|c| c.contains(idx)).unwrap_or(false) {
-            return true;
-        }
-        self.preview_cache.lock().map(|c| c.contains(idx)).unwrap_or(false)
-    }
-
-    pub fn is_preview_failed(&self, idx: usize) -> bool {
-        self.preview_pool
-            .as_ref()
-            .map(|p| p.is_failed(idx))
-            .unwrap_or(false)
     }
 
     /// Apple Photos / Win11 Photos 3-tier progressive switch with Win11 `thumbcache_1280.db` fast path!

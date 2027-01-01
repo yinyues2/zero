@@ -4,7 +4,7 @@
 
 **Ultra-Fast Native Borderless Image Viewer for Windows 11**
 
-[![Release](https://img.shields.io/badge/Release-v1.2.14-eb457d?style=flat-square)](https://github.com/yinyues2/zero/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v1.2.15-eb457d?style=flat-square)](https://github.com/yinyues2/zero/releases/latest)
 [![Platform](https://img.shields.io/badge/Windows%2011-x64-0078d4?style=flat-square&logo=windows11&logoColor=white)](https://github.com/yinyues2/zero/releases/latest)
 [![Built with Rust](https://img.shields.io/badge/Rust-Direct3D%2011%20%2B%20DComp-dea584?style=flat-square&logo=rust&logoColor=white)](./Cargo.toml)
 [![Formats](https://img.shields.io/badge/Formats-55%2B%20Native%20%2B%20Shell%20Thumbs-16a34a?style=flat-square)](#supported-formats-55-formats--explorer-thumbnails)
@@ -13,7 +13,7 @@
 
 [简体中文](./README.md) · **English**
 
-[⬇️ Download v1.2.14 Portable](https://github.com/yinyues2/zero/releases/latest) · [✨ Screenshots](#screenshots) · [🌐 Languages](#7-languages-with-os-auto-detection) · [⌨️ Controls](#default-mouse--keyboard-controls) · [🛠️ Build from Source](#build-from-source)
+[⬇️ Download v1.2.15 Portable](https://github.com/yinyues2/zero/releases/latest) · [✨ Screenshots](#screenshots) · [🌐 Languages](#7-languages-with-os-auto-detection) · [⌨️ Controls](#default-mouse--keyboard-controls) · [🛠️ Build from Source](#build-from-source)
 
 <br/>
 
@@ -156,7 +156,7 @@ On first launch, Zero automatically detects your Windows UI language (`GetUserDe
   - Move into the comfortable lower-edge trigger zone (`118dp`, aligned with the 2nd-tallest thumbnail height) to reveal the centered control capsule and borderless, shadowless thumbnail strip.
   - **Windows 11 Native Thumbnail Cache Integration + Zero-Skip Flywheel + Parallel Cold-Start**:
     - Queries Windows 11's built-in `thumbcache_256.db` & `thumbcache_1280.db` directly via `IShellItemImageFactory` (`SIIGBF_INCACHEONLY`, **`0.2–0.5 ms`**, zero file locks — seamlessly sharing cached thumbnails for both native formats and all 30+ extra formats provided by embedded `ZeroThumb.dll` with zero duplicate disk database!), falling back cleanly to zero-copy `IWICStream` + WIC DCT/Fant scaling on misses.
-    - **Parallel Zero-Contention Cold Start + Guaranteed Zero-Skip Speed Ceiling**: First-image preview decode, sibling directory scan, and D3D11/DirectComposition initialization execute in parallel while deferring background warmers until after `ShowWindow()`. High-speed Dock wheel scrubbing is strictly capped within a readable zero-skip envelope (**`<= 15 photos/sec` warm / `<= 10.5 photos/sec` cold**), enforces a `< 1` slot per-frame step guard, and softly holds at a slot's exit boundary until any cold heavy photo finishes painting — guaranteeing zero skipped photos even on cold RAW/PSD folders (`96 MB` Preview / `160 MB` Full / `128 MB` GPU texture ring cache).
+    - **Parallel Zero-Contention Cold Start + Unobstructed 22/s Zero-Skip & Zero-Rebound Scrubbing**: First-image preview decode, sibling directory scan, and D3D11/DirectComposition initialization execute in parallel while deferring background warmers until after `ShowWindow()`. High-speed Dock wheel scrubbing runs completely unobstructed (zero decode-brake mud) while capping peak velocity cleanly inside **`<= 22 photos/sec`** backed by a **3-worker parallel preview pool** (`+20` forward lookahead), `< 0.85` slot/frame step guard, strictly monotonic zero-rebound settling onto the final card, and instant interruptibility via reverse scroll, click, or hotkeys (`96 MB` Preview / `160 MB` Full / `128 MB` GPU texture ring cache).
   - **Deep Windows 11 Native Integration (True HDR · Pinch-to-Zoom · Native Print · Cloud Guard)**:
     - **True 16-bit Float `scRGB` HDR Pipeline**: Detects Windows 11 HDR monitors via `IDXGIOutput6` and calibrates to the exact OS `SDRWhiteLevel` slider — automatically promoting `.exr`, `.hdr`, and floating-point WIC HDR images to `R16G16B16A16_FLOAT` scRGB with calibrated sRGB→scRGB UI compositing (zero overhead on SDR displays).
     - **Precision Touchpad & Touchscreen Two-Finger Pinch Zoom**: Smooth continuous pinch-to-zoom for Windows 11 Precision Touchpads (`MK_CONTROL` fractional wheel) and native `WM_POINTER` (`PT_TOUCH`) touchscreens with midpoint-anchored zoom & two-finger pan.
@@ -196,7 +196,7 @@ On first launch, Zero automatically detects your Windows UI language (`GetUserDe
 
 ## Quick Start
 
-1. Download `Zero-v1.2.14-win11-x64.zip` from [GitHub Releases](https://github.com/yinyues2/zero/releases/latest) (portable, no installer, no background service).
+1. Download `Zero-v1.2.15-win11-x64.zip` from [GitHub Releases](https://github.com/yinyues2/zero/releases/latest) (portable, no installer, no background service).
 2. Extract anywhere and launch `Zero.exe`, or drag & drop any image, folder, or `.cbz`/`.zip` archive onto the window. Future updates can be installed in one click via **`F5 → About → Check Updates`** while preserving your `zero.toml`.
 3. Press `F5 → System` to toggle **"Open with Zero"** in Explorer's context menu, Windows Default App registration, or missing-format Explorer thumbnails (`HKCU`-only, no admin required, cleanly removed when turned off).
 
