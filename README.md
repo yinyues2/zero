@@ -4,7 +4,7 @@
 
 **Windows 11 原生极速无边框图片查看器**
 
-[![Release](https://img.shields.io/badge/Release-v1.2.13-eb457d?style=flat-square)](https://github.com/yinyues2/zero/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v1.2.14-eb457d?style=flat-square)](https://github.com/yinyues2/zero/releases/latest)
 [![Platform](https://img.shields.io/badge/Windows%2011-x64-0078d4?style=flat-square&logo=windows11&logoColor=white)](https://github.com/yinyues2/zero/releases/latest)
 [![Built with Rust](https://img.shields.io/badge/Rust-Direct3D%2011%20%2B%20DComp-dea584?style=flat-square&logo=rust&logoColor=white)](./Cargo.toml)
 [![Formats](https://img.shields.io/badge/Formats-55%2B%20Native%20%2B%20Shell%20Thumbs-16a34a?style=flat-square)](#支持格式全景55-格式原片直出--资源管理器缩略图)
@@ -13,7 +13,7 @@
 
 **简体中文** · [English](./README.en.md)
 
-[⬇️ 下载 v1.2.13 便携绿色版](https://github.com/yinyues2/zero/releases/latest) · [✨ 界面预览](#界面预览) · [🌐 多语言支持](#7-国语言原生适配与实时热切换) · [⌨️ 键鼠操作](#默认键鼠操作) · [🛠️ 从源码构建](#从源码构建)
+[⬇️ 下载 v1.2.14 便携绿色版](https://github.com/yinyues2/zero/releases/latest) · [✨ 界面预览](#界面预览) · [🌐 多语言支持](#7-国语言原生适配与实时热切换) · [⌨️ 键鼠操作](#默认键鼠操作) · [🛠️ 从源码构建](#从源码构建)
 
 <br/>
 
@@ -156,7 +156,7 @@ Zero 首次启动自动识别 Windows 系统显示语言（`GetUserDefaultUILang
   - 打开图片默认 100% 纯净无遮挡；鼠标移至底部（`118dp` 舒适触发高度，齐平第二高缩略图，兼顾顺手唤出与画面观感）即唤出居中控制胶囊与无外框、无底部灰影的缩略图栏。
   - **Win11 系统缩略图缓存互补直读 + 三级金字塔零跳帧飞轮（并行冷启动真秒开）**：
     - 优先通过 Win11 原生 `IShellItemImageFactory`（`SIIGBF_INCACHEONLY`）在 **`0.2~0.5 ms`** 内零锁直读系统自带 `thumbcache_256.db` / `thumbcache_1280.db`（同时直接复用内嵌 `ZeroThumb.dll` 写入系统缓存的 30+ 新增格式，不重复自建磁盘库），未命中时无缝回退至零拷贝 `IWICStream` + WIC DCT/Fant 缩尺快解。
-    - 冷启动双击新图时 **CPU 首图快解、目录扫描与 GPU/DirectComposition 初始化多路并行**，首帧上屏后再启动后台预热池且跳过未展示的欢迎壁纸加载，实现真正点开即现；高速甩动滚轮启用「零跳帧飞行通道」，绝不丢弃刚解好的中间预览，停稳/放大瞬间零闪烁原位热替换 100% 原片（严控 `96 MB` 预览 / `160 MB` 原片 / `128 MB` GPU 纹理环缓存）。
+    - 冷启动双击新图时 **CPU 首图快解、目录扫描与 GPU/DirectComposition 初始化多路并行**，首帧上屏后再启动后台预热池且跳过未展示的欢迎壁纸加载，实现真正点开即现；滚轮快滑内置**零跳图安全极速封顶（`≤15 张/秒`，冷图自动柔降速至 `≤10.5 张/秒`）+ 单帧不跨格锁步 + 未解完冷图出格边界等待保护**，确保高速连续翻图既丝滑顺手、又绝不漏看或跳过任何一张照片，停稳/放大瞬间零闪烁原位热替换 100% 原片（严控 `96 MB` 预览 / `160 MB` 原片 / `128 MB` GPU 纹理环缓存）。
   - **深度原生 Windows 11 生态融合（真 HDR · 触屏/触控板捏合 · 原生打印 · 云盘防误下载）**：
     - **Win11 真 HDR（16-bit 浮点 `scRGB`）**：通过 `IDXGIOutput6` 自动识别开启 HDR 的显示器并读取系统 `SDRWhiteLevel` 亮度滑块，浏览 `.exr` / `.hdr` / 浮点 HDR 图片时自动切入 `R16G16B16A16_FLOAT` 广色域高动态范围输出（UI 自动做精确 sRGB→scRGB 白点校准绝不发灰，普通 SDR 屏零开销自动旁路）。
     - **触控板 & 触屏双指捏合缩放**：原生响应 Win11 精密触控板连续捏合与 `WM_POINTER`（`PT_TOUCH`）触屏双指捏合缩放 + 双指平移，缩放中心严丝合缝锁定于双指中点。
@@ -208,7 +208,7 @@ Zero 首次启动自动识别 Windows 系统显示语言（`GetUserDefaultUILang
 
 ## 快速上手
 
-1. 前往 [GitHub Releases](https://github.com/yinyues2/zero/releases/latest) 下载 `Zero-v1.2.13-win11-x64.zip`（便携绿色版，解压即用，不写后台服务）。
+1. 前往 [GitHub Releases](https://github.com/yinyues2/zero/releases/latest) 下载 `Zero-v1.2.14-win11-x64.zip`（便携绿色版，解压即用，不写后台服务）。
 2. 双击运行 `Zero.exe`，或直接将图片、文件夹、`.cbz`/`.zip` 拖入窗口即可查看。后续更新可在 **`F5 → 关于 → 检查更新`** 一键自动升级，无需手动覆盖，原有 `zero.toml` 完整保留并自动兼容新版。
 3. 如需开启右键菜单「在 Zero 中打开」、设为 Windows 默认看图程序或补全资源管理器缺失格式缩略图，按 `F5` 打开「设置 → 关联」一键开关（仅当前用户 `HKCU`，无需管理员权限，关闭即零残留清理）。
 
