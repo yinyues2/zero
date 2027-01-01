@@ -44,6 +44,15 @@ struct ThumbPool {
 
 impl ThumbPool {
     fn spawn(source: &SourceKind, initial_focus: usize, decode_opts: DecodeOptions) -> Option<Self> {
+        Self::spawn_seeded(source, initial_focus, decode_opts, HashMap::new())
+    }
+
+    fn spawn_seeded(
+        source: &SourceKind,
+        initial_focus: usize,
+        decode_opts: DecodeOptions,
+        seed_thumbs: HashMap<usize, Arc<DecodedThumb>>,
+    ) -> Option<Self> {
         let total = match source {
             SourceKind::Folder { files } => files.len(),
             SourceKind::Archive { archive, .. } => archive.len(),
@@ -52,7 +61,7 @@ impl ThumbPool {
             return None;
         }
 
-        let thumbs = Arc::new(Mutex::new(HashMap::<usize, Arc<DecodedThumb>>::new()));
+        let thumbs = Arc::new(Mutex::new(seed_thumbs));
         let ready_seq = Arc::new(AtomicU64::new(1));
         let in_flight = Arc::new(Mutex::new(HashSet::new()));
         let focus_idx = Arc::new(AtomicUsize::new(initial_focus.min(total - 1)));
@@ -592,6 +601,28 @@ impl LruCache {
         self.map.clear();
         self.total_bytes = 0;
     }
+
+    /// Remove `deleted_idx` and shift all higher indices `k > deleted_idx` down by 1,
+    /// keeping neighbor decoded full images instantaneously hot in RAM with zero re-decode!
+    fn remove_and_shift(&mut self, deleted_idx: usize) {
+        if let Some(removed) = self.map.remove(&deleted_idx) {
+            self.total_bytes = self.total_bytes.saturating_sub(approx_image_bytes(&removed));
+        }
+        let mut new_map = HashMap::with_capacity(self.map.len());
+        for (k, v) in self.map.drain() {
+            let nk = if k > deleted_idx { k - 1 } else { k };
+            new_map.insert(nk, v);
+        }
+        self.map = new_map;
+        let mut new_order = VecDeque::with_capacity(self.order.len());
+        for k in self.order.drain(..) {
+            if k == deleted_idx {
+                continue;
+            }
+            new_order.push_back(if k > deleted_idx { k - 1 } else { k });
+        }
+        self.order = new_order;
+    }
 }
 
 impl ImageLibrary {
@@ -754,9 +785,13 @@ impl ImageLibrary {
     }
 
     fn respawn_thumb_pool(&mut self) {
+        self.respawn_thumb_pool_seeded(HashMap::new());
+    }
+
+    fn respawn_thumb_pool_seeded(&mut self, seed_thumbs: HashMap<usize, Arc<DecodedThumb>>) {
         self.library_id = NEXT_LIBRARY_ID.fetch_add(1, Ordering::Relaxed);
         self.prefetch_worker = PrefetchWorker::spawn(&self.source, self.decode_opts, Arc::clone(&self.cache));
-        self.thumb_pool = ThumbPool::spawn(&self.source, self.index, self.decode_opts);
+        self.thumb_pool = ThumbPool::spawn_seeded(&self.source, self.index, self.decode_opts, seed_thumbs);
         self.async_switch = AsyncSwitchPool::spawn(
             self.library_id,
             &self.source,
@@ -805,6 +840,74 @@ impl ImageLibrary {
         }
         self.respawn_thumb_pool();
         true
+    }
+
+    pub fn is_archive(&self) -> bool {
+        matches!(self.source, SourceKind::Archive { .. })
+    }
+
+    pub fn current_file_path(&self) -> Option<PathBuf> {
+        match &self.source {
+            SourceKind::Folder { files } => files.get(self.index).cloned(),
+            SourceKind::Archive { .. } => None,
+        }
+    }
+
+    /// Removes the current image entry after it has been deleted/recycled, shifts all already-decoded
+    /// RAM caches and thumbnails (`k > deleted_idx -> k - 1`) for zero-flicker instant UI update,
+    /// and loads the next (or previous) image in the folder.
+    /// Returns `Ok(Some(img))` if another image remains, or `Ok(None)` if the folder is now empty.
+    pub fn remove_current_and_advance(&mut self) -> Result<Option<Arc<DecodedImage>>, String> {
+        let deleted_idx = self.index;
+        let new_len = match &mut self.source {
+            SourceKind::Folder { files } => {
+                if deleted_idx < files.len() {
+                    files.remove(deleted_idx);
+                }
+                if files.is_empty() {
+                    self.index = 0;
+                    if let Ok(mut c) = self.cache.lock() {
+                        c.clear();
+                    }
+                    self.prefetch_worker = None;
+                    self.thumb_pool = None;
+                    self.async_switch = None;
+                    return Ok(None);
+                }
+                if self.index >= files.len() {
+                    self.index = files.len() - 1;
+                }
+                files.len()
+            }
+            SourceKind::Archive { .. } => {
+                return Err("archive".to_string());
+            }
+        };
+
+        // Shift full-image LRU cache so adjacent photos remain 0ms RAM hits!
+        if let Ok(mut c) = self.cache.lock() {
+            c.remove_and_shift(deleted_idx);
+        }
+
+        // Shift already-decoded thumbnail bitmaps so the Dock NEVER flashes blank placeholders!
+        let mut shifted_thumbs = HashMap::new();
+        if let Some(ref pool) = self.thumb_pool {
+            if let Ok(map) = pool.thumbs.lock() {
+                shifted_thumbs.reserve(map.len());
+                for (&k, v) in map.iter() {
+                    if k == deleted_idx {
+                        continue;
+                    }
+                    let nk = if k > deleted_idx { k - 1 } else { k };
+                    if nk < new_len {
+                        shifted_thumbs.insert(nk, Arc::clone(v));
+                    }
+                }
+            }
+        }
+
+        self.respawn_thumb_pool_seeded(shifted_thumbs);
+        self.load_current().map(Some)
     }
 
     pub fn len(&self) -> usize {
@@ -959,5 +1062,90 @@ impl ImageLibrary {
         if let Some(ref worker) = self.prefetch_worker {
             worker.schedule(targets);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_solid_bmp(path: &Path, w: u32, h: u32, bgr: [u8; 3]) {
+        let row_bytes = (w * 3 + 3) & !3;
+        let img_size = row_bytes * h;
+        let file_size = 54 + img_size;
+        let mut buf = vec![0u8; file_size as usize];
+        buf[0..2].copy_from_slice(b"BM");
+        buf[2..6].copy_from_slice(&file_size.to_le_bytes());
+        buf[10..14].copy_from_slice(&54u32.to_le_bytes());
+        buf[14..18].copy_from_slice(&40u32.to_le_bytes());
+        buf[18..22].copy_from_slice(&w.to_le_bytes());
+        buf[22..26].copy_from_slice(&h.to_le_bytes());
+        buf[26..28].copy_from_slice(&1u16.to_le_bytes());
+        buf[28..30].copy_from_slice(&24u16.to_le_bytes());
+        buf[34..38].copy_from_slice(&img_size.to_le_bytes());
+        for y in 0..h {
+            let row = 54 + (y * row_bytes) as usize;
+            for x in 0..w {
+                let p = row + (x * 3) as usize;
+                buf[p..p + 3].copy_from_slice(&bgr);
+            }
+        }
+        std::fs::write(path, buf).unwrap();
+    }
+
+    #[test]
+    fn remove_current_and_advance_shifts_cache_thumbs_and_handles_last_and_single_item() {
+        let dir = std::env::temp_dir().join(format!(
+            "zero_del_shift_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p0 = dir.join("01_red.bmp");
+        let p1 = dir.join("02_green.bmp");
+        let p2 = dir.join("03_blue.bmp");
+        write_solid_bmp(&p0, 16, 12, [0, 0, 255]);
+        write_solid_bmp(&p1, 20, 12, [0, 255, 0]);
+        write_solid_bmp(&p2, 24, 12, [255, 0, 0]);
+
+        let mut lib = ImageLibrary::open_with_options(
+            &p1,
+            SortOrder::NaturalName,
+            false,
+            DecodeOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(lib.len(), 3);
+        assert_eq!(lib.current_index(), 1);
+        // Load all 3 into LRU cache so shifting is exercised
+        let _ = lib.jump_to(0).unwrap();
+        let _ = lib.jump_to(2).unwrap();
+        let _ = lib.jump_to(1).unwrap();
+        let old_lib_id = lib.library_id();
+
+        // 1. Delete middle item (02_green.bmp, idx=1) -> advances seamlessly to 03_blue.bmp (now idx=1, width=24)
+        std::fs::remove_file(&p1).unwrap();
+        let next1 = lib.remove_current_and_advance().unwrap().expect("should have next image");
+        assert_eq!(lib.len(), 2);
+        assert_eq!(lib.current_index(), 1);
+        assert_eq!(next1.width, 24);
+        assert_eq!(lib.all_display_names(), vec!["01_red.bmp", "03_blue.bmp"]);
+        assert_ne!(lib.library_id(), old_lib_id);
+
+        // 2. Delete last item (03_blue.bmp, idx=1) -> clamps cleanly back to 01_red.bmp (idx=0, width=16)
+        std::fs::remove_file(&p2).unwrap();
+        let next2 = lib.remove_current_and_advance().unwrap().expect("should clamp to previous image");
+        assert_eq!(lib.len(), 1);
+        assert_eq!(lib.current_index(), 0);
+        assert_eq!(next2.width, 16);
+        assert_eq!(lib.all_display_names(), vec!["01_red.bmp"]);
+
+        // 3. Delete only remaining item (01_red.bmp, idx=0) -> returns Ok(None) cleanly
+        std::fs::remove_file(&p0).unwrap();
+        let next3 = lib.remove_current_and_advance().unwrap();
+        assert!(next3.is_none());
+        assert_eq!(lib.len(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

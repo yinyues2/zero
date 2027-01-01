@@ -41,6 +41,7 @@ pub enum OscHit {
     BtnOpen,
     BtnActual100,
     BtnRotateCw,
+    BtnDelete,
     BtnOsd,
     BtnPreferences,
     BtnPlaylist,
@@ -69,6 +70,7 @@ pub struct OscViewData<'a> {
     pub accent_rgb: [f32; 3],
     pub accent_fg_dark: bool,
     pub has_image: bool,
+    pub can_delete: bool,
     pub top_alpha: f32,
     pub top_slide: f32,
     pub bot_alpha: f32,
@@ -434,6 +436,9 @@ impl OscLayout {
                 candidates.push((OscHit::BtnPrev, bw));
                 candidates.push((OscHit::BtnNext, bw));
                 candidates.push((OscHit::BtnActual100, (60.0 * s).round()));
+                if data.can_delete {
+                    candidates.push((OscHit::BtnDelete, bw));
+                }
                 candidates.push((OscHit::BtnPreferences, bw));
                 candidates.push((OscHit::BtnPlaylist, bw));
 
@@ -473,7 +478,7 @@ impl OscLayout {
                 } else {
                     (36.0 * s).round()
                 };
-                let dock_w = avail_w.min(580.0 * s);
+                let dock_w = avail_w.min(610.0 * s);
                 let b = Rect4 {
                     l: (bot_cx - dock_w * 0.5).round().max(avail_l),
                     t: bot_bottom - bot_h,
@@ -502,23 +507,21 @@ impl OscLayout {
                         lx += lbtn_w;
                     }
 
-                    let right_hits: &[(OscHit, f32)] = if tier3 {
-                        &[
-                            (OscHit::BtnPlaylist, rbtn_w),
-                            (OscHit::BtnPreferences, rbtn_w),
-                            (OscHit::BtnOsd, rbtn_w),
-                            (OscHit::BtnRotateCw, rbtn_w),
-                            (OscHit::BtnActual100, (68.0 * s).round()),
-                        ]
-                    } else {
-                        &[
-                            (OscHit::BtnPlaylist, rbtn_w),
-                            (OscHit::BtnPreferences, rbtn_w),
-                            (OscHit::BtnRotateCw, rbtn_w),
-                            (OscHit::BtnActual100, (64.0 * s).round()),
-                        ]
-                    };
-                    for &(hit, rw_i) in right_hits {
+                    let mut right_hits: Vec<(OscHit, f32)> = Vec::with_capacity(6);
+                    right_hits.push((OscHit::BtnPlaylist, rbtn_w));
+                    right_hits.push((OscHit::BtnPreferences, rbtn_w));
+                    if tier3 {
+                        right_hits.push((OscHit::BtnOsd, rbtn_w));
+                    }
+                    if data.can_delete {
+                        right_hits.push((OscHit::BtnDelete, rbtn_w));
+                    }
+                    right_hits.push((OscHit::BtnRotateCw, rbtn_w));
+                    right_hits.push((
+                        OscHit::BtnActual100,
+                        if tier3 { (68.0 * s).round() } else { (64.0 * s).round() },
+                    ));
+                    for (hit, rw_i) in right_hits {
                         if rx - rw_i >= lx + 8.0 * s {
                             rx -= rw_i;
                             bot_btns.push((hit, Rect4 { l: rx, t: row_t, r: rx + rw_i, b: row_b }));
@@ -2126,6 +2129,10 @@ pub unsafe fn draw_osc_with_layout(
                     let rr = (br.bottom - br.top) * 0.5;
                     if active {
                         rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: br, radiusX: rr, radiusY: rr }, &active_pill);
+                    } else if hit == OscHit::BtnDelete {
+                        if let Ok(hb) = rt.CreateSolidColorBrush(&c(239, 68, 68, (0.28 * h_amt + 0.16 * p_amt).clamp(0.0, 0.44) * ba), None) {
+                            rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: br, radiusX: rr, radiusY: rr }, &hb);
+                        }
                     } else if let Ok(hb) = rt.CreateSolidColorBrush(&c(255, 255, 255, (0.18 * h_amt + 0.12 * p_amt).clamp(0.0, 0.32) * ba), None) {
                         rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: br, radiusX: rr, radiusY: rr }, &hb);
                     }
@@ -2176,6 +2183,33 @@ pub unsafe fn draw_osc_with_layout(
                     }
                     OscHit::BtnRotateCw => {
                         draw_glass_text(rt, "↻", &fonts.ui_12_bold, &br_slot.d2d(), &text_br, sh_a, s);
+                    }
+                    OscHit::BtnDelete => {
+                        // Crisp vector trash can icon (subtle crimson tint on hover/press)
+                        let hot = (h_amt + p_amt).clamp(0.0, 1.0);
+                        let del_owned = if hot > 0.05 {
+                            let r = (248.0 + (252.0 - 248.0) * hot).round() as u8;
+                            let g = (250.0 + (165.0 - 250.0) * hot).round() as u8;
+                            let b = (252.0 + (165.0 - 252.0) * hot).round() as u8;
+                            rt.CreateSolidColorBrush(&c(r, g, b, 0.98 * ba), None).ok()
+                        } else {
+                            None
+                        };
+                        let d_ref: &ID2D1Brush = del_owned.as_ref().map(|b| b as &ID2D1Brush).unwrap_or(t_ref);
+                        let sw = 1.32 * s;
+                        // Lid handle
+                        draw_line_s(rt, pt(cx - 1.7 * s, cy - 5.1 * s), pt(cx + 1.7 * s, cy - 5.1 * s), d_ref, icon_sh, sw, s);
+                        draw_line_s(rt, pt(cx - 1.7 * s, cy - 5.1 * s), pt(cx - 1.7 * s, cy - 3.5 * s), d_ref, icon_sh, sw, s);
+                        draw_line_s(rt, pt(cx + 1.7 * s, cy - 5.1 * s), pt(cx + 1.7 * s, cy - 3.5 * s), d_ref, icon_sh, sw, s);
+                        // Lid crossbar
+                        draw_line_s(rt, pt(cx - 4.8 * s, cy - 3.5 * s), pt(cx + 4.8 * s, cy - 3.5 * s), d_ref, icon_sh, sw, s);
+                        // Tapered bin body
+                        draw_line_s(rt, pt(cx - 3.6 * s, cy - 3.5 * s), pt(cx - 2.9 * s, cy + 4.7 * s), d_ref, icon_sh, sw, s);
+                        draw_line_s(rt, pt(cx + 3.6 * s, cy - 3.5 * s), pt(cx + 2.9 * s, cy + 4.7 * s), d_ref, icon_sh, sw, s);
+                        draw_line_s(rt, pt(cx - 2.9 * s, cy + 4.7 * s), pt(cx + 2.9 * s, cy + 4.7 * s), d_ref, icon_sh, sw, s);
+                        // Two clean vertical ribs
+                        draw_line_s(rt, pt(cx - 1.2 * s, cy - 1.4 * s), pt(cx - 1.0 * s, cy + 2.6 * s), d_ref, icon_sh, 1.15 * s, s);
+                        draw_line_s(rt, pt(cx + 1.2 * s, cy - 1.4 * s), pt(cx + 1.0 * s, cy + 2.6 * s), d_ref, icon_sh, 1.15 * s, s);
                     }
                     OscHit::BtnActual100 => {
                         draw_glass_text(
@@ -2454,6 +2488,7 @@ mod tests {
                 accent_rgb: [0.92, 0.27, 0.49],
                 accent_fg_dark: false,
                 has_image: true,
+                can_delete: true,
                 top_alpha: 1.0,
                 top_slide: 1.0,
                 bot_alpha: 1.0,
@@ -2548,6 +2583,31 @@ mod tests {
                     bot.t
                 );
             }
+            // 1b. Trash-can delete button appears cleanly in Tier 2/3 when `can_delete = true`
+            //     and is omitted when `can_delete = false` (archive items), with ZERO button overlap!
+            if w >= 420.0 && h >= 240.0 {
+                assert!(
+                    lay.bot_btns.iter().any(|(hit, _)| *hit == OscHit::BtnDelete),
+                    "size {w}x{h}: BtnDelete should be present in bottom bar when can_delete=true"
+                );
+                let mut arc_data = data.clone();
+                arc_data.can_delete = false;
+                let arc_lay = OscLayout::compute(&arc_data);
+                assert!(
+                    !arc_lay.bot_btns.iter().any(|(hit, _)| *hit == OscHit::BtnDelete),
+                    "size {w}x{h}: BtnDelete must be hidden for archive items (can_delete=false)"
+                );
+            }
+            for i in 0..lay.bot_btns.len() {
+                for j in (i + 1)..lay.bot_btns.len() {
+                    assert!(
+                        !rects_overlap(lay.bot_btns[i].1, lay.bot_btns[j].1),
+                        "size {w}x{h}: overlapping bottom bar buttons {:?} and {:?}",
+                        lay.bot_btns[i].0,
+                        lay.bot_btns[j].0
+                    );
+                }
+            }
 
             // 2. Collect every major UI rect and assert ZERO pairwise intersection & strict containment
             let mut boxes: Vec<(&str, Rect4)> = Vec::new();
@@ -2629,6 +2689,7 @@ mod tests {
                             accent_rgb: [0.92, 0.27, 0.49],
                             accent_fg_dark: false,
                             has_image: true,
+                can_delete: true,
                             top_alpha: 1.0,
                             top_slide: 1.0,
                             bot_alpha: 1.0,
@@ -2782,6 +2843,7 @@ mod tests {
                             accent_rgb: [0.92, 0.27, 0.49],
                             accent_fg_dark: false,
                             has_image: true,
+                can_delete: true,
                             top_alpha: 1.0,
                             top_slide: 1.0,
                             bot_alpha: 1.0,

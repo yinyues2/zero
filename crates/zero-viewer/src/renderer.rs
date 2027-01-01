@@ -75,7 +75,7 @@ pub struct FrameStyle<'a> {
     pub card_is_dark: bool,
     pub accent_rgb: [f32; 3],
     pub accent_fg_dark: bool,
-    pub quad_center_override: Option<(f32, f32)>,
+    pub quad_center_override: Option<(f64, f64)>,
     pub is_stage_mode: bool,
     pub is_zoom_animating: bool,
     pub zoom_toast: Option<(u32, f32)>,
@@ -1457,7 +1457,7 @@ impl Renderer {
         pan_x: f64,
         pan_y: f64,
         bg_rgba_mode: [f32; 4],
-        quad_center_override: Option<(f32, f32)>,
+        quad_center_override: Option<(f64, f64)>,
         is_stage_mode: bool,
         is_zoom_animating: bool,
     ) {
@@ -1490,11 +1490,13 @@ impl Renderer {
                 && (scaled_h - vp_h as f64).abs() <= 1.5;
 
             let (mut origin_x, mut origin_y) = if let Some((qcx, qcy)) = quad_center_override {
-                (qcx as f64 - scaled_w * 0.5 + pan_x, qcy as f64 - scaled_h * 0.5 + pan_y)
+                (qcx - scaled_w * 0.5 + pan_x, qcy - scaled_h * 0.5 + pan_y)
             } else {
                 ((vp_w as f64 - scaled_w) * 0.5 + pan_x, (vp_h as f64 - scaled_h) * 0.5 + pan_y)
             };
-            if !is_zoom_animating {
+            // Snap strictly at exact 1:1 (100% bit-exact mode); keep smooth sub-pixel floats at all other
+            // zoom scales to eliminate the 0.5px micro-snap twitch when zoom animation settles!
+            if exact_1to1 {
                 origin_x = origin_x.round();
                 origin_y = origin_y.round();
             }
@@ -1944,10 +1946,13 @@ impl Renderer {
                 ) {
                     let a = alpha.clamp(0.0, 1.0);
                     if a > 0.02 {
-                        let (cx, cy) = if let Some((qcx, qcy)) = style.quad_center_override {
-                            (qcx, qcy)
-                        } else if let Some(o) = osc {
+                        let (cx, cy) = if let Some(o) = osc {
                             ((o.vis_rect[0] + o.vis_rect[2]) * 0.5, (o.vis_rect[1] + o.vis_rect[3]) * 0.5)
+                        } else if let Some((qcx, qcy)) = style.quad_center_override {
+                            (
+                                (qcx as f32).clamp(60.0 * s, (vp_w - 60.0 * s).max(60.0 * s)),
+                                (qcy as f32).clamp(40.0 * s, (vp_h - 40.0 * s).max(40.0 * s)),
+                            )
                         } else {
                             (vp_w * 0.5, vp_h * 0.5)
                         };

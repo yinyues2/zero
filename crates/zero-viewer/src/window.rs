@@ -62,13 +62,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use zero_core::{
-    compute_autofit_window_size, compute_restored_window_pos, compute_snapped_resize_rect,
-    compute_window_zoom_rect, decompose_oversized_axis, detect_system_language,
-    dynamic_wallpaper_index, normalize_window_rect_for_memory, rasterize_svg_region,
-    resolve_accent_rgb_f32, snap_window_rect, strings, Action, AutoHideMode, BackdropStyle,
-    DecodeOptions, DecodedFrame, DecodedImage, LanguagePref, ResizeSnapEdge, SortOrder, UiLang,
-    UiTheme, WinRect, ZeroConfig, CARD_BG_PRESETS, DYNAMIC_WALLPAPERS, MAX_WINDOW_ZOOM_DIM,
-    SUPPORTED_ARCHIVE_EXTS, SUPPORTED_IMAGE_EXTS,
+    compute_autofit_window_size, compute_cursor_anchored_zoom_f64, compute_restored_window_pos,
+    compute_snapped_resize_rect, compute_window_zoom_rect, decompose_oversized_axis,
+    detect_system_language, dynamic_wallpaper_index, move_to_recycle_bin,
+    normalize_window_rect_for_memory, rasterize_svg_region, resolve_accent_rgb_f32,
+    snap_window_rect, strings, Action, AutoHideMode, BackdropStyle, DecodeOptions, DecodedFrame,
+    DecodedImage, LanguagePref, ResizeSnapEdge, SortOrder, UiLang, UiTheme, WinRect, ZeroConfig,
+    CARD_BG_PRESETS, DYNAMIC_WALLPAPERS, MAX_WINDOW_ZOOM_DIM, SUPPORTED_ARCHIVE_EXTS,
+    SUPPORTED_IMAGE_EXTS,
 };
 
 use crate::glass::{Spring1D, TactileSpring};
@@ -78,7 +79,8 @@ use crate::loader::ImageLibrary;
 use crate::menu::{
     show_context_menu, MenuKind, MenuState, CMD_ALWAYS_ON_TOP, CMD_BG_BLACK, CMD_BG_CHECKER,
     CMD_BG_TRANSPARENT, CMD_BG_WHITE, CMD_CARD_BG_BASE, CMD_CENTER_WIN, CMD_CLEAR_WALLPAPER,
-    CMD_CLOSE_MEDIA, CMD_COPY_IMAGE, CMD_DYN_WALLPAPER_BASE, CMD_EXIT, CMD_FIRST_IMAGE, CMD_FLIP_H,
+    CMD_CLOSE_MEDIA, CMD_COPY_IMAGE, CMD_DELETE_FILE, CMD_DYN_WALLPAPER_BASE, CMD_EXIT,
+    CMD_FIRST_IMAGE, CMD_FLIP_H,
     CMD_FLIP_V, CMD_FULLSCREEN, CMD_LAST_IMAGE, CMD_MINIMIZE, CMD_NEXT_FRAME, CMD_NEXT_IMAGE,
     CMD_NEXT_WALLPAPER, CMD_OPEN_ABOUT, CMD_OPEN_FILE, CMD_OPEN_FOLDER, CMD_OPEN_PREFS,
     CMD_OPEN_PROPERTIES, CMD_PICK_WALLPAPER, CMD_PLAY_PAUSE, CMD_PREV_FRAME, CMD_PREV_IMAGE,
@@ -162,6 +164,19 @@ fn compute_envelope_span(req_lo: i32, req_hi: i32, opt_lo: i32, opt_hi: i32, max
     let hi = (lo + max_dim).max(rhi);
     lo = (hi - max_dim).min(rlo);
     (lo, (hi - lo).clamp(1, max_dim))
+}
+
+/// Exact linear-in-zoom progression fraction `f = (next_z - prev_z) / (target_z - prev_z)`.
+/// Because cursor-pinned center `cx(z) = ax + (cx0 - ax) * (z / z0)` is strictly linear in `z` (NOT `ln z`),
+/// stepping center/pan by `f` while advancing `z` in perceptual log-space keeps the pixel under the mouse
+/// cursor mathematically pinned to 0.000000 px on EVERY intermediate animation frame (ZERO parabolic wobble!).
+fn zoom_anchor_progress(prev_z: f64, next_z: f64, target_z: f64, fallback_a: f64) -> f64 {
+    let dz_total = target_z - prev_z;
+    if dz_total.abs() > 1e-7 {
+        ((next_z - prev_z) / dz_total).clamp(0.0, 1.0)
+    } else {
+        fallback_a
+    }
 }
 
 fn default_welcome_window_size(dpi_scale: f32, work_w: i32, work_h: i32) -> (i32, i32) {
@@ -1189,8 +1204,8 @@ impl ViewerApp {
         if self.zoom_anim_union_bounds.is_none() {
             let animating_zoom = self.win_zoom_anim
                 || (self.target_zoom - self.zoom).abs() > 1e-4
-                || (self.target_win_zoom_center.0 - self.win_zoom_center.0).abs() > 0.35
-                || (self.target_win_zoom_center.1 - self.win_zoom_center.1).abs() > 0.35;
+                || (self.target_win_zoom_center.0 - self.win_zoom_center.0).abs() > 0.05
+                || (self.target_win_zoom_center.1 - self.win_zoom_center.1).abs() > 0.05;
             if animating_zoom {
                 let [tl, tt, tr, tb] =
                     self.virtual_image_screen_bounds(self.target_zoom, self.target_win_zoom_center);
@@ -2284,16 +2299,23 @@ impl ViewerApp {
                 self.zoom_envelope_active = false;
                 self.zoom_anim_union_bounds = None;
             } else {
-                let ln_cur = self.zoom.max(1e-4).ln();
+                let prev_z = self.zoom.max(1e-4);
+                let ln_cur = prev_z.ln();
                 let ln_tgt = self.target_zoom.max(1e-4).ln();
                 let a = 1.0 - (-22.0 * dt as f64).exp();
-                let settled = (ln_tgt - ln_cur).abs() < 8e-4
-                    && (self.target_win_zoom_center.0 - self.win_zoom_center.0).abs() < 0.35
-                    && (self.target_win_zoom_center.1 - self.win_zoom_center.1).abs() < 0.35;
+                let settled = (ln_tgt - ln_cur).abs() < 3e-4
+                    && (self.target_win_zoom_center.0 - self.win_zoom_center.0).abs() < 0.05
+                    && (self.target_win_zoom_center.1 - self.win_zoom_center.1).abs() < 0.05;
                 let next_z = if settled {
                     self.target_zoom
                 } else {
                     (ln_cur + (ln_tgt - ln_cur) * a).exp()
+                };
+                // Exact linear-in-zoom fraction prevents parabolic wobble during log-space zoom!
+                let f = if settled {
+                    1.0
+                } else {
+                    zoom_anchor_progress(prev_z, next_z, self.target_zoom, a)
                 };
 
                 self.zoom = next_z;
@@ -2302,12 +2324,12 @@ impl ViewerApp {
                     self.pan_y = self.target_pan_y;
                     self.win_zoom_center = self.target_win_zoom_center;
                 } else {
-                    self.pan_x += (self.target_pan_x - self.pan_x) * a;
-                    self.pan_y += (self.target_pan_y - self.pan_y) * a;
+                    self.pan_x += (self.target_pan_x - self.pan_x) * f;
+                    self.pan_y += (self.target_pan_y - self.pan_y) * f;
                     self.win_zoom_center.0 +=
-                        (self.target_win_zoom_center.0 - self.win_zoom_center.0) * a;
+                        (self.target_win_zoom_center.0 - self.win_zoom_center.0) * f;
                     self.win_zoom_center.1 +=
-                        (self.target_win_zoom_center.1 - self.win_zoom_center.1) * a;
+                        (self.target_win_zoom_center.1 - self.win_zoom_center.1) * f;
                 }
 
                 if self.is_stage_mode() {
@@ -2355,21 +2377,25 @@ impl ViewerApp {
             }
         } else {
             // 7. Smooth cursor-anchored zoom & pan interpolation (Fullscreen / Maximized / Oversized)
-            let dz = (self.target_zoom - self.zoom).abs();
+            let prev_z = self.zoom.max(1e-4);
+            let ln_cur = prev_z.ln();
+            let ln_tgt = self.target_zoom.max(1e-4).ln();
             let dpx = (self.target_pan_x - self.pan_x).abs();
             let dpy = (self.target_pan_y - self.pan_y).abs();
-            if dz > 1e-4 || dpx > 0.25 || dpy > 0.25 {
+            if (ln_tgt - ln_cur).abs() > 3e-4 || dpx > 0.05 || dpy > 0.05 {
                 let a = 1.0 - (-24.0 * dt as f64).exp();
-                self.zoom += (self.target_zoom - self.zoom) * a;
-                self.pan_x += (self.target_pan_x - self.pan_x) * a;
-                self.pan_y += (self.target_pan_y - self.pan_y) * a;
-                if (self.target_zoom - self.zoom).abs() <= 1e-4 {
+                let next_z = (ln_cur + (ln_tgt - ln_cur) * a).exp();
+                let f = zoom_anchor_progress(prev_z, next_z, self.target_zoom, a);
+                self.zoom = next_z;
+                self.pan_x += (self.target_pan_x - self.pan_x) * f;
+                self.pan_y += (self.target_pan_y - self.pan_y) * f;
+                if (self.target_zoom.max(1e-4).ln() - self.zoom.max(1e-4).ln()).abs() <= 3e-4 {
                     self.zoom = self.target_zoom;
                 }
-                if (self.target_pan_x - self.pan_x).abs() <= 0.25 {
+                if (self.target_pan_x - self.pan_x).abs() <= 0.05 {
                     self.pan_x = self.target_pan_x;
                 }
-                if (self.target_pan_y - self.pan_y).abs() <= 0.25 {
+                if (self.target_pan_y - self.pan_y).abs() <= 0.05 {
                     self.pan_y = self.target_pan_y;
                 }
             }
@@ -2830,8 +2856,9 @@ impl ViewerApp {
         let (iw, ih) = self.effective_image_dims();
 
         if self.is_stage_mode() && self.config.general.resize_window_on_zoom {
-            // Stationary DirectComposition Stage Canvas Zoom:
-            // ZERO SetWindowPos, ZERO ResizeBuffers, ZERO SetOffset -> physically 0 zoom flicker!
+            // Stationary DirectComposition Stage Canvas Map-Style Zoom:
+            // Pure 64-bit float cursor-anchored scaling (ZERO integer rounding drift, ZERO SetWindowPos,
+            // ZERO flicker!) — pins the exact visual pixel under the mouse on BOTH axes when zooming IN or OUT!
             let work = self.stage_rect;
             let work_w = (work.right - work.left).max(128);
             let work_h = (work.bottom - work.top).max(128);
@@ -2842,63 +2869,17 @@ impl ViewerApp {
                 bottom: work.bottom,
             };
 
-            let old_sw = (iw.max(1) as f64 * self.target_zoom).max(1.0);
-            let old_sh = (ih.max(1) as f64 * self.target_zoom).max(1.0);
-            let max_d = MAX_WINDOW_ZOOM_DIM as f64;
-            let ow = old_sw.round().clamp(1.0, max_d) as i32;
-            let oh = old_sh.round().clamp(1.0, max_d) as i32;
-            let min_vx = 80.min(ow).min(work_w);
-            let min_vy = 60.min(oh).min(work_h);
-            let desired_l = self.target_win_zoom_center.0 - old_sw * 0.5;
-            let desired_t = self.target_win_zoom_center.1 - old_sh * 0.5;
-            let (ox, old_px) = if old_sw > max_d {
-                let pref_x = work.left + (work_w - ow) / 2;
-                decompose_oversized_axis(
-                    desired_l,
-                    old_sw,
-                    ow,
-                    pref_x,
-                    work.left - ow + min_vx,
-                    work.right - min_vx,
-                )
-            } else {
-                (desired_l.round() as i32, 0.0)
-            };
-            let (oy, old_py) = if old_sh > max_d {
-                let pref_y = work.top + (work_h - oh) / 2;
-                decompose_oversized_axis(
-                    desired_t,
-                    old_sh,
-                    oh,
-                    pref_y,
-                    work.top - oh + min_vy,
-                    work.bottom - min_vy,
-                )
-            } else {
-                (desired_t.round() as i32, 0.0)
-            };
-            let old_win = WinRect {
-                left: ox,
-                top: oy,
-                right: ox + ow,
-                bottom: oy + oh,
-            };
-
-            let (new_rc, new_zoom, new_px, new_py) = compute_window_zoom_rect(
+            let prev_target_z = self.target_zoom;
+            let ((new_cx, new_cy), new_zoom) = compute_cursor_anchored_zoom_f64(
                 iw,
                 ih,
-                self.target_zoom,
+                self.zoom,
                 desired_zoom,
-                old_win,
-                old_px,
-                old_py,
-                screen_x,
-                screen_y,
+                self.win_zoom_center,
+                screen_x as f64,
+                screen_y as f64,
                 work_r,
             );
-            let prev_target_z = self.target_zoom;
-            let new_cx = (new_rc.left + new_rc.right) as f64 * 0.5 + new_px;
-            let new_cy = (new_rc.top + new_rc.bottom) as f64 * 0.5 + new_py;
             if let Some([lvl, lvt, lvr, lvb]) = self.locked_viewport {
                 let nsw = (iw.max(1) as f64 * new_zoom).max(1.0);
                 let nsh = (ih.max(1) as f64 * new_zoom).max(1.0);
@@ -3140,14 +3121,20 @@ impl ViewerApp {
                 .max(220.0 / iw.max(ih).max(1) as f64)
                 .min(fs_fit)
                 .clamp(0.02, 32.0);
-            let old_zoom = self.target_zoom;
+            let old_zoom = self.zoom.max(1e-6);
             let new_zoom = desired_zoom.clamp(min_z, 32.0);
             self.show_zoom_toast(new_zoom);
             let cx = self.client_w as f64 * 0.5;
             let cy = self.client_h as f64 * 0.5;
-            let ratio = new_zoom / old_zoom.max(1e-6);
-            self.target_pan_x = (client_x - cx) - ((client_x - cx) - self.target_pan_x) * ratio;
-            self.target_pan_y = (client_y - cy) - ((client_y - cy) - self.target_pan_y) * ratio;
+            let cur_sw = (iw.max(1) as f64 * old_zoom).max(1.0);
+            let cur_sh = (ih.max(1) as f64 * old_zoom).max(1.0);
+            let img_l = cx + self.pan_x - cur_sw * 0.5;
+            let img_t = cy + self.pan_y - cur_sh * 0.5;
+            let ax = client_x.clamp(img_l, img_l + cur_sw);
+            let ay = client_y.clamp(img_t, img_t + cur_sh);
+            let ratio = new_zoom / old_zoom;
+            self.target_pan_x = (ax - cx) - ((ax - cx) - self.pan_x) * ratio;
+            self.target_pan_y = (ay - cy) - ((ay - cy) - self.pan_y) * ratio;
             self.target_zoom = new_zoom;
             self.clamp_target_pan();
             self.maybe_schedule_svg_reraster();
@@ -3840,6 +3827,7 @@ impl ViewerApp {
             accent_rgb,
             accent_fg_dark,
             has_image: self.current_image.is_some(),
+            can_delete: self.can_delete_current_media(),
             top_alpha: self.top_osc_spring.val.clamp(0.0, 1.0),
             top_slide: self.top_osc_spring.val,
             bot_alpha: self.bot_osc_spring.val.clamp(0.0, 1.0),
@@ -4030,15 +4018,16 @@ impl ViewerApp {
         let stage_mode = self.is_stage_mode();
         let is_zoom_animating = self.win_zoom_anim
             || (self.target_zoom - self.zoom).abs() > 1e-4
-            || (self.target_win_zoom_center.0 - self.win_zoom_center.0).abs() > 0.35
-            || (self.target_win_zoom_center.1 - self.win_zoom_center.1).abs() > 0.35;
+            || (self.target_win_zoom_center.0 - self.win_zoom_center.0).abs() > 0.05
+            || (self.target_win_zoom_center.1 - self.win_zoom_center.1).abs() > 0.05;
         let quad_center_override = if stage_mode {
             Some((
-                (self.win_zoom_center.0 - self.stage_rect.left as f64) as f32,
-                (self.win_zoom_center.1 - self.stage_rect.top as f64) as f32,
+                self.win_zoom_center.0 - self.stage_rect.left as f64,
+                self.win_zoom_center.1 - self.stage_rect.top as f64,
             ))
         } else if self.zoom_envelope_active {
-            Some(self.live_envelope_quad_center())
+            let (qcx, qcy) = self.live_envelope_quad_center();
+            Some((qcx as f64, qcy as f64))
         } else {
             None
         };
@@ -4096,6 +4085,7 @@ impl ViewerApp {
                     accent_rgb,
                     accent_fg_dark,
                     has_image: self.current_image.is_some(),
+                    can_delete: self.can_delete_current_media(),
                     top_alpha: self.top_osc_spring.val.clamp(0.0, 1.0),
                     top_slide: self.top_osc_spring.val,
                     bot_alpha: self.bot_osc_spring.val.clamp(0.0, 1.0),
@@ -4157,6 +4147,7 @@ impl ViewerApp {
             accent_rgb,
             accent_fg_dark,
             has_image: self.current_image.is_some(),
+            can_delete: self.can_delete_current_media(),
             top_alpha: self.top_osc_spring.val.clamp(0.0, 1.0),
             top_slide: self.top_osc_spring.val,
             bot_alpha: self.bot_osc_spring.val.clamp(0.0, 1.0),
@@ -5244,6 +5235,135 @@ impl ViewerApp {
             }
             Action::ContextMenu => self.open_context_menu(MenuKind::Context, None),
             Action::SetWallpaper => self.open_wallpaper_crop(),
+            Action::DeleteFile => self.delete_current_media(),
+        }
+    }
+
+    fn can_delete_current_media(&self) -> bool {
+        self.current_image.is_some()
+            && self
+                .library
+                .as_ref()
+                .map(|l| !l.is_archive())
+                .unwrap_or(false)
+    }
+
+    fn delete_current_media(&mut self) {
+        if self.current_image.is_none() {
+            return;
+        }
+        let loc = strings(self.ui_lang());
+        let is_arc = self
+            .library
+            .as_ref()
+            .map(|l| l.is_archive())
+            .unwrap_or(false);
+        if is_arc {
+            self.show_status_toast(loc.toast_delete_archive_unsupported.to_string());
+            return;
+        }
+        let Some(path) = self.library.as_ref().and_then(|l| l.current_file_path()) else {
+            return;
+        };
+
+        // Cancel any active inertial dock scroll before recycling
+        self.dock_scroll_vel = 0.0;
+        self.dock_scroll_target = None;
+        self.dock_wheel_streak = 0;
+        self.reset_dock_tip(true);
+
+        if let Err(_) = move_to_recycle_bin(&path) {
+            self.show_status_toast(loc.toast_delete_failed.to_string());
+            return;
+        }
+
+        // Preserve bottom edge anchor so consecutive trash-can clicks stay rock-steady under the cursor!
+        if !self.is_fullscreen {
+            let bottom_y = if self.is_stage_mode() {
+                self.stage_rect.top + self.visible_client_rect()[3].round() as i32
+            } else {
+                let mut wr = RECT::default();
+                unsafe {
+                    let _ = GetWindowRect(self.hwnd, &mut wr);
+                }
+                wr.bottom
+            };
+            self.dock_switch_anchor_bottom = Some(bottom_y);
+        }
+
+        let deleted_idx = self
+            .library
+            .as_ref()
+            .map(|l| l.current_index())
+            .unwrap_or(0);
+        let advance_res = self
+            .library
+            .as_mut()
+            .map(|lib| lib.remove_current_and_advance());
+
+        match advance_res {
+            Some(Ok(Some(next_img))) => {
+                let mut new_idx = 0usize;
+                if let Some(ref lib) = self.library {
+                    new_idx = lib.current_index();
+                    self.playlist_names = lib.all_display_names();
+                    if deleted_idx < self.thumb_aspects.len() {
+                        self.thumb_aspects.remove(deleted_idx);
+                    }
+                    self.thumb_aspects.resize(self.playlist_names.len(), 1.33);
+                    self.dock_scroll_pos = new_idx as f32 + 0.5;
+                    self.dock_scroll_vel = 0.0;
+                    self.dock_scroll_target = None;
+                    self.synced_thumb_state = (0, 0, isize::MIN, isize::MIN);
+                }
+                self.renderer.clear_thumb_bitmaps();
+                // Clamp F6 File List scroll cleanly so shrinking list never overflows scrollbar or leaves blank tail
+                let max_scroll = {
+                    let osc = self.make_osc_view();
+                    playlist_scrollbar_metrics(&osc)
+                        .map(|(_, _, m)| m as f32)
+                        .unwrap_or_else(|| self.playlist_names.len().saturating_sub(1) as f32)
+                };
+                let mut target_scroll = self.playlist_scroll_spring.target.clamp(0.0, max_scroll);
+                if (new_idx as f32) < target_scroll {
+                    target_scroll = (new_idx as f32).clamp(0.0, max_scroll);
+                }
+                self.playlist_scroll_spring.target = target_scroll;
+                self.playlist_scroll_spring.val = self.playlist_scroll_spring.val.clamp(0.0, max_scroll);
+                self.playlist_scroll = target_scroll.round() as i32;
+
+                self.apply_loaded_image(next_img);
+                // Recompute live hover hit so stale old indices can never linger on F6 list or Dock
+                let fresh_hit = {
+                    let osc = self.make_osc_view();
+                    osc_hit_test(&osc, self.hover_x, self.hover_y)
+                };
+                self.hover_hit = fresh_hit;
+                self.show_status_toast(loc.toast_deleted_recycle.to_string());
+            }
+            Some(Ok(None)) | None => {
+                self.close_current_media();
+                self.show_status_toast(loc.toast_deleted_recycle.to_string());
+            }
+            Some(Err(_)) => {
+                // Keep list/UI synced even if the next file in folder happens to be unreadable
+                if let Some(ref lib) = self.library {
+                    self.playlist_names = lib.all_display_names();
+                    if deleted_idx < self.thumb_aspects.len() {
+                        self.thumb_aspects.remove(deleted_idx);
+                    }
+                    self.thumb_aspects.resize(self.playlist_names.len(), 1.33);
+                    self.dock_scroll_pos = lib.current_index() as f32 + 0.5;
+                    self.synced_thumb_state = (0, 0, isize::MIN, isize::MIN);
+                }
+                self.renderer.clear_thumb_bitmaps();
+                if self.playlist_names.is_empty() {
+                    self.close_current_media();
+                } else {
+                    self.needs_redraw = true;
+                }
+                self.show_status_toast(loc.toast_deleted_recycle.to_string());
+            }
         }
     }
 
@@ -5252,6 +5372,7 @@ impl ViewerApp {
         let st = MenuState {
             lang: self.ui_lang(),
             has_image: self.current_image.is_some(),
+            can_delete: self.can_delete_current_media(),
             ui_theme: self.config.general.ui_theme,
             card_is_dark,
             accent_rgb,
@@ -5298,6 +5419,7 @@ impl ViewerApp {
             CMD_COPY_IMAGE => self.perform_action(Action::CopyImage),
             CMD_SET_WALLPAPER => self.perform_action(Action::SetWallpaper),
             CMD_REVEAL_EXPLORER => self.perform_action(Action::RevealInExplorer),
+            CMD_DELETE_FILE => self.perform_action(Action::DeleteFile),
             CMD_PREV_IMAGE => self.perform_action(Action::PrevImage),
             CMD_NEXT_IMAGE => self.perform_action(Action::NextImage),
             CMD_FIRST_IMAGE => self.perform_action(Action::FirstImage),
@@ -5579,6 +5701,10 @@ impl ViewerApp {
             }
             OscHit::BtnRotateCw => {
                 self.perform_action(Action::RotateCw);
+                true
+            }
+            OscHit::BtnDelete => {
+                self.perform_action(Action::DeleteFile);
                 true
             }
             OscHit::BtnOsd => {
@@ -7098,6 +7224,7 @@ unsafe extern "system" fn wnd_proc(
                     OscHit::BtnPrev
                         | OscHit::BtnNext
                         | OscHit::BtnRotateCw
+                        | OscHit::BtnDelete
                         | OscHit::BtnPlayPause
                         | OscHit::BtnActual100
                         | OscHit::BtnOsd
@@ -7994,6 +8121,48 @@ mod tests {
         assert_eq!(bp, 51.5);
         assert_eq!(bv, 0.0);
         assert_eq!(bt, Some(51.5));
+    }
+
+    #[test]
+    fn zoom_animation_keeps_cursor_texel_pinned_with_zero_parabolic_wobble() {
+        let work = WinRect { left: 0, top: 0, right: 2560, bottom: 1392 };
+        let (iw, ih) = (1600u32, 1000u32);
+        let mut z = 1.0_f64;
+        let mut c = (1280.0_f64, 696.0_f64);
+        // Put cursor on the far LEFT upper quadrant (x=540, y=300)
+        let (mx, my) = (540.0_f64, 300.0_f64);
+        let tex_u = (mx - (c.0 - iw as f64 * 0.5 * z)) / z;
+        let tex_v = (my - (c.1 - ih as f64 * 0.5 * z)) / z;
+
+        // 1. Animate zoom IN 1.0 -> 3.0 in log-space with linear-in-z anchor progress -> ZERO wobble!
+        let (tgt_c, tgt_z) = compute_cursor_anchored_zoom_f64(iw, ih, z, 3.0, c, mx, my, work);
+        let a = 1.0 - (-22.0_f64 / 120.0).exp();
+        for _ in 0..80 {
+            let next_z = (z.ln() + (tgt_z.ln() - z.ln()) * a).exp();
+            let f = zoom_anchor_progress(z, next_z, tgt_z, a);
+            c.0 += (tgt_c.0 - c.0) * f;
+            c.1 += (tgt_c.1 - c.1) * f;
+            z = next_z;
+            let sx = (c.0 - iw as f64 * 0.5 * z) + tex_u * z;
+            let sy = (c.1 - ih as f64 * 0.5 * z) + tex_v * z;
+            assert!((sx - mx).abs() < 1e-6, "zoom-in mid-frame parabolic wobble X: {sx} vs {mx}");
+            assert!((sy - my).abs() < 1e-6, "zoom-in mid-frame parabolic wobble Y: {sy} vs {my}");
+        }
+
+        // 2. Animate zoom OUT 3.0 -> 0.45 right at the SAME far-left cursor -> ZERO wobble, shrinks toward cursor!
+        let (tgt_c2, tgt_z2) = compute_cursor_anchored_zoom_f64(iw, ih, z, 0.45, c, mx, my, work);
+        for _ in 0..80 {
+            let next_z = (z.ln() + (tgt_z2.ln() - z.ln()) * a).exp();
+            let f = zoom_anchor_progress(z, next_z, tgt_z2, a);
+            c.0 += (tgt_c2.0 - c.0) * f;
+            c.1 += (tgt_c2.1 - c.1) * f;
+            z = next_z;
+            let sx = (c.0 - iw as f64 * 0.5 * z) + tex_u * z;
+            let sy = (c.1 - ih as f64 * 0.5 * z) + tex_v * z;
+            assert!((sx - mx).abs() < 1e-6, "left zoom-out mid-frame wobble X: {sx} vs {mx}");
+            assert!((sy - my).abs() < 1e-6, "left zoom-out mid-frame wobble Y: {sy} vs {my}");
+        }
+        assert!(c.0 < 950.0, "left zoom-out must pull image smoothly toward left cursor, got cx={}", c.0);
     }
 
     #[test]

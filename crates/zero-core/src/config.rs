@@ -44,6 +44,7 @@ pub enum Action {
     ReopenCurrent,
     ContextMenu,
     SetWallpaper,
+    DeleteFile,
     #[serde(alias = "toggle_maximize")]
     None,
 }
@@ -437,6 +438,7 @@ impl Default for ZeroConfig {
         keyboard.insert("Ctrl+C".into(), Action::CopyImage);
         keyboard.insert("Ctrl+Shift+C".into(), Action::CopyPath);
         keyboard.insert("Ctrl+E".into(), Action::RevealInExplorer);
+        keyboard.insert("Delete".into(), Action::DeleteFile);
         keyboard.insert("Ctrl+O".into(), Action::OpenFile);
         keyboard.insert("Ctrl+Y".into(), Action::ReopenCurrent);
 
@@ -1047,10 +1049,82 @@ pub fn decompose_oversized_axis(
 /// Whole-window zoom without picture-frame borders:
 /// - Resizes the ENTIRE window to exact image aspect ratio `(iw * new_zoom, ih * new_zoom)` cleanly,
 ///   even beyond the monitor work area up to `MAX_WINDOW_ZOOM_DIM` (`4096px`), with ZERO black bars!
-/// - Keeps horizontal desktop center anchored for normal widths (`<= 4096px`) so zooming with cursor
-///   on left/right never causes sideways desktop drift.
-/// - For tall / zoomed images exceeding monitor work height (`sh_f > work_h`, e.g. `960x9600` long
-///   screenshots), anchors the exact vertical pixel under the cursor and decomposes `(new_top, new_pan_y)`
+/// Compute the valid zoom range `[min_zoom, 32.0]` for whole-window zooming.
+pub fn clamp_window_zoom(img_w: u32, img_h: u32, desired_zoom: f64) -> f64 {
+    let iw = img_w.max(1) as f64;
+    let ih = img_h.max(1) as f64;
+    // Compact zoom-out floor: allows shrinking down to a crisp small desktop reference window
+    // (where Tier 0 shows only the Close button) without ever collapsing to an unusable dot.
+    let min_long = 120.0_f64.min(iw.max(ih));
+    let min_short = 80.0_f64.min(iw.min(ih));
+    let min_zoom = if iw / ih > 4.0 || ih / iw > 4.0 {
+        (min_long / iw.max(ih)).min(1.0).max(0.02)
+    } else {
+        (min_long / iw.max(ih))
+            .max(min_short / iw.min(ih))
+            .min(1.0)
+            .max(0.02)
+    };
+    desired_zoom.clamp(min_zoom.min(32.0), 32.0)
+}
+
+/// Pure 64-bit map-style cursor-anchored zoom for DirectComposition stage mode (ZERO integer rounding drift!).
+/// Keeps the exact image texel under `(cursor_screen_x, cursor_screen_y)` pinned motionless on BOTH axes
+/// across ALL scales (zooming IN or OUT, on left/right/top/bottom/center), applying only a gentle visibility
+/// floor so the image can never vanish completely off-screen.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_cursor_anchored_zoom_f64(
+    img_w: u32,
+    img_h: u32,
+    old_zoom: f64,
+    desired_zoom: f64,
+    old_center: (f64, f64),
+    cursor_screen_x: f64,
+    cursor_screen_y: f64,
+    work: WinRect,
+) -> ((f64, f64), f64) {
+    let iw = img_w.max(1) as f64;
+    let ih = img_h.max(1) as f64;
+    let old_z = old_zoom.max(1e-6);
+    let new_zoom = clamp_window_zoom(img_w, img_h, desired_zoom);
+
+    let old_sw = (iw * old_z).max(1.0);
+    let old_sh = (ih * old_z).max(1.0);
+    let old_l = old_center.0 - old_sw * 0.5;
+    let old_r = old_center.0 + old_sw * 0.5;
+    let old_t = old_center.1 - old_sh * 0.5;
+    let old_b = old_center.1 + old_sh * 0.5;
+
+    // Clamp pivot smoothly inside image bounds so stray outside cursor never flings the image away
+    let ax = cursor_screen_x.clamp(old_l, old_r);
+    let ay = cursor_screen_y.clamp(old_t, old_b);
+
+    // Exact map-zoom invariant: texel at (ax, ay) stays pinned to 0.000000 px!
+    let ratio = new_zoom / old_z;
+    let mut new_cx = ax + (old_center.0 - ax) * ratio;
+    let mut new_cy = ay + (old_center.1 - ay) * ratio;
+
+    // Gentle screen-visibility safety floor ONLY so image cannot vanish off-screen
+    let new_sw = (iw * new_zoom).max(1.0);
+    let new_sh = (ih * new_zoom).max(1.0);
+    let work_w = work.width().max(128) as f64;
+    let work_h = work.height().max(128) as f64;
+    let min_vis_x = 80.0_f64.min(new_sw).min(work_w);
+    let min_vis_y = 60.0_f64.min(new_sh).min(work_h);
+    let min_cx = work.left as f64 + min_vis_x - new_sw * 0.5;
+    let max_cx = (work.right as f64 - min_vis_x + new_sw * 0.5).max(min_cx);
+    let min_cy = work.top as f64 + min_vis_y - new_sh * 0.5;
+    let max_cy = (work.bottom as f64 - min_vis_y + new_sh * 0.5).max(min_cy);
+    new_cx = new_cx.clamp(min_cx, max_cx);
+    new_cy = new_cy.clamp(min_cy, max_cy);
+
+    ((new_cx, new_cy), new_zoom)
+}
+
+/// Compute whole-window map-style cursor-anchored zoom geometry (NO black bars/frame):
+/// - Grows/shrinks the entire borderless window cleanly around the exact pixel under the mouse cursor
+///   on BOTH X and Y axes (zooming in OR out, left/right/top/bottom/center), just like a map!
+/// - For ultra-large/long images exceeding `MAX_WINDOW_ZOOM_DIM` (`4096px`), decomposes `(new_origin, new_pan)`
 ///   via `decompose_oversized_axis` so the top (`0px`) and bottom (`ih`) never get clipped off-screen!
 /// Returns `(new_window_rect, clamped_new_zoom, new_pan_x, new_pan_y)`.
 #[allow(clippy::too_many_arguments)]
@@ -1071,20 +1145,8 @@ pub fn compute_window_zoom_rect(
     let work_w = work.width().max(128);
     let work_h = work.height().max(128);
 
-    // Compact zoom-out floor: allows shrinking down to a crisp small desktop reference window
-    // (where Tier 0 shows only the Close button) without ever collapsing to an unusable dot.
-    let min_long = 120.0_f64.min(iw.max(ih));
-    let min_short = 80.0_f64.min(iw.min(ih));
-    let min_zoom = if iw / ih > 4.0 || ih / iw > 4.0 {
-        (min_long / iw.max(ih)).min(1.0).max(0.02)
-    } else {
-        (min_long / iw.max(ih))
-            .max(min_short / iw.min(ih))
-            .min(1.0)
-            .max(0.02)
-    };
-    let min_zoom = min_zoom.min(32.0);
-    let new_zoom = desired_zoom.clamp(min_zoom, 32.0);
+    let old_z = old_zoom.max(1e-6);
+    let new_zoom = clamp_window_zoom(img_w, img_h, desired_zoom);
 
     let sw_f = (iw * new_zoom).max(1.0);
     let sh_f = (ih * new_zoom).max(1.0);
@@ -1104,21 +1166,20 @@ pub fn compute_window_zoom_rect(
 
     let old_w = old_win.width() as f64;
     let old_h = old_win.height() as f64;
-    let old_img_left = old_win.left as f64 + (old_w - iw * old_zoom) * 0.5 + old_pan_x;
-    let old_img_top = old_win.top as f64 + (old_h - ih * old_zoom) * 0.5 + old_pan_y;
-    let old_img_bot = old_img_top + ih * old_zoom;
+    let old_img_left = old_win.left as f64 + (old_w - iw * old_z) * 0.5 + old_pan_x;
+    let old_img_top = old_win.top as f64 + (old_h - ih * old_z) * 0.5 + old_pan_y;
 
-    // Horizontal X: keep desktop center anchored for <= 4096px; decompose cursor anchor when > 4096px
+    // True map-style cursor anchoring on BOTH X and Y across all scales (zoom-in AND zoom-out!)
+    let cx_lo = old_img_left.max(old_win.left as f64);
+    let cx_hi = (old_img_left + iw * old_z).min(old_win.right as f64).max(cx_lo);
+    let cx_cur = (cursor_screen_x as f64).clamp(cx_lo, cx_hi);
+    let u = ((cx_cur - old_img_left) / old_z).clamp(0.0, iw);
+    let desired_img_left = cx_cur - u * new_zoom;
+
     let (new_left, new_pan_x) = if sw_f <= max_dim {
-        let win_cx = (old_win.left + old_win.right) as f64 * 0.5;
-        let nl = ((win_cx - new_w as f64 * 0.5).round() as i32).clamp(min_win_x, max_win_x);
+        let nl = (desired_img_left.round() as i32).clamp(min_win_x, max_win_x);
         (nl, 0.0)
     } else {
-        let cx_lo = old_win.left as f64;
-        let cx_hi = (old_win.right as f64).max(cx_lo);
-        let cx_cur = (cursor_screen_x as f64).clamp(cx_lo, cx_hi);
-        let u = ((cx_cur - old_img_left) / old_zoom.max(1e-6)).clamp(0.0, iw);
-        let desired_img_left = cx_cur - u * new_zoom;
         let pref_left = work.left + (work_w - new_w) / 2;
         decompose_oversized_axis(
             desired_img_left,
@@ -1130,24 +1191,16 @@ pub fn compute_window_zoom_rect(
         )
     };
 
-    // Vertical Y: anchor desktop center when <= work_h; cursor-anchor + top-preserving decomposition when > work_h
-    let (new_top, new_pan_y) = if sh_f <= work_h as f64 {
-        let win_cy = (old_win.top + old_win.bottom) as f64 * 0.5;
-        let nt = ((win_cy - new_h as f64 * 0.5).round() as i32).clamp(min_win_y, max_win_y);
+    let cy_lo = old_img_top.max(old_win.top as f64);
+    let cy_hi = (old_img_top + ih * old_z).min(old_win.bottom as f64).max(cy_lo);
+    let cy_cur = (cursor_screen_y as f64).clamp(cy_lo, cy_hi);
+    let v = ((cy_cur - old_img_top) / old_z).clamp(0.0, ih);
+    let desired_img_top = cy_cur - v * new_zoom;
+
+    let (new_top, new_pan_y) = if sh_f <= max_dim {
+        let nt = (desired_img_top.round() as i32).clamp(min_win_y, max_win_y);
         (nt, 0.0)
     } else {
-        let cy_lo = old_win.top.max(work.top) as f64;
-        let cy_hi = (old_win.bottom.min(work.bottom) as f64).max(cy_lo);
-        let cy_cur = (cursor_screen_y as f64).clamp(cy_lo, cy_hi);
-        let v = ((cy_cur - old_img_top) / old_zoom.max(1e-6)).clamp(0.0, ih);
-        let mut desired_img_top = cy_cur - v * new_zoom;
-        let was_within_or_filling = (ih * old_zoom <= work_h as f64 + 4.0)
-            || (old_img_top <= work.top as f64 + 4.0 && old_img_bot >= work.bottom as f64 - 4.0);
-        if was_within_or_filling {
-            let min_top = work.bottom as f64 - sh_f;
-            let max_top = (work.top as f64).max(min_top);
-            desired_img_top = desired_img_top.clamp(min_top, max_top);
-        }
         let pref_top = work.top + (work_h - new_h) / 2;
         decompose_oversized_axis(
             desired_img_top,

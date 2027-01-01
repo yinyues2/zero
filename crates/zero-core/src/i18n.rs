@@ -257,6 +257,10 @@ pub struct Strings {
     pub menu_bg_white: &'static str,
     pub menu_fullscreen: &'static str,
     pub menu_set_wallpaper: &'static str,
+    pub menu_delete_file: &'static str,
+    pub toast_deleted_recycle: &'static str,
+    pub toast_delete_failed: &'static str,
+    pub toast_delete_archive_unsupported: &'static str,
     pub menu_center_win: &'static str,
     pub menu_minimize: &'static str,
     pub menu_always_on_top: &'static str,
@@ -498,6 +502,7 @@ pub fn action_display(action: Action, lang: UiLang) -> &'static str {
             Action::ReopenCurrent => "重新加载",
             Action::ContextMenu => "右键菜单",
             Action::SetWallpaper => "设为墙纸",
+            Action::DeleteFile => "移至回收站",
             Action::None => "无动作",
         },
         UiLang::En => match action {
@@ -536,6 +541,7 @@ pub fn action_display(action: Action, lang: UiLang) -> &'static str {
             Action::ReopenCurrent => "Reload",
             Action::ContextMenu => "Context Menu",
             Action::SetWallpaper => "Set Wallpaper",
+            Action::DeleteFile => "Move to Recycle Bin",
             Action::None => "None",
         },
         UiLang::Ja => match action {
@@ -574,6 +580,7 @@ pub fn action_display(action: Action, lang: UiLang) -> &'static str {
             Action::ReopenCurrent => "再読み込み",
             Action::ContextMenu => "メニュー",
             Action::SetWallpaper => "壁紙に設定",
+            Action::DeleteFile => "ゴミ箱へ移動",
             Action::None => "なし",
         },
         UiLang::Ko => match action {
@@ -612,6 +619,7 @@ pub fn action_display(action: Action, lang: UiLang) -> &'static str {
             Action::ReopenCurrent => "다시 불러오기",
             Action::ContextMenu => "컨텍스트 메뉴",
             Action::SetWallpaper => "배경화면 설정",
+            Action::DeleteFile => "휴지통으로 이동",
             Action::None => "없음",
         },
         UiLang::Es => match action {
@@ -650,6 +658,7 @@ pub fn action_display(action: Action, lang: UiLang) -> &'static str {
             Action::ReopenCurrent => "Recargar",
             Action::ContextMenu => "Menú contextual",
             Action::SetWallpaper => "Establecer fondo",
+            Action::DeleteFile => "Mover a la papelera",
             Action::None => "Ninguno",
         },
         UiLang::Fr => match action {
@@ -688,6 +697,7 @@ pub fn action_display(action: Action, lang: UiLang) -> &'static str {
             Action::ReopenCurrent => "Recharger",
             Action::ContextMenu => "Menu contextuel",
             Action::SetWallpaper => "Fond d'écran",
+            Action::DeleteFile => "Mettre à la corbeille",
             Action::None => "Aucun",
         },
         UiLang::Ru => match action {
@@ -726,6 +736,7 @@ pub fn action_display(action: Action, lang: UiLang) -> &'static str {
             Action::ReopenCurrent => "Обновить",
             Action::ContextMenu => "Меню ПКМ",
             Action::SetWallpaper => "Сделать обоями",
+            Action::DeleteFile => "В корзину",
             Action::None => "Нет",
         },
     }
@@ -810,6 +821,10 @@ static STR_ZH_CN: Strings = Strings {
     menu_bg_white: "纯白底",
     menu_fullscreen: "全屏",
     menu_set_wallpaper: "设为墙纸...",
+    menu_delete_file: "移至回收站",
+    toast_deleted_recycle: "已移至回收站",
+    toast_delete_failed: "删除失败",
+    toast_delete_archive_unsupported: "压缩包内图片不支持单独删除",
     menu_center_win: "窗口居中",
     menu_minimize: "最小化",
     menu_always_on_top: "窗口置顶",
@@ -1083,6 +1098,10 @@ static STR_EN: Strings = Strings {
     menu_bg_white: "Pure White",
     menu_fullscreen: "Fullscreen",
     menu_set_wallpaper: "Set as Wallpaper...",
+    menu_delete_file: "Move to Recycle Bin",
+    toast_deleted_recycle: "Moved to Recycle Bin",
+    toast_delete_failed: "Delete failed",
+    toast_delete_archive_unsupported: "Cannot delete image inside archive",
     menu_center_win: "Center Window",
     menu_minimize: "Minimize",
     menu_always_on_top: "Always on Top",
@@ -1356,6 +1375,10 @@ static STR_JA: Strings = Strings {
     menu_bg_white: "白背景",
     menu_fullscreen: "全画面",
     menu_set_wallpaper: "壁紙に設定...",
+    menu_delete_file: "ゴミ箱へ移動",
+    toast_deleted_recycle: "ゴミ箱へ移動しました",
+    toast_delete_failed: "削除に失敗しました",
+    toast_delete_archive_unsupported: "アーカイブ内の画像は削除できません",
     menu_center_win: "中央に配置",
     menu_minimize: "最小化",
     menu_always_on_top: "常に最前面",
@@ -1629,6 +1652,10 @@ static STR_KO: Strings = Strings {
     menu_bg_white: "흰색 배경",
     menu_fullscreen: "전체 화면",
     menu_set_wallpaper: "배경화면으로 설정...",
+    menu_delete_file: "휴지통으로 이동",
+    toast_deleted_recycle: "휴지통으로 이동함",
+    toast_delete_failed: "삭제 실패",
+    toast_delete_archive_unsupported: "압축 파일 내부 이미지는 삭제할 수 없습니다",
     menu_center_win: "창 가운데로",
     menu_minimize: "최소화",
     menu_always_on_top: "항상 위",
@@ -1902,6 +1929,10 @@ static STR_ES: Strings = Strings {
     menu_bg_white: "Blanco puro",
     menu_fullscreen: "Pantalla completa",
     menu_set_wallpaper: "Establecer como fondo...",
+    menu_delete_file: "Mover a la papelera",
+    toast_deleted_recycle: "Movido a la papelera",
+    toast_delete_failed: "Error al eliminar",
+    toast_delete_archive_unsupported: "No se puede borrar dentro de un archivo",
     menu_center_win: "Centrar ventana",
     menu_minimize: "Minimizar",
     menu_always_on_top: "Siempre visible",
@@ -2175,6 +2206,10 @@ static STR_FR: Strings = Strings {
     menu_bg_white: "Blanc pur",
     menu_fullscreen: "Plein écran",
     menu_set_wallpaper: "Définir comme fond d'écran...",
+    menu_delete_file: "Mettre à la corbeille",
+    toast_deleted_recycle: "Déplacé vers la corbeille",
+    toast_delete_failed: "Échec de la suppression",
+    toast_delete_archive_unsupported: "Impossible de supprimer dans une archive",
     menu_center_win: "Centrer la fenêtre",
     menu_minimize: "Réduire",
     menu_always_on_top: "Toujours au premier plan",
@@ -2448,6 +2483,10 @@ static STR_RU: Strings = Strings {
     menu_bg_white: "Белый фон",
     menu_fullscreen: "Полный экран",
     menu_set_wallpaper: "Сделать обоями...",
+    menu_delete_file: "В корзину",
+    toast_deleted_recycle: "Перемещено в корзину",
+    toast_delete_failed: "Ошибка удаления",
+    toast_delete_archive_unsupported: "Нельзя удалить изображение в архиве",
     menu_center_win: "По центру",
     menu_minimize: "Свернуть",
     menu_always_on_top: "Поверх всех окон",
@@ -2670,6 +2709,10 @@ mod tests {
             assert!(!s.shell_ctx_verb.is_empty());
             assert!(!s.prefs_header.is_empty());
             assert!(!s.menu_set_wallpaper.is_empty());
+            assert!(!s.menu_delete_file.is_empty());
+            assert!(!s.toast_deleted_recycle.is_empty());
+            assert!(!s.toast_delete_failed.is_empty());
+            assert!(!s.toast_delete_archive_unsupported.is_empty());
             assert!(!s.wp_title.is_empty());
             assert!(!s.wp_status_ok.is_empty());
             for t in s.tabs {
@@ -2686,6 +2729,7 @@ mod tests {
             }
             assert!(!action_display(Action::ToggleFullscreen, lang).is_empty());
             assert!(!action_display(Action::SetWallpaper, lang).is_empty());
+            assert!(!action_display(Action::DeleteFile, lang).is_empty());
             assert!(!action_display(Action::None, lang).is_empty());
         }
     }

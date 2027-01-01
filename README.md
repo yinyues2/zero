@@ -4,7 +4,7 @@
 
 **Windows 11 原生极速无边框图片查看器**
 
-[![Release](https://img.shields.io/badge/Release-v1.2.10-eb457d?style=flat-square)](https://github.com/yinyues2/zero/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v1.2.11-eb457d?style=flat-square)](https://github.com/yinyues2/zero/releases/latest)
 [![Platform](https://img.shields.io/badge/Windows%2011-x64-0078d4?style=flat-square&logo=windows11&logoColor=white)](https://github.com/yinyues2/zero/releases/latest)
 [![Built with Rust](https://img.shields.io/badge/Rust-Direct3D%2011%20%2B%20DComp-dea584?style=flat-square&logo=rust&logoColor=white)](./Cargo.toml)
 [![Formats](https://img.shields.io/badge/Formats-55%2B%20Native%20%2B%20Shell%20Thumbs-16a34a?style=flat-square)](#支持格式全景55-格式原片直出--资源管理器缩略图)
@@ -13,7 +13,7 @@
 
 **简体中文** · [English](./README.en.md)
 
-[⬇️ 下载 v1.2.10 便携绿色版](https://github.com/yinyues2/zero/releases/latest) · [✨ 界面预览](#界面预览) · [🌐 多语言支持](#7-国语言原生适配与实时热切换) · [⌨️ 键鼠操作](#默认键鼠操作) · [🛠️ 从源码构建](#从源码构建)
+[⬇️ 下载 v1.2.11 便携绿色版](https://github.com/yinyues2/zero/releases/latest) · [✨ 界面预览](#界面预览) · [🌐 多语言支持](#7-国语言原生适配与实时热切换) · [⌨️ 键鼠操作](#默认键鼠操作) · [🛠️ 从源码构建](#从源码构建)
 
 <br/>
 
@@ -167,7 +167,8 @@ Zero 首次启动自动识别 Windows 系统显示语言（`GetUserDefaultUILang
   - **真置顶零串联**：开启置顶（`Ctrl+T`）可覆盖任务栏且不触发任务栏闪烁、绝不串联污染 Chrome 等其他窗口 Z 序；点击右下角「显示桌面」或 `Win+D` 切回后自动恢复置顶与画幅。
 - **拖动 & 缩放双磁吸贴边 · 场景化圆角**
   - 空白欢迎页采用 `10px` 抗锯齿圆角，看图自动切换 `0px` 纯直角；**拖动窗口**与**按住四边/四角拖拽缩放窗口大小**均支持屏幕与工作区四边磁吸贴边（按住 `Shift` 临时跳过）；超长图（如 `960×9600`）放大时顶边不裁切，自由拖拽浏览全图。
-- **单窗内嵌设置 · 一键检查更新 · 旧配置无损兼容**
+- **单窗内嵌设置 · 一键安全删图 · 一键检查更新 · 旧配置无损兼容**
+  - **底部栏垃圾箱一键移至回收站（`Delete`）**：底部控制胶囊右侧与右键菜单内置垃圾箱图标按钮（悬停呈现柔和警示红），点击或按 `Delete` 键无弹窗直接安全移入 Windows 回收站（可随时在回收站还原）并无缝切至下一张；同时瞬间平移已解码缓存、缩略图预览条与 F6 文件列表索引（零闪烁、零越界、删完最后一张平滑退回欢迎页），支持连续快速挑图删废片，浏览 `.cbz`/`.zip` 压缩包时自动隐藏防止误删整包。
   - `F5` 设置与欢迎页统一为 `860×620` 单窗 5 页结构，键鼠动作全可视化下拉定制（右键单项即停用），支持 `zero.toml` 一键导出/导入。
   - **`F5 → 关于` 新增 GitHub 仓库入口与一键检查/自动更新**：通过 Windows 11 原生 `WinHTTP` 异步查询最新 Release，有新版本时交由用户确认是否一键更新，静默替换并重启；**更新绝不覆盖用户已有 `zero.toml`**，且内置逐键容错迁移器让旧版配置自动无感适配新版软件。
 
@@ -200,7 +201,7 @@ Zero 首次启动自动识别 Windows 系统显示语言（`GetUserDefaultUILang
 
 ## 快速上手
 
-1. 前往 [GitHub Releases](https://github.com/yinyues2/zero/releases/latest) 下载 `Zero-v1.2.10-win11-x64.zip`（便携绿色版，解压即用，不写后台服务）。
+1. 前往 [GitHub Releases](https://github.com/yinyues2/zero/releases/latest) 下载 `Zero-v1.2.11-win11-x64.zip`（便携绿色版，解压即用，不写后台服务）。
 2. 双击运行 `Zero.exe`，或直接将图片、文件夹、`.cbz`/`.zip` 拖入窗口即可查看。后续更新可在 **`F5 → 关于 → 检查更新`** 一键自动升级，无需手动覆盖，原有 `zero.toml` 完整保留并自动兼容新版。
 3. 如需开启右键菜单「在 Zero 中打开」、设为 Windows 默认看图程序或补全资源管理器缺失格式缩略图，按 `F5` 打开「设置 → 关联」一键开关（仅当前用户 `HKCU`，无需管理员权限，关闭即零残留清理）。
 
@@ -212,7 +213,7 @@ Zero 首次启动自动识别 Windows 系统显示语言（`GetUserDefaultUILang
 
 | 操作 | 默认功能 |
 | :--- | :--- |
-| **滚轮上 / 下** | 画面上：中心锚定无闪屏整窗放大 / 缩小（居中柔和显示 `%`）；悬停缩略图栏：慢滚精准切图、快滚触发线性惯性余量滑行（按图库规模自适应加速，反向即刹停） |
+| **滚轮上 / 下** | 画面上：类地图 64 位纯浮点光标锚定无抖动整窗放大 / 缩小（无论左右上下放大或缩小，鼠标下像素严丝合缝零漂移）；悬停缩略图栏：慢滚精准切图、快滚触发类苹果相册飞轮惯性滑行（反向即刹停） |
 | **滚轮中键单击** | 立即关闭并释放退出 |
 | **鼠标上侧键 / 下侧键** | 下一张 / 上一张（支持一键互换或改绑） |
 | **左键按住拖动** | 窗口模式拖动（`8px` 四边磁吸，`Shift` 跳过）；拖拽窗口四边/四角缩放同样支持四边磁吸；全屏/超屏内平移 |
@@ -226,7 +227,7 @@ Zero 首次启动自动识别 Windows 系统显示语言（`GetUserDefaultUILang
 | **`Tab`** | 显隐左上角分组图片信息浮层（HUD） |
 | **`Space` / `,` / `.`** | 动图播放暂停 / 上一帧 / 下一帧（仅动图生效） |
 | **`Esc`** | 优先关闭设置/浮层/文件列表，无浮层时立即退出 |
-| **`Ctrl+T` / `Ctrl+C` / `Ctrl+Shift+C` / `Ctrl+E`** | 窗口置顶 / 复制图片 / 复制路径 / 资源管理器定位文件 |
+| **`Ctrl+T` / `Ctrl+C` / `Ctrl+Shift+C` / `Ctrl+E` / `Delete`** | 窗口置顶 / 复制图片 / 复制路径 / 资源管理器定位文件 / 移至回收站（亦可在底部栏垃圾箱图标一键删除） |
 
 ---
 

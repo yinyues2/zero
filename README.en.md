@@ -4,7 +4,7 @@
 
 **Ultra-Fast Native Borderless Image Viewer for Windows 11**
 
-[![Release](https://img.shields.io/badge/Release-v1.2.10-eb457d?style=flat-square)](https://github.com/yinyues2/zero/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v1.2.11-eb457d?style=flat-square)](https://github.com/yinyues2/zero/releases/latest)
 [![Platform](https://img.shields.io/badge/Windows%2011-x64-0078d4?style=flat-square&logo=windows11&logoColor=white)](https://github.com/yinyues2/zero/releases/latest)
 [![Built with Rust](https://img.shields.io/badge/Rust-Direct3D%2011%20%2B%20DComp-dea584?style=flat-square&logo=rust&logoColor=white)](./Cargo.toml)
 [![Formats](https://img.shields.io/badge/Formats-55%2B%20Native%20%2B%20Shell%20Thumbs-16a34a?style=flat-square)](#supported-formats-55-formats--explorer-thumbnails)
@@ -13,7 +13,7 @@
 
 [简体中文](./README.md) · **English**
 
-[⬇️ Download v1.2.10 Portable](https://github.com/yinyues2/zero/releases/latest) · [✨ Screenshots](#screenshots) · [🌐 Languages](#7-languages-with-os-auto-detection) · [⌨️ Controls](#default-mouse--keyboard-controls) · [🛠️ Build from Source](#build-from-source)
+[⬇️ Download v1.2.11 Portable](https://github.com/yinyues2/zero/releases/latest) · [✨ Screenshots](#screenshots) · [🌐 Languages](#7-languages-with-os-auto-detection) · [⌨️ Controls](#default-mouse--keyboard-controls) · [🛠️ Build from Source](#build-from-source)
 
 <br/>
 
@@ -165,7 +165,8 @@ On first launch, Zero automatically detects your Windows UI language (`GetUserDe
   - Fullscreen defaults to edge-to-edge Cover fill with image-anchored menus; right-click **Set as Wallpaper...** opens a zero-backdrop crop overlay right on the live photo (`Screen`, `16:9`, `16:10`, `21:9`, `4:3`, `9:16`); Always-on-Top (`Ctrl+T`) covers the taskbar without flicker, never leaks topmost to other apps, and self-recovers after Windows "Show Desktop".
 - **Magnetic Snapping for Both Window Drag & Border/Corner Resize**:
   - Dragging the window OR dragging any of the 4 edges / 4 corners to resize magnetically snaps flush to monitor and taskbar boundaries (hold `Shift` to bypass). `10px` antialiased corners on the welcome card, sharp `0px` corners when viewing images; unrestricted top-edge zooming for ultra-long strips (e.g. `960×9600`).
-- **One-Click Auto-Update & Lossless Config Compatibility**:
+- **One-Click Safe Recycle Bin Delete (`Delete`), Auto-Update & Lossless Config Compatibility**:
+  - **Trash Can Button in Bottom Bar & Context Menu**: Click the crisp vector trash icon in the bottom control capsule (subtle crimson highlight on hover) or press `Delete` to safely move unwanted photos to the Windows Recycle Bin (`SHFileOperationW` + `FOF_ALLOWUNDO`, always recoverable, zero modal interruptions) and immediately advance to the next photo — while shifting decoded caches, thumbnail strip slots, and F6 File List indices in-place for zero flicker and zero overflow (automatically returning to the welcome card when the last photo is removed, and hidden inside `.cbz`/`.zip` archives).
   - `F5 → About` includes direct **GitHub** repo access and an asynchronous native `WinHTTP` **Check Updates / Update Now** flow (opt-in — checks first, lets you choose whether to update, verifies and swaps silently, and relaunches). Existing `zero.toml` files are **never overwritten**, and a key-by-key tolerant parser seamlessly migrates older or partial configs across versions.
 
 <p align="center">
@@ -188,7 +189,7 @@ On first launch, Zero automatically detects your Windows UI language (`GetUserDe
 
 ## Quick Start
 
-1. Download `Zero-v1.2.10-win11-x64.zip` from [GitHub Releases](https://github.com/yinyues2/zero/releases/latest) (portable, no installer, no background service).
+1. Download `Zero-v1.2.11-win11-x64.zip` from [GitHub Releases](https://github.com/yinyues2/zero/releases/latest) (portable, no installer, no background service).
 2. Extract anywhere and launch `Zero.exe`, or drag & drop any image, folder, or `.cbz`/`.zip` archive onto the window. Future updates can be installed in one click via **`F5 → About → Check Updates`** while preserving your `zero.toml`.
 3. Press `F5 → System` to toggle **"Open with Zero"** in Explorer's context menu, Windows Default App registration, or missing-format Explorer thumbnails (`HKCU`-only, no admin required, cleanly removed when turned off).
 
@@ -200,7 +201,7 @@ Every mouse button and hotkey is customizable via dropdowns in **`F5 → Control
 
 | Input | Default Action |
 | :--- | :--- |
-| **Wheel Up / Down** | On image: whole-window zoom in / out with centered `%` HUD; over thumbnail strip: exact single-notch step when slow, linear-inertial momentum coasting when flicked fast (instant reverse brake) |
+| **Wheel Up / Down** | On image: map-style 64-bit cursor-pinned whole-window zoom in / out (zero parabolic wobble, follows cursor accurately on all sides); over thumbnail strip: exact single-notch step when slow, speed-amplified flywheel coasting when flicked fast |
 | **Middle Click** | Exit immediately and release all resources |
 | **Side Button Up / Down** | Next / Previous image (swappable in Settings) |
 | **Left Hold + Drag** | Borderless window drag & edge/corner resize (magnetic 4-edge snapping, hold `Shift` to bypass), or pan when zoomed past screen |
@@ -214,7 +215,7 @@ Every mouse button and hotkey is customizable via dropdowns in **`F5 → Control
 | **`Tab`** | Toggle top-left grouped Image Info HUD |
 | **`Space` / `,` / `.`** | Play/Pause / Previous Frame / Next Frame (animated images) |
 | **`Esc`** | Close active panel/overlay, or exit immediately |
-| **`Ctrl+T` / `Ctrl+C` / `Ctrl+Shift+C` / `Ctrl+E`** | Always on Top / Copy Image / Copy Path / Reveal in Explorer |
+| **`Ctrl+T` / `Ctrl+C` / `Ctrl+Shift+C` / `Ctrl+E` / `Delete`** | Always on Top / Copy Image / Copy Path / Reveal in Explorer / Move to Recycle Bin (also via bottom-bar trash icon) |
 
 ---
 

@@ -14,6 +14,7 @@ pub const CMD_CLOSE_MEDIA: u32 = 1004;
 pub const CMD_COPY_IMAGE: u32 = 1005;
 pub const CMD_SET_WALLPAPER: u32 = 1006;
 pub const CMD_REVEAL_EXPLORER: u32 = 1007;
+pub const CMD_DELETE_FILE: u32 = 1008;
 
 pub const CMD_PREV_IMAGE: u32 = 1010;
 pub const CMD_NEXT_IMAGE: u32 = 1011;
@@ -72,6 +73,7 @@ pub enum MenuKind {
 pub struct MenuState {
     pub lang: UiLang,
     pub has_image: bool,
+    pub can_delete: bool,
     pub ui_theme: UiTheme,
     pub card_is_dark: bool,
     pub accent_rgb: [f32; 3],
@@ -244,11 +246,16 @@ pub fn show_context_menu(
                 MenuEntry::check(CMD_ALWAYS_ON_TOP, t.menu_always_on_top, "Ctrl+T", st.always_on_top),
             ];
 
-            vec![
+            let mut ctx = vec![
                 MenuEntry::item(CMD_OPEN_FILE, t.menu_open_file, "F3"),
                 MenuEntry::item(CMD_COPY_IMAGE, t.menu_copy_image, "Ctrl+C"),
                 MenuEntry::item(CMD_SET_WALLPAPER, t.menu_set_wallpaper, ""),
                 MenuEntry::item(CMD_REVEAL_EXPLORER, t.menu_reveal_file, "Ctrl+E"),
+            ];
+            if st.can_delete {
+                ctx.push(MenuEntry::item(CMD_DELETE_FILE, t.menu_delete_file, "Delete"));
+            }
+            ctx.extend([
                 MenuEntry::Separator,
                 MenuEntry::sub(t.menu_sub_browse, browse_items),
                 MenuEntry::sub(t.menu_sub_view, view_items),
@@ -262,7 +269,8 @@ pub fn show_context_menu(
                 MenuEntry::Separator,
                 MenuEntry::item(CMD_CLOSE_MEDIA, t.menu_close_image, "F4"),
                 MenuEntry::item(CMD_EXIT, t.menu_exit, "Esc"),
-            ]
+            ]);
+            ctx
         }
     };
 

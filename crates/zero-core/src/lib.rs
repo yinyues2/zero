@@ -13,17 +13,19 @@ pub use codecs::{
 };
 pub use color_exif::ExifSummary;
 pub use config::{
-    compute_autofit_window_size, compute_restored_window_pos, compute_snapped_resize_rect,
-    compute_window_zoom_rect, decompose_oversized_axis, dynamic_wallpaper_index,
-    estimate_rgba_luminance, normalize_window_rect_for_memory, parse_hex_color,
-    resolve_accent_rgb_f32, snap_window_rect, Action, AutoHideMode, BackdropStyle, GlassOptics,
-    ResizeSnapEdge, SortOrder, ThemeTone, UiTheme, WinRect, ZeroConfig, ACCENT_PRESETS,
-    CARD_BG_PRESETS, DYNAMIC_WALLPAPERS, MAX_WINDOW_ZOOM_DIM,
+    clamp_window_zoom, compute_autofit_window_size, compute_cursor_anchored_zoom_f64,
+    compute_restored_window_pos, compute_snapped_resize_rect, compute_window_zoom_rect,
+    decompose_oversized_axis, dynamic_wallpaper_index, estimate_rgba_luminance,
+    normalize_window_rect_for_memory, parse_hex_color, resolve_accent_rgb_f32, snap_window_rect,
+    Action, AutoHideMode, BackdropStyle, GlassOptics, ResizeSnapEdge, SortOrder, ThemeTone,
+    UiTheme, WinRect, ZeroConfig, ACCENT_PRESETS, CARD_BG_PRESETS, DYNAMIC_WALLPAPERS,
+    MAX_WINDOW_ZOOM_DIM,
 };
 pub use fs_unlock::{
     detach_working_directory, is_camera_raw_ext, is_supported_archive_ext, is_supported_image_ext,
-    list_folder_images_sorted, list_sibling_images, list_sibling_images_sorted, natural_cmp,
-    read_bytes_unlocked, CAMERA_RAW_EXTS, SUPPORTED_ARCHIVE_EXTS, SUPPORTED_IMAGE_EXTS,
+    list_folder_images_sorted, list_sibling_images, list_sibling_images_sorted,
+    move_to_recycle_bin, natural_cmp, normalize_shell_path, read_bytes_unlocked, CAMERA_RAW_EXTS,
+    SUPPORTED_ARCHIVE_EXTS, SUPPORTED_IMAGE_EXTS,
 };
 pub use i18n::{
     action_display, detect_system_language, lang_from_win32_langid, strings, LanguagePref,

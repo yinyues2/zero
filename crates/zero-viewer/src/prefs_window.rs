@@ -95,6 +95,7 @@ const MOUSE_ACTION_CHOICES: &[Action] = &[
     Action::TogglePlaylist,
     Action::ToggleAlwaysOnTop,
     Action::PlayPause,
+    Action::DeleteFile,
     Action::OpenPreferences,
 ];
 
@@ -121,6 +122,7 @@ const KEYBOARD_EDIT_ACTIONS: &[Action] = &[
     Action::CopyImage,
     Action::CopyPath,
     Action::SetWallpaper,
+    Action::DeleteFile,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

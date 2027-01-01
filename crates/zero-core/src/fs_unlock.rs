@@ -7,8 +7,12 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use windows::core::PCWSTR;
+use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Environment::SetCurrentDirectoryW;
-use windows::Win32::UI::Shell::StrCmpLogicalW;
+use windows::Win32::UI::Shell::{
+    SHFileOperationW, StrCmpLogicalW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
+    FO_DELETE, SHFILEOPSTRUCTW,
+};
 
 use crate::config::SortOrder;
 
@@ -206,4 +210,72 @@ pub fn list_sibling_images_sorted(target_file: &Path, sort_order: SortOrder) -> 
 
 pub fn list_sibling_images(target_file: &Path) -> (Vec<PathBuf>, usize) {
     list_sibling_images_sorted(target_file, SortOrder::NaturalName)
+}
+
+/// Strip extended `\\?\` / `\\?\UNC\` verbatim prefixes because Win32 `SHFileOperationW`
+/// rejects verbatim `\\?\` paths with error `0x7C` / `ERROR_INVALID_NAME`.
+pub fn normalize_shell_path(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Safely move a file to the Windows Recycle Bin (`FO_DELETE | FOF_ALLOWUNDO`) without
+/// confirmation dialogs or stealing window focus. Users can restore deleted photos anytime
+/// from the Windows Recycle Bin or Explorer `Ctrl+Z`.
+pub fn move_to_recycle_bin(path: &Path) -> Result<(), String> {
+    let clean = normalize_shell_path(path);
+    if !clean.exists() {
+        return Err("file does not exist".to_string());
+    }
+    let wide: Vec<u16> = clean
+        .as_os_str()
+        .encode_wide()
+        .chain([0u16, 0u16])
+        .collect();
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd: HWND::default(),
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(wide.as_ptr()),
+        pTo: PCWSTR::null(),
+        fFlags: (FOF_ALLOWUNDO.0 | FOF_NOCONFIRMATION.0 | FOF_NOERRORUI.0 | FOF_SILENT.0) as u16,
+        ..Default::default()
+    };
+    let rc = unsafe { SHFileOperationW(&mut op) };
+    if rc != 0 {
+        return Err(format!("SHFileOperationW failed (0x{rc:X})"));
+    }
+    if op.fAnyOperationsAborted.as_bool() {
+        return Err("aborted".to_string());
+    }
+    if clean.exists() {
+        return Err("file still exists after recycle".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_shell_path_strips_verbatim_and_unc_prefixes() {
+        assert_eq!(
+            normalize_shell_path(Path::new(r"\\?\C:\Photos\img.jpg")),
+            PathBuf::from(r"C:\Photos\img.jpg")
+        );
+        assert_eq!(
+            normalize_shell_path(Path::new(r"\\?\UNC\nas\share\a.png")),
+            PathBuf::from(r"\\nas\share\a.png")
+        );
+        assert_eq!(
+            normalize_shell_path(Path::new(r"D:\Work\pic.webp")),
+            PathBuf::from(r"D:\Work\pic.webp")
+        );
+    }
 }

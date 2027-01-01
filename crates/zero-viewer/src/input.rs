@@ -1,7 +1,7 @@
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_ADD, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F11, VK_F12, VK_HOME,
-    VK_LEFT, VK_MENU, VK_NEXT, VK_OEM_3, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS,
-    VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
+    GetKeyState, VK_ADD, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F11, VK_F12,
+    VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_OEM_3, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD,
+    VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
 };
 
 use zero_core::{Action, ZeroConfig};
@@ -72,6 +72,7 @@ pub fn format_vk_combo(vk: u16) -> Option<String> {
         x if x == VK_NEXT.0 => "PageDown".into(),
         x if x == VK_HOME.0 => "Home".into(),
         x if x == VK_END.0 => "End".into(),
+        x if x == VK_DELETE.0 => "Delete".into(),
         x if x == VK_OEM_3.0 => "Backtick".into(),
         x if x == VK_OEM_PLUS.0 || x == VK_ADD.0 => "Plus".into(),
         x if x == VK_OEM_MINUS.0 || x == VK_SUBTRACT.0 => "Minus".into(),

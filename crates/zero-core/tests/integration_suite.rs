@@ -567,24 +567,51 @@ fn test_whole_window_zoom_no_frame() {
     assert!((z_big - 3.0).abs() < 1e-6);
     assert_eq!((px_big, py_big), (0.0, 0.0));
 
-    // 4. Off-center cursor on far LEFT and far RIGHT never drifts window center sideways across desktop!
-    let mut w_left = old_win;
-    let mut z_l = 1.0;
-    for _ in 0..6 {
-        let (nr, nz, _, _) =
-            compute_window_zoom_rect(800, 600, z_l, z_l * 1.15, w_left, 0.0, 0.0, w_left.left + 25, 700, work);
-        assert!(((nr.left + nr.right) / 2 - 1280).abs() <= 1, "left-cursor drifted to {:?}", nr);
-        w_left = nr;
-        z_l = nz;
-    }
-    let mut w_right = old_win;
-    let mut z_r = 1.0;
-    for _ in 0..6 {
-        let (nr, nz, _, _) =
-            compute_window_zoom_rect(800, 600, z_r, z_r * 1.15, w_right, 0.0, 0.0, w_right.right - 25, 700, work);
-        assert!(((nr.left + nr.right) / 2 - 1280).abs() <= 1, "right-cursor drifted to {:?}", nr);
-        w_right = nr;
-        z_r = nz;
+    // 4. Map-style cursor-anchored zoom on far LEFT and far RIGHT (zoom IN and zoom OUT):
+    //    the exact image pixel under the mouse cursor stays pinned to <= 1px (and 0.0001px in f64 stage mode)!
+    {
+        use zero_core::compute_cursor_anchored_zoom_f64;
+
+        // Left-side zoom IN then zoom OUT right on the left side -> image shrinks TOWARD left cursor!
+        let left_mx = 905.0_f64; // 25px inside left edge of 880..1680
+        let left_my = 460.0_f64; // 60px below top edge of 400..1000
+        let mut c = (1280.0_f64, 700.0_f64);
+        let mut z = 1.0_f64;
+        let orig_u = (left_mx - (c.0 - 400.0 * z)) / z;
+        let orig_v = (left_my - (c.1 - 300.0 * z)) / z;
+
+        // Zoom IN 6 steps at left cursor
+        for _ in 0..6 {
+            let (nc, nz) = compute_cursor_anchored_zoom_f64(800, 600, z, z * 1.15, c, left_mx, left_my, work);
+            let cur_sx = (nc.0 - 400.0 * nz) + orig_u * nz;
+            let cur_sy = (nc.1 - 300.0 * nz) + orig_v * nz;
+            assert!((cur_sx - left_mx).abs() < 1e-6, "left zoom-in drifted X: {cur_sx} vs {left_mx}");
+            assert!((cur_sy - left_my).abs() < 1e-6, "left zoom-in drifted Y: {cur_sy} vs {left_my}");
+            c = nc;
+            z = nz;
+        }
+        // Now zoom OUT 10 steps at the exact same left cursor (all the way down below 100%!)
+        for _ in 0..10 {
+            let (nc, nz) = compute_cursor_anchored_zoom_f64(800, 600, z, z / 1.15, c, left_mx, left_my, work);
+            let cur_sx = (nc.0 - 400.0 * nz) + orig_u * nz;
+            let cur_sy = (nc.1 - 300.0 * nz) + orig_v * nz;
+            assert!((cur_sx - left_mx).abs() < 1e-6, "left zoom-out must follow left cursor X: {cur_sx} vs {left_mx}");
+            assert!((cur_sy - left_my).abs() < 1e-6, "left zoom-out must follow left cursor Y: {cur_sy} vs {left_my}");
+            c = nc;
+            z = nz;
+        }
+        // Image center must have moved LEFT toward left_mx (well left of original 1280!)
+        assert!(c.0 < 1150.0, "zooming out at left cursor should pull window toward left cursor, got cx={}", c.0);
+
+        // Also verify integer compute_window_zoom_rect follows left/right cursor accurately!
+        let (r_l, z_l, _, _) =
+            compute_window_zoom_rect(800, 600, 1.0, 0.5, old_win, 0.0, 0.0, old_win.left + 25, 700, work);
+        let pinned_x = r_l.left as f64 + 25.0 * z_l;
+        assert!((pinned_x - (old_win.left + 25) as f64).abs() <= 1.0, "integer left zoom-out drifted: {pinned_x}");
+        let (r_r, z_r, _, _) =
+            compute_window_zoom_rect(800, 600, 1.0, 1.5, old_win, 0.0, 0.0, old_win.right - 25, 700, work);
+        let pinned_xr = r_r.left as f64 + (800.0 - 25.0) * z_r;
+        assert!((pinned_xr - (old_win.right - 25) as f64).abs() <= 1.0, "integer right zoom-in drifted: {pinned_xr}");
     }
 }
 
