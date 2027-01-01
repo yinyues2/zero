@@ -7,9 +7,11 @@ pub mod i18n;
 
 pub use archive::MemoryArchive;
 pub use codecs::{
-    decode_bytes, decode_bytes_with_opts, decode_file_unlocked, decode_file_unlocked_with_opts,
+    compute_preview_dims, decode_bytes, decode_bytes_with_opts, decode_file_unlocked,
+    decode_file_unlocked_with_opts, decode_preview_bytes, decode_preview_file_unlocked,
     decode_shell_thumbnail_bytes, decode_thumbnail_bytes, decode_thumbnail_file_unlocked,
-    rasterize_svg_region, DecodeOptions, DecodedFrame, DecodedImage, DecodedThumb,
+    detect_rgba_has_alpha, rasterize_svg_region, DecodeOptions, DecodedFrame, DecodedImage,
+    DecodedThumb,
 };
 pub use color_exif::ExifSummary;
 pub use config::{

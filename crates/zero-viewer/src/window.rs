@@ -97,7 +97,7 @@ use crate::prefs_window::{
     EmbeddedPrefs, PrefsOutcome, PrefsTab, PropGroup, StructuredProps, PREFS_PANEL_H,
     PREFS_PANEL_W,
 };
-use crate::renderer::{FrameStyle, Renderer};
+use crate::renderer::{FrameStyle, GpuTexKey, Renderer};
 use crate::wallpaper::{
     apply_cropped_wallpaper, EmbeddedWallpaperCrop, WallpaperApplyRequest, WallpaperOutcome,
 };
@@ -797,6 +797,7 @@ struct ViewerApp {
     dock_wheel_streak: u32,
     dock_wheel_last_dir: i8,
     dock_coast_preview_at: Option<Instant>,
+    current_image_idx: Option<(u64, usize)>,
     dock_drag: Option<DockDragState>,
     dock_switch_anchor_bottom: Option<i32>,
     synced_thumb_state: (u64, u64, isize, isize),
@@ -865,7 +866,7 @@ impl ViewerApp {
                     d_opts,
                 )?;
                 lib.bind_thumb_notify(hwnd.0 as usize, WM_APP_ASYNC_READY);
-                let img = lib.load_current()?;
+                let img = lib.load_current_progressive()?;
                 playlist_names = lib.all_display_names();
                 library = Some(lib);
                 current_image = Some(img);
@@ -982,7 +983,26 @@ impl ViewerApp {
         }
         if let Some(ref img) = current_image {
             if let Some(frame0) = img.frames.first() {
-                renderer.upload_frame(frame0, 0, false, false)?;
+                let init_key = library.as_ref().map(|l| GpuTexKey {
+                    lib_id: l.library_id(),
+                    img_idx: l.current_index(),
+                    frame_idx: 0,
+                    is_preview: img.is_preview,
+                    rot: 0,
+                    flip_h: false,
+                    flip_v: false,
+                });
+                renderer.upload_frame_cached(
+                    init_key,
+                    img.width,
+                    img.height,
+                    frame0,
+                    0,
+                    false,
+                    false,
+                    img.is_preview,
+                    true,
+                )?;
             }
         }
 
@@ -1003,6 +1023,11 @@ impl ViewerApp {
             }
         }
 
+        let init_image_idx = if has_img {
+            library.as_ref().map(|l| (l.library_id(), l.current_index()))
+        } else {
+            None
+        };
         let init_dock_scroll = library
             .as_ref()
             .map(|l| l.current_index() as f32 + 0.5)
@@ -1091,6 +1116,7 @@ impl ViewerApp {
             dock_wheel_streak: 0,
             dock_wheel_last_dir: 0,
             dock_coast_preview_at: None,
+            current_image_idx: init_image_idx,
             dock_drag: None,
             dock_switch_anchor_bottom: None,
             synced_thumb_state: (0, 0, isize::MIN, isize::MIN),
@@ -2133,7 +2159,8 @@ impl ViewerApp {
         // 4b. Center-locked Thumbnail Dock unified linear-inertial glide + C1 critically-damped center-lock
         if self.current_image.is_some() && self.dock_drag.is_none() {
             let mut dock_moved = false;
-            let mut live_photo_switch: Option<(usize, bool)> = None; // (idx, force_async_load)
+            let mut dock_settled_now = false;
+            let mut live_photo_switch: Option<(usize, i8, bool)> = None; // (idx, scroll_dir, is_fast_scrub)
             let metrics = {
                 let osc = self.make_osc_view();
                 dock_metrics(&osc).map(|(_, _, _, _, _, lo, hi, cyc, _)| (lo, hi, cyc))
@@ -2159,9 +2186,11 @@ impl ViewerApp {
                         };
                         self.dock_scroll_vel = 0.0;
                         self.dock_scroll_target = None;
+                        dock_settled_now = true;
                         let final_k = (self.dock_scroll_pos - 0.5).round() as isize;
+                        let dir = self.dock_wheel_last_dir;
                         live_photo_switch =
-                            Some((final_k.rem_euclid(lib_len as isize) as usize, true));
+                            Some((final_k.rem_euclid(lib_len as isize) as usize, dir, false));
                     } else {
                         self.dock_scroll_pos = next_pos;
                         self.dock_scroll_vel = next_vel;
@@ -2188,8 +2217,10 @@ impl ViewerApp {
                     }
                     self.dock_scroll_pos = next_pos;
                     self.dock_scroll_vel = next_vel;
+                    let dir: i8 = if next_vel >= 0.0 { 1 } else { -1 };
                     if let Some(tgt_u) = handoff_target {
-                        // C1 velocity-continuous handoff into forward-predicted center-lock
+                        // C1 velocity-continuous handoff into forward-predicted center-lock:
+                        // trigger Tier 3 full-res upgrade immediately so full detail is ready on landing!
                         let tgt_wrap = detect_wrap_seam_cross(next_pos, tgt_u, lib_len, is_cyclic);
                         if tgt_wrap != 0.0 {
                             self.dock_wrap_shake_t = 0.0;
@@ -2198,26 +2229,35 @@ impl ViewerApp {
                         self.dock_scroll_target = Some(tgt_u);
                         let landing_k = (tgt_u - 0.5).round() as isize;
                         live_photo_switch =
-                            Some((landing_k.rem_euclid(lib_len as isize) as usize, true));
+                            Some((landing_k.rem_euclid(lib_len as isize) as usize, dir, false));
                     } else {
                         let center_k = (next_pos - 0.5).round() as isize;
                         let center_idx = center_k.rem_euclid(lib_len as isize) as usize;
-                        // Apple Photos-style live scrubbing during flywheel flight:
-                        // - Slow landing approach (<= 5.5 slots/s): switch live on every centered card.
-                        // - High-speed flywheel (> 5.5 slots/s): pulse non-blocking latest-wins live main-photo updates
-                        //   every 65ms (~15 Hz) so the big canvas whooshes through the album in sync with your spin speed
-                        //   while the Thumbnail Strip stays buttery smooth at full monitor refresh rate!
+                        // Apple Photos 3-Tier Live Scrubbing:
+                        // - Hot in Tier 2 PreviewCache / Tier 3 FullCache: UNTHROTTLED full refresh-rate switch!
+                        // - Slow landing approach (<= 5.5 slots/s): switch live on every card + upgrade full-res.
+                        // - Cold miss during high-speed flywheel (> 5.5 slots/s): pulse fast Tier 2 WIC preview
+                        //   every 32ms (~31 Hz) without wasting CPU decoding 48MP full originals for 20ms fly-bys!
                         let speed = next_vel.abs();
                         if speed <= 5.5 {
-                            live_photo_switch = Some((center_idx, true));
+                            live_photo_switch = Some((center_idx, dir, false));
                         } else {
-                            let now = Instant::now();
-                            if self
-                                .dock_coast_preview_at
-                                .map(|t| now.duration_since(t) >= Duration::from_millis(65))
-                                .unwrap_or(true)
-                            {
-                                live_photo_switch = Some((center_idx, true));
+                            let is_hot = self
+                                .library
+                                .as_ref()
+                                .map(|l| l.has_hot_cache_for(center_idx))
+                                .unwrap_or(false);
+                            if is_hot {
+                                live_photo_switch = Some((center_idx, dir, true));
+                            } else {
+                                let now = Instant::now();
+                                if self
+                                    .dock_coast_preview_at
+                                    .map(|t| now.duration_since(t) >= Duration::from_millis(32))
+                                    .unwrap_or(true)
+                                {
+                                    live_photo_switch = Some((center_idx, dir, true));
+                                }
                             }
                         }
                     }
@@ -2231,7 +2271,15 @@ impl ViewerApp {
                 if let Some(ref lib) = self.library {
                     let n = lib.len().max(1) as isize;
                     let focus = ((self.dock_scroll_pos - 0.5).round() as isize).rem_euclid(n) as usize;
+                    let dir = if self.dock_scroll_vel > 0.05 {
+                        1
+                    } else if self.dock_scroll_vel < -0.05 {
+                        -1
+                    } else {
+                        self.dock_wheel_last_dir
+                    };
                     lib.set_thumb_focus(focus);
+                    lib.set_preview_focus(focus, dir);
                 }
                 if self.bot_osc_visible {
                     let new_hit = {
@@ -2244,24 +2292,18 @@ impl ViewerApp {
                     }
                 }
             }
-            if let Some((idx, allow_async)) = live_photo_switch {
+            if let Some((idx, scroll_dir, is_fast_scrub)) = live_photo_switch {
                 let need_sw = self
                     .library
                     .as_ref()
                     .map(|l| l.current_index() != idx)
                     .unwrap_or(false);
                 if need_sw {
-                    let fast_img = if allow_async {
-                        self.dock_coast_preview_at = Some(Instant::now());
-                        self.library
-                            .as_mut()
-                            .and_then(|lib| lib.switch_to_fast_or_async(idx))
-                    } else {
-                        self.dock_coast_preview_at = Some(Instant::now());
-                        self.library
-                            .as_mut()
-                            .and_then(|lib| lib.try_switch_cached_only(idx))
-                    };
+                    self.dock_coast_preview_at = Some(Instant::now());
+                    let fast_img = self
+                        .library
+                        .as_mut()
+                        .and_then(|lib| lib.switch_to_progressive(idx, scroll_dir, is_fast_scrub));
                     if let Some(img) = fast_img {
                         if !self.is_fullscreen {
                             let bottom_y = if self.is_stage_mode() {
@@ -2276,10 +2318,19 @@ impl ViewerApp {
                             self.dock_switch_anchor_bottom = Some(bottom_y);
                         }
                         self.apply_loaded_image(img);
-                    } else if allow_async {
+                    } else {
                         self.update_window_title();
                         self.needs_redraw = true;
                     }
+                } else if !is_fast_scrub {
+                    self.ensure_full_res_async();
+                }
+            }
+            if dock_settled_now {
+                self.ensure_full_res_async();
+                if self.renderer.current_grid_needs_mips() {
+                    self.upload_current_frame_ex(true);
+                    self.needs_redraw = true;
                 }
             }
         }
@@ -2473,6 +2524,7 @@ impl ViewerApp {
             self.target_win_zoom_center = self.win_zoom_center;
         }
         self.current_image = Some(img);
+        self.current_image_idx = self.library.as_ref().map(|l| (l.library_id(), l.current_index()));
         self.current_frame_idx = 0;
         self.anim_playing = true;
         self.rotation_quarters = 0;
@@ -2549,15 +2601,98 @@ impl ViewerApp {
     }
 
     fn upload_current_frame(&mut self) {
+        let is_fast_scrub = self.dock_scroll_target.is_none() && self.dock_scroll_vel.abs() > 5.5;
+        self.upload_current_frame_ex(!is_fast_scrub);
+    }
+
+    fn upload_current_frame_ex(&mut self, with_mips: bool) {
         self.reset_svg_patch_state();
         if let Some(ref img) = self.current_image {
             if let Some(frame) = img.frames.get(self.current_frame_idx) {
-                let _ = self
-                    .renderer
-                    .upload_frame(frame, self.rotation_quarters, self.flip_h, self.flip_v);
+                let cache_key = self.library.as_ref().map(|l| GpuTexKey {
+                    lib_id: l.library_id(),
+                    img_idx: l.current_index(),
+                    frame_idx: self.current_frame_idx,
+                    is_preview: img.is_preview,
+                    rot: self.rotation_quarters % 4,
+                    flip_h: self.flip_h,
+                    flip_v: self.flip_v,
+                });
+                let _ = self.renderer.upload_frame_cached(
+                    cache_key,
+                    img.width,
+                    img.height,
+                    frame,
+                    self.rotation_quarters,
+                    self.flip_h,
+                    self.flip_v,
+                    img.is_preview,
+                    with_mips,
+                );
             }
         }
         self.maybe_schedule_svg_reraster();
+    }
+
+    /// Zero-flash Apple Photos-style in-place detail upgrade from Tier 2 viewport preview to Tier 3
+    /// 100% lossless original: preserves exact zoom, pan, window bounds, rotation & flip with ZERO jump!
+    fn upgrade_current_image_in_place(&mut self, full_img: Arc<DecodedImage>) {
+        let was_anim = self
+            .current_image
+            .as_ref()
+            .map(|i| i.is_animated())
+            .unwrap_or(false);
+        self.current_image = Some(full_img);
+        self.current_image_idx = self.library.as_ref().map(|l| (l.library_id(), l.current_index()));
+        if let Some(ref img) = self.current_image {
+            if self.current_frame_idx >= img.frames.len() {
+                self.current_frame_idx = 0;
+            }
+        }
+        self.upload_current_frame_ex(true);
+        if !was_anim
+            && self
+                .current_image
+                .as_ref()
+                .map(|i| i.is_animated())
+                .unwrap_or(false)
+        {
+            self.schedule_anim_timer();
+        }
+        self.needs_redraw = true;
+        self.redraw();
+    }
+
+    fn ensure_full_res_async(&mut self) {
+        let is_prev = self
+            .current_image
+            .as_ref()
+            .map(|i| i.is_preview)
+            .unwrap_or(false);
+        if !is_prev {
+            return;
+        }
+        if let Some(full) = self
+            .library
+            .as_mut()
+            .and_then(|lib| lib.request_full_upgrade_current())
+        {
+            self.upgrade_current_image_in_place(full);
+        }
+    }
+
+    fn ensure_full_res_sync(&mut self) {
+        let is_prev = self
+            .current_image
+            .as_ref()
+            .map(|i| i.is_preview)
+            .unwrap_or(false);
+        if !is_prev {
+            return;
+        }
+        if let Some(Ok(full)) = self.library.as_mut().map(|lib| lib.load_current()) {
+            self.upgrade_current_image_in_place(full);
+        }
     }
 
     fn refit_window_to_image(&mut self) {
@@ -2852,6 +2987,7 @@ impl ViewerApp {
 
     /// DirectComposition Transparent Envelope GPU Zoom (zero per-frame SetWindowPos/ResizeBuffers -> zero ghosting!)
     fn apply_zoom_at_screen_pt(&mut self, desired_zoom: f64, screen_x: i32, screen_y: i32) {
+        self.ensure_full_res_async();
         self.menu_anchor_rect = None;
         let (iw, ih) = self.effective_image_dims();
 
@@ -4442,7 +4578,7 @@ impl ViewerApp {
                 if let Some(img) = self
                     .library
                     .as_mut()
-                    .and_then(|lib| lib.switch_to_fast_or_async(stop_idx))
+                    .and_then(|lib| lib.switch_to_progressive(stop_idx, dir, false))
                 {
                     self.apply_loaded_image(img);
                 } else {
@@ -4539,7 +4675,7 @@ impl ViewerApp {
         let fast_img = self
             .library
             .as_mut()
-            .and_then(|lib| lib.switch_to_fast_or_async(target_idx));
+            .and_then(|lib| lib.switch_to_progressive(target_idx, dir, false));
         if let Some(img) = fast_img {
             if !self.is_fullscreen {
                 let bottom_y = if self.is_stage_mode() {
@@ -4565,9 +4701,19 @@ impl ViewerApp {
             .library
             .as_mut()
             .and_then(|lib| lib.take_ready_async_image());
-        let Some((_, img)) = ready else {
+        let Some((idx, img, is_full_res)) = ready else {
             return false;
         };
+        let cur_lib_id = self.library.as_ref().map(|l| l.library_id()).unwrap_or(0);
+        let same_slot =
+            self.current_image_idx == Some((cur_lib_id, idx)) && self.current_image.is_some();
+        if same_slot {
+            // Zero-flash in-place detail refinement from Tier 2 preview to Tier 3 original!
+            if is_full_res {
+                self.upgrade_current_image_in_place(img);
+            }
+            return true;
+        }
         if !self.is_fullscreen {
             let bottom_y = if self.is_stage_mode() {
                 self.stage_rect.top + self.visible_client_rect()[3].round() as i32
@@ -4580,7 +4726,12 @@ impl ViewerApp {
             };
             self.dock_switch_anchor_bottom = Some(bottom_y);
         }
+        let is_fast_scrub = self.dock_scroll_target.is_none() && self.dock_scroll_vel.abs() > 5.5;
+        let needs_upgrade = img.is_preview && !is_fast_scrub;
         self.apply_loaded_image(img);
+        if needs_upgrade {
+            self.ensure_full_res_async();
+        }
         true
     }
 
@@ -4596,7 +4747,7 @@ impl ViewerApp {
             d_opts,
         ) {
             lib.bind_thumb_notify(self.hwnd.0 as usize, WM_APP_ASYNC_READY);
-            if let Ok(img) = lib.load_current() {
+            if let Ok(img) = lib.load_current_progressive() {
                 let init_u = lib.current_index() as f32 + 0.5;
                 self.playlist_names = lib.all_display_names();
                 self.thumb_aspects = vec![1.33; self.playlist_names.len()];
@@ -4629,6 +4780,7 @@ impl ViewerApp {
         self.renderer.reset_dcomp_offset_and_commit();
         self.reset_svg_patch_state();
         self.renderer.clear_thumb_bitmaps();
+        self.current_image_idx = None;
         self.synced_thumb_state = (0, 0, isize::MIN, isize::MIN);
         self.dock_wheel_accum = 0;
         self.dock_wheel_streak = 0;
@@ -4854,6 +5006,7 @@ impl ViewerApp {
         if self.current_image.is_none() {
             return;
         }
+        self.ensure_full_res_sync();
         self.settle_zoom_envelope_now();
         self.reset_dock_tip(true);
         self.prefs = None;
@@ -5079,39 +5232,63 @@ impl ViewerApp {
                 self.dock_scroll_vel = 0.0;
                 self.dock_wheel_streak = 0;
                 let loop_f = self.config.general.loop_folder;
-                if let Some(ref mut lib) = self.library {
-                    if let Ok(img) = lib.step(1, loop_f) {
-                        self.apply_loaded_image(img);
-                    }
+                if let Some(img) = self
+                    .library
+                    .as_mut()
+                    .and_then(|lib| lib.step_progressive(1, loop_f))
+                {
+                    self.apply_loaded_image(img);
+                } else {
+                    self.update_window_title();
+                    self.needs_redraw = true;
                 }
             }
             Action::PrevImage => {
                 self.dock_scroll_vel = 0.0;
                 self.dock_wheel_streak = 0;
                 let loop_f = self.config.general.loop_folder;
-                if let Some(ref mut lib) = self.library {
-                    if let Ok(img) = lib.step(-1, loop_f) {
-                        self.apply_loaded_image(img);
-                    }
+                if let Some(img) = self
+                    .library
+                    .as_mut()
+                    .and_then(|lib| lib.step_progressive(-1, loop_f))
+                {
+                    self.apply_loaded_image(img);
+                } else {
+                    self.update_window_title();
+                    self.needs_redraw = true;
                 }
             }
             Action::FirstImage => {
                 self.dock_scroll_vel = 0.0;
                 self.dock_wheel_streak = 0;
-                if let Some(ref mut lib) = self.library {
-                    if let Ok(img) = lib.jump_to(0) {
-                        self.apply_loaded_image(img);
-                    }
+                if let Some(img) = self
+                    .library
+                    .as_mut()
+                    .and_then(|lib| lib.switch_to_progressive(0, 1, false))
+                {
+                    self.apply_loaded_image(img);
+                } else {
+                    self.update_window_title();
+                    self.needs_redraw = true;
                 }
             }
             Action::LastImage => {
                 self.dock_scroll_vel = 0.0;
                 self.dock_wheel_streak = 0;
-                if let Some(ref mut lib) = self.library {
-                    let last = lib.len().saturating_sub(1);
-                    if let Ok(img) = lib.jump_to(last) {
-                        self.apply_loaded_image(img);
-                    }
+                let last = self
+                    .library
+                    .as_ref()
+                    .map(|l| l.len().saturating_sub(1))
+                    .unwrap_or(0);
+                if let Some(img) = self
+                    .library
+                    .as_mut()
+                    .and_then(|lib| lib.switch_to_progressive(last, -1, false))
+                {
+                    self.apply_loaded_image(img);
+                } else {
+                    self.update_window_title();
+                    self.needs_redraw = true;
                 }
             }
             Action::RotateCw => {
@@ -5631,9 +5808,12 @@ impl ViewerApp {
                         let img_opt = self
                             .library
                             .as_mut()
-                            .and_then(|lib| lib.jump_to(idx).ok());
+                            .and_then(|lib| lib.switch_to_progressive(idx, if prefer_right { 1 } else { -1 }, false));
                         if let Some(img) = img_opt {
                             self.apply_loaded_image(img);
+                        } else {
+                            self.update_window_title();
+                            self.needs_redraw = true;
                         }
                     }
                 }
@@ -5722,10 +5902,20 @@ impl ViewerApp {
             OscHit::PlaylistItem(idx) => {
                 self.dock_scroll_vel = 0.0;
                 self.dock_wheel_streak = 0;
-                if let Some(ref mut lib) = self.library {
-                    if let Ok(img) = lib.jump_to(idx) {
-                        self.apply_loaded_image(img);
-                    }
+                let dir = self
+                    .library
+                    .as_ref()
+                    .map(|l| if idx >= l.current_index() { 1 } else { -1 })
+                    .unwrap_or(1);
+                if let Some(img) = self
+                    .library
+                    .as_mut()
+                    .and_then(|lib| lib.switch_to_progressive(idx, dir, false))
+                {
+                    self.apply_loaded_image(img);
+                } else {
+                    self.update_window_title();
+                    self.needs_redraw = true;
                 }
                 true
             }
@@ -5744,7 +5934,8 @@ impl ViewerApp {
         }
     }
 
-    fn copy_current_image_to_clipboard(&self) {
+    fn copy_current_image_to_clipboard(&mut self) {
+        self.ensure_full_res_sync();
         let Some(ref img) = self.current_image else {
             return;
         };
@@ -5887,6 +6078,8 @@ pub fn run_viewer_with_opts(
         let app_ptr = Box::into_raw(app);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, app_ptr as isize);
         (*app_ptr).in_main_loop = true;
+        // Consume any Tier 3 full-res upgrade that already completed during window/D3D11 init!
+        let _ = (*app_ptr).consume_ready_async_switch();
 
         // Dual-locked hardware VBlank pacing (60/120/144/165/180/240/360/540 Hz):
         // - DirectComposition `CreateSwapChainForComposition` returns asynchronously from `Present(1, 0)`,

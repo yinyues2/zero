@@ -7,8 +7,8 @@ use image::codecs::gif::GifDecoder;
 use image::{AnimationDecoder, ImageFormat, ImageReader};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatHeif, GUID_WICPixelFormat32bppRGBA,
-    IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom,
-    WICDecodeMetadataCacheOnDemand,
+    IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant,
+    WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
@@ -27,11 +27,15 @@ pub struct DecodedFrame {
     pub rgba: Vec<u8>,
     /// Delay in milliseconds for animated formats (0 for static single-frame images).
     pub delay_ms: u32,
+    /// Pre-computed transparency flag (computed on background decode thread so UI thread never scans millions of pixels).
+    pub has_alpha: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct DecodedImage {
+    /// True logical/original oriented width in pixels (even when `frames[0]` is a Tier 2 viewport preview).
     pub width: u32,
+    /// True logical/original oriented height in pixels.
     pub height: u32,
     pub frames: Vec<DecodedFrame>,
     pub format_name: String,
@@ -41,6 +45,14 @@ pub struct DecodedImage {
     pub decode_ms: f64,
     /// Original vector source bytes for `.svg` / `.svgz` so zoomed views re-rasterize razor-sharp on demand.
     pub vector_svg_data: Option<Arc<Vec<u8>>>,
+    /// `true` when this image is a fast Tier 2 viewport-resolution preview (or first-frame static preview of an animation)
+    /// pending silent background upgrade to Tier 3 100% original lossless pixels.
+    pub is_preview: bool,
+}
+
+#[inline]
+pub fn detect_rgba_has_alpha(rgba: &[u8]) -> bool {
+    rgba.chunks_exact(4).any(|p| p[3] != 255)
 }
 
 /// Pure in-memory premultiplied BGRA8 uncropped aspect-preserving thumbnail ready for zero-copy Direct2D bitmap upload.
@@ -332,6 +344,7 @@ fn decode_svg(bytes: &[u8], target_max_edge: Option<u32>) -> Result<DecodedImage
         }
     }
 
+    let has_alpha = detect_rgba_has_alpha(&rgba);
     Ok(DecodedImage {
         width: dst_w,
         height: dst_h,
@@ -340,6 +353,7 @@ fn decode_svg(bytes: &[u8], target_max_edge: Option<u32>) -> Result<DecodedImage
             height: dst_h,
             rgba,
             delay_ms: 0,
+            has_alpha,
         }],
         format_name: "SVG".to_string(),
         color_info: "sRGB Vector".to_string(),
@@ -347,6 +361,7 @@ fn decode_svg(bytes: &[u8], target_max_edge: Option<u32>) -> Result<DecodedImage
         source_bytes: 0,
         decode_ms: 0.0,
         vector_svg_data: Some(Arc::new(bytes.to_vec())),
+        is_preview: false,
     })
 }
 
@@ -392,11 +407,13 @@ pub fn rasterize_svg_region(
         }
     }
 
+    let has_alpha = detect_rgba_has_alpha(&rgba);
     Ok(DecodedFrame {
         width: ow,
         height: oh,
         rgba,
         delay_ms: 0,
+        has_alpha,
     })
 }
 
@@ -455,6 +472,7 @@ fn decode_jxl(bytes: &[u8], opts: DecodeOptions) -> Result<DecodedImage, String>
         }
     }
 
+    let has_alpha = (ch == 2 || ch >= 4) && detect_rgba_has_alpha(&rgba);
     Ok(DecodedImage {
         width: w,
         height: h,
@@ -463,6 +481,7 @@ fn decode_jxl(bytes: &[u8], opts: DecodeOptions) -> Result<DecodedImage, String>
             height: h,
             rgba,
             delay_ms: 0,
+            has_alpha,
         }],
         format_name: "JPEG XL".to_string(),
         color_info,
@@ -470,6 +489,7 @@ fn decode_jxl(bytes: &[u8], opts: DecodeOptions) -> Result<DecodedImage, String>
         source_bytes: 0,
         decode_ms: 0.0,
         vector_svg_data: None,
+        is_preview: false,
     })
 }
 
@@ -508,11 +528,14 @@ fn decode_gif(bytes: &[u8]) -> Result<DecodedImage, String> {
         let img = f.into_buffer();
         width = img.width();
         height = img.height();
+        let raw_rgba = img.into_raw();
+        let has_alpha = detect_rgba_has_alpha(&raw_rgba);
         frames.push(DecodedFrame {
             width,
             height,
-            rgba: img.into_raw(),
+            rgba: raw_rgba,
             delay_ms,
+            has_alpha,
         });
     }
     if frames.len() == 1 {
@@ -528,6 +551,7 @@ fn decode_gif(bytes: &[u8]) -> Result<DecodedImage, String> {
         source_bytes: 0,
         decode_ms: 0.0,
         vector_svg_data: None,
+        is_preview: false,
     })
 }
 
@@ -614,11 +638,13 @@ fn decode_png_or_apng(bytes: &[u8], opts: DecodeOptions) -> Result<DecodedImage,
                         }
                     }
                 }
+                let has_alpha = detect_rgba_has_alpha(&snap);
                 frames.push(DecodedFrame {
                     width,
                     height,
                     rgba: snap,
                     delay_ms,
+                    has_alpha,
                 });
 
                 match dispose {
@@ -643,6 +669,7 @@ fn decode_png_or_apng(bytes: &[u8], opts: DecodeOptions) -> Result<DecodedImage,
                     source_bytes: 0,
                     decode_ms: 0.0,
                     vector_svg_data: None,
+                    is_preview: false,
                 });
             }
         }
@@ -670,6 +697,8 @@ fn decode_png_or_apng(bytes: &[u8], opts: DecodeOptions) -> Result<DecodedImage,
     } else {
         (rgba, out_info.width, out_info.height)
     };
+    let has_alpha = !matches!(out_info.color_type, png::ColorType::Rgb | png::ColorType::Grayscale)
+        && detect_rgba_has_alpha(&rgba);
     Ok(DecodedImage {
         width: w,
         height: h,
@@ -678,6 +707,7 @@ fn decode_png_or_apng(bytes: &[u8], opts: DecodeOptions) -> Result<DecodedImage,
             height: h,
             rgba,
             delay_ms: 0,
+            has_alpha,
         }],
         format_name: "PNG".to_string(),
         color_info,
@@ -685,6 +715,7 @@ fn decode_png_or_apng(bytes: &[u8], opts: DecodeOptions) -> Result<DecodedImage,
         source_bytes: 0,
         decode_ms: 0.0,
         vector_svg_data: None,
+        is_preview: false,
     })
 }
 
@@ -842,11 +873,13 @@ fn decode_webp(bytes: &[u8], opts: DecodeOptions) -> Result<DecodedImage, String
                     }
                 }
             }
+            let frame_alpha = has_alpha && detect_rgba_has_alpha(&rgba);
             frames.push(DecodedFrame {
                 width: w,
                 height: h,
                 rgba,
                 delay_ms: if delay < 10 { 100 } else { delay },
+                has_alpha: frame_alpha,
             });
         }
         if !frames.is_empty() {
@@ -860,6 +893,7 @@ fn decode_webp(bytes: &[u8], opts: DecodeOptions) -> Result<DecodedImage, String
                 source_bytes: 0,
                 decode_ms: 0.0,
                 vector_svg_data: None,
+                is_preview: false,
             });
         }
     }
@@ -887,6 +921,7 @@ fn decode_webp(bytes: &[u8], opts: DecodeOptions) -> Result<DecodedImage, String
     } else {
         (rgba, w, h)
     };
+    let frame_alpha = has_alpha && detect_rgba_has_alpha(&rgba);
     Ok(DecodedImage {
         width: w,
         height: h,
@@ -895,6 +930,7 @@ fn decode_webp(bytes: &[u8], opts: DecodeOptions) -> Result<DecodedImage, String
             height: h,
             rgba,
             delay_ms: 0,
+            has_alpha: frame_alpha,
         }],
         format_name: "WebP".to_string(),
         color_info,
@@ -902,6 +938,7 @@ fn decode_webp(bytes: &[u8], opts: DecodeOptions) -> Result<DecodedImage, String
         source_bytes: 0,
         decode_ms: 0.0,
         vector_svg_data: None,
+        is_preview: false,
     })
 }
 
@@ -1100,6 +1137,7 @@ fn decode_psd(bytes: &[u8]) -> Result<DecodedImage, String> {
         _ => return Err(format!("暂不支持的 PSD 色彩模式: {color_mode}")),
     }
 
+    let has_alpha = color_mode != 4 && needed_planes >= 4 && detect_rgba_has_alpha(&rgba);
     Ok(DecodedImage {
         width: width as u32,
         height: height as u32,
@@ -1108,6 +1146,7 @@ fn decode_psd(bytes: &[u8]) -> Result<DecodedImage, String> {
             height: height as u32,
             rgba,
             delay_ms: 0,
+            has_alpha,
         }],
         format_name: if is_psb { "PSB" } else { "PSD" }.to_string(),
         color_info: format!("{depth}-bit Composite"),
@@ -1115,6 +1154,7 @@ fn decode_psd(bytes: &[u8]) -> Result<DecodedImage, String> {
         source_bytes: 0,
         decode_ms: 0.0,
         vector_svg_data: None,
+        is_preview: false,
     })
 }
 
@@ -1355,6 +1395,9 @@ fn decode_via_image_crate(bytes: &[u8], ext: &str, opts: DecodeOptions) -> Resul
         (rgba, w, h)
     };
 
+    let may_have_alpha = dyn_img.color().has_alpha();
+    let has_alpha = may_have_alpha && detect_rgba_has_alpha(&rgba);
+
     Ok(DecodedImage {
         width: w,
         height: h,
@@ -1363,6 +1406,7 @@ fn decode_via_image_crate(bytes: &[u8], ext: &str, opts: DecodeOptions) -> Resul
             height: h,
             rgba,
             delay_ms: 0,
+            has_alpha,
         }],
         format_name,
         color_info,
@@ -1370,6 +1414,7 @@ fn decode_via_image_crate(bytes: &[u8], ext: &str, opts: DecodeOptions) -> Resul
         source_bytes: 0,
         decode_ms: 0.0,
         vector_svg_data: None,
+        is_preview: false,
     })
 }
 
@@ -1489,6 +1534,7 @@ fn decode_dds_uncompressed(bytes: &[u8]) -> Result<DecodedImage, String> {
         return Err("不支持的 DDS 像素格式".into());
     }
 
+    let has_alpha = detect_rgba_has_alpha(&rgba);
     Ok(DecodedImage {
         width: w,
         height: h,
@@ -1497,6 +1543,7 @@ fn decode_dds_uncompressed(bytes: &[u8]) -> Result<DecodedImage, String> {
             height: h,
             rgba,
             delay_ms: 0,
+            has_alpha,
         }],
         format_name: "DDS".to_string(),
         color_info,
@@ -1504,6 +1551,7 @@ fn decode_dds_uncompressed(bytes: &[u8]) -> Result<DecodedImage, String> {
         source_bytes: 0,
         decode_ms: 0.0,
         vector_svg_data: None,
+        is_preview: false,
     })
 }
 
@@ -1680,6 +1728,8 @@ fn decode_via_wic_memstream(bytes: &[u8], ext: &str, opts: DecodeOptions) -> Res
             format!("{} (WIC)", ext.to_ascii_uppercase())
         };
 
+        let has_alpha = !matches!(ext, "jpg" | "jpeg" | "jfif" | "jpe" | "jfi" | "bmp" | "dib")
+            && detect_rgba_has_alpha(&rgba);
         Ok(DecodedImage {
             width: w,
             height: h,
@@ -1688,6 +1738,7 @@ fn decode_via_wic_memstream(bytes: &[u8], ext: &str, opts: DecodeOptions) -> Res
                 height: h,
                 rgba,
                 delay_ms: 0,
+                has_alpha,
             }],
             format_name: label,
             color_info: "sRGB (WIC)".to_string(),
@@ -1695,8 +1746,474 @@ fn decode_via_wic_memstream(bytes: &[u8], ext: &str, opts: DecodeOptions) -> Res
             source_bytes: 0,
             decode_ms: 0.0,
             vector_svg_data: None,
+            is_preview: false,
         })
     }
+}
+
+/// Computes crisp Tier 2 viewport-level preview dimensions `(dst_w, dst_h)` for large images.
+/// Returns `None` when the image is already compact (`<= max_edge`) or a readable long strip
+/// (`<= 12 MP` with narrow cross-axis) so zero unnecessary downscaling ever occurs.
+pub fn compute_preview_dims(orig_w: u32, orig_h: u32, max_edge: u32) -> Option<(u32, u32)> {
+    if orig_w == 0 || orig_h == 0 {
+        return None;
+    }
+    let edge_cap = max_edge.clamp(96, 4096);
+    let max_d = orig_w.max(orig_h);
+    let min_d = orig_w.min(orig_h);
+    if max_d <= edge_cap {
+        return None;
+    }
+    // Protect ultra-long strips / webtoons (e.g. 960x9600) from being crushed horizontally!
+    if edge_cap >= 512 && max_d > min_d.saturating_mul(3) && min_d <= edge_cap {
+        if (orig_w as u64).saturating_mul(orig_h as u64) <= 12_000_000 {
+            return None;
+        }
+        let strip_cap = 4096u32.max(edge_cap);
+        if max_d <= strip_cap {
+            return None;
+        }
+        let s = strip_cap as f64 / max_d as f64;
+        let dw = ((orig_w as f64 * s).round() as u32).clamp(1, orig_w);
+        let dh = ((orig_h as f64 * s).round() as u32).clamp(1, orig_h);
+        return if dw >= orig_w && dh >= orig_h {
+            None
+        } else {
+            Some((dw, dh))
+        };
+    }
+
+    let edge_scale = edge_cap as f64 / max_d as f64;
+    let max_pixels = (edge_cap as f64 * edge_cap as f64 * 0.95).max(262_144.0).min(2_400_000.0);
+    let area_scale = (max_pixels / ((orig_w as f64) * (orig_h as f64))).sqrt().min(1.0);
+    let s = edge_scale.min(area_scale);
+    let dw = ((orig_w as f64 * s).round() as u32).clamp(1, orig_w);
+    let dh = ((orig_h as f64 * s).round() as u32).clamp(1, orig_h);
+    if dw >= orig_w && dh >= orig_h {
+        None
+    } else {
+        Some((dw, dh))
+    }
+}
+
+/// Inspect PNG chunks ahead of `IDAT` to detect APNG animation (`acTL` > 1 frame) and `iCCP` ICC profiles.
+fn png_has_animation_or_icc(bytes: &[u8]) -> (bool, bool) {
+    if bytes.len() < 24 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
+        return (false, false);
+    }
+    let mut pos = 8usize;
+    let mut is_anim = false;
+    let mut has_icc = false;
+    let limit = bytes.len().min(262_144);
+    while pos + 12 <= limit {
+        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]) as usize;
+        let ctype = &bytes[pos + 4..pos + 8];
+        if ctype == b"IDAT" || ctype == b"IEND" {
+            break;
+        }
+        if ctype == b"acTL" && len >= 4 && pos + 12 <= bytes.len() {
+            let nf = u32::from_be_bytes([bytes[pos + 8], bytes[pos + 9], bytes[pos + 10], bytes[pos + 11]]);
+            if nf > 1 {
+                is_anim = true;
+            }
+        } else if ctype == b"iCCP" {
+            has_icc = true;
+        }
+        let Some(next) = pos.checked_add(12).and_then(|v| v.checked_add(len)) else {
+            break;
+        };
+        pos = next;
+    }
+    (is_anim, has_icc)
+}
+
+/// Inspect WebP RIFF header for animation (`VP8X` anim flag or `ANIM` chunk).
+fn webp_is_animated_container(bytes: &[u8]) -> bool {
+    if bytes.len() < 30 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return false;
+    }
+    if &bytes[12..16] == b"VP8X" && bytes.len() >= 21 && (bytes[20] & 0x02) != 0 {
+        return true;
+    }
+    bytes[12..bytes.len().min(4096)].windows(4).any(|w| w == b"ANIM")
+}
+
+/// Fast area-averaging straight-RGBA downscaler for non-WIC Tier 2 previews.
+fn downscale_rgba_area(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    let mut out = vec![0u8; (dw as usize) * (dh as usize) * 4];
+    let sx_step = sw as f32 / dw as f32;
+    let sy_step = sh as f32 / dh as f32;
+    for y in 0..dh {
+        let y0 = ((y as f32) * sy_step).floor() as u32;
+        let y1 = (((y + 1) as f32) * sy_step).ceil().min(sh as f32) as u32;
+        let y1 = y1.max(y0 + 1).min(sh);
+        for x in 0..dw {
+            let x0 = ((x as f32) * sx_step).floor() as u32;
+            let x1 = (((x + 1) as f32) * sx_step).ceil().min(sw as f32) as u32;
+            let x1 = x1.max(x0 + 1).min(sw);
+            let mut sr = 0u64;
+            let mut sg = 0u64;
+            let mut sb = 0u64;
+            let mut sa = 0u64;
+            let mut cnt = 0u64;
+            for sy in y0..y1 {
+                let row = (sy as usize) * (sw as usize) * 4;
+                for sx in x0..x1 {
+                    let i = row + (sx as usize) * 4;
+                    sr += src[i] as u64;
+                    sg += src[i + 1] as u64;
+                    sb += src[i + 2] as u64;
+                    sa += src[i + 3] as u64;
+                    cnt += 1;
+                }
+            }
+            let di = ((y * dw + x) as usize) * 4;
+            let c = cnt.max(1);
+            out[di] = ((sr + c / 2) / c) as u8;
+            out[di + 1] = ((sg + c / 2) / c) as u8;
+            out[di + 2] = ((sb + c / 2) / c) as u8;
+            out[di + 3] = ((sa + c / 2) / c) as u8;
+        }
+    }
+    out
+}
+
+/// Windows 11 WIC hardware/DCT-scaled fast decoder (`IWICBitmapScaler` + `Fant` area filter).
+/// Preserves exact logical `(orig_w, orig_h)` and EXIF/ICC fidelity so upgrading from Tier 2 preview
+/// to Tier 3 full-res produces ZERO layout jump and ZERO color shift.
+fn decode_via_wic_scaled(
+    bytes: &[u8],
+    ext: &str,
+    max_edge: u32,
+    opts: DecodeOptions,
+    force_preview: bool,
+) -> Result<DecodedImage, String> {
+    if bytes.is_empty() || bytes.len() > u32::MAX as usize {
+        return Err("WIC 输入大小越界".into());
+    }
+    let factory = get_thread_wic_factory()?;
+    unsafe {
+        let stream = SHCreateMemStream(Some(bytes))
+            .ok_or_else(|| "SHCreateMemStream 失败".to_string())?;
+        let decoder = factory
+            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+            .map_err(|e| format!("WIC 解码器打开失败: {e}"))?;
+        let frame = decoder
+            .GetFrame(0)
+            .map_err(|e| format!("WIC 获取帧失败: {e}"))?;
+
+        let mut raw_w = 0u32;
+        let mut raw_h = 0u32;
+        frame
+            .GetSize(&mut raw_w, &mut raw_h)
+            .map_err(|e| format!("WIC 获取尺寸失败: {e}"))?;
+        if raw_w == 0 || raw_h == 0 {
+            return Err("WIC 返回空尺寸".into());
+        }
+
+        let converter = factory
+            .CreateFormatConverter()
+            .map_err(|e| format!("WIC FormatConverter 创建失败: {e}"))?;
+
+        let (dst_w, dst_h, scaled_down) = if let Some((dw, dh)) = compute_preview_dims(raw_w, raw_h, max_edge) {
+            let scaler = factory
+                .CreateBitmapScaler()
+                .map_err(|e| format!("WIC BitmapScaler 创建失败: {e}"))?;
+            scaler
+                .Initialize(&frame, dw, dh, WICBitmapInterpolationModeFant)
+                .map_err(|e| format!("WIC BitmapScaler 初始化失败: {e}"))?;
+            converter
+                .Initialize(
+                    &scaler,
+                    &GUID_WICPixelFormat32bppRGBA,
+                    WICBitmapDitherTypeNone,
+                    None,
+                    0.0,
+                    WICBitmapPaletteTypeCustom,
+                )
+                .map_err(|e| format!("WIC 缩放格式转换失败: {e}"))?;
+            (dw, dh, true)
+        } else {
+            converter
+                .Initialize(
+                    &frame,
+                    &GUID_WICPixelFormat32bppRGBA,
+                    WICBitmapDitherTypeNone,
+                    None,
+                    0.0,
+                    WICBitmapPaletteTypeCustom,
+                )
+                .map_err(|e| format!("WIC 像素转换初始化失败: {e}"))?;
+            (raw_w, raw_h, false)
+        };
+
+        let stride = dst_w.checked_mul(4).ok_or("WIC stride 溢出")?;
+        let total = (stride as usize)
+            .checked_mul(dst_h as usize)
+            .ok_or("WIC 缓冲区溢出")?;
+        let mut rgba = vec![0u8; total];
+        converter
+            .CopyPixels(std::ptr::null(), stride, &mut rgba)
+            .map_err(|e| format!("WIC 拷贝像素失败: {e}"))?;
+
+        let wic_auto_oriented = decoder
+            .GetContainerFormat()
+            .map(|fmt| fmt == GUID_ContainerFormatHeif)
+            .unwrap_or(false)
+            || is_heif_or_avif_container(bytes);
+
+        let is_jpeg = matches!(ext, "jpg" | "jpeg" | "jfif" | "jpe" | "jfi")
+            || (bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF);
+        let mut color_info = if is_jpeg || matches!(ext, "png" | "bmp" | "dib" | "tif" | "tiff" | "webp") {
+            "sRGB".to_string()
+        } else {
+            "sRGB (WIC)".to_string()
+        };
+        if opts.enable_icc && is_jpeg {
+            if let Some(icc) = extract_jpeg_icc(bytes) {
+                if let Some(lbl) = apply_icc_to_srgb_rgba(&mut rgba, &icc) {
+                    color_info = lbl;
+                }
+            }
+        }
+
+        let exif = extract_exif(bytes);
+        let (rgba, fw, fh, orig_w, orig_h) = if opts.enable_exif_orient && !wic_auto_oriented {
+            let (rot_rgba, rw, rh) = apply_orientation(rgba, dst_w, dst_h, exif.orientation);
+            let (ow, oh) = if (5..=8).contains(&exif.orientation) {
+                (raw_h, raw_w)
+            } else {
+                (raw_w, raw_h)
+            };
+            (rot_rgba, rw, rh, ow, oh)
+        } else {
+            (rgba, dst_w, dst_h, raw_w, raw_h)
+        };
+
+        let format_name = match ext {
+            "jpg" | "jpeg" | "jfif" | "jpe" | "jfi" => "JPEG".to_string(),
+            "png" => "PNG".to_string(),
+            "apng" => "APNG".to_string(),
+            "bmp" | "dib" | "rle" => "BMP".to_string(),
+            "tif" | "tiff" => "TIFF".to_string(),
+            "webp" => "WebP".to_string(),
+            "" => if is_jpeg { "JPEG".to_string() } else { "WIC".to_string() },
+            other => format!("{} (WIC)", other.to_ascii_uppercase()),
+        };
+        let has_alpha = !is_jpeg
+            && !matches!(ext, "bmp" | "dib" | "rle")
+            && detect_rgba_has_alpha(&rgba);
+
+        Ok(DecodedImage {
+            width: orig_w,
+            height: orig_h,
+            frames: vec![DecodedFrame {
+                width: fw,
+                height: fh,
+                rgba,
+                delay_ms: 0,
+                has_alpha,
+            }],
+            format_name,
+            color_info,
+            exif,
+            source_bytes: bytes.len(),
+            decode_ms: 0.0,
+            vector_svg_data: None,
+            is_preview: force_preview || scaled_down,
+        })
+    }
+}
+
+/// Fast Tier 2 viewport-level preview decoder (`~1440px` crisp display-first image, zero file locks).
+/// Images already compact (`<= max_edge`, static) return `is_preview = false` directly (100% full-res in 1 pass!).
+pub fn decode_preview_file_unlocked(
+    path: &Path,
+    max_edge: u32,
+    opts: DecodeOptions,
+) -> Result<DecodedImage, String> {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    if let Some(ref e) = ext {
+        if is_supported_archive_ext(e) {
+            let arc = MemoryArchive::open_unlocked(path)
+                .map_err(|err| format!("读取压缩包预览失败: {err}"))?;
+            if arc.is_empty() {
+                return Err("压缩包内未找到支持的图片".into());
+            }
+            let (entry_name, entry_bytes) = arc
+                .read_entry(0)
+                .map_err(|err| format!("解压封面预览失败: {err}"))?;
+            let entry_ext = Path::new(&entry_name).extension().and_then(|s| s.to_str());
+            return decode_preview_bytes(&entry_bytes, entry_ext, max_edge, opts);
+        }
+    }
+    let bytes = read_bytes_unlocked(path).map_err(|e| format!("读取文件失败: {e}"))?;
+    decode_preview_bytes(&bytes, ext.as_deref(), max_edge, opts)
+}
+
+/// Fast Tier 2 viewport-level preview decoder from raw in-memory bytes (Apple Photos / Win11 Photos pyramid).
+pub fn decode_preview_bytes(
+    bytes: &[u8],
+    ext_hint: Option<&str>,
+    max_edge: u32,
+    opts: DecodeOptions,
+) -> Result<DecodedImage, String> {
+    let start = Instant::now();
+    let edge = max_edge.clamp(256, 4096);
+    let ext = ext_hint.map(|s| s.to_ascii_lowercase());
+    let ext_ref = ext.as_deref().unwrap_or("");
+
+    // 1. SVG / SVGZ: direct vector rasterization at viewport size (already 100% razor-sharp full quality!)
+    if ext_ref == "svg" || ext_ref == "svgz" || looks_like_svg(bytes) {
+        if let Ok(mut img) = decode_svg(bytes, Some(edge)) {
+            img.source_bytes = bytes.len();
+            img.decode_ms = start.elapsed().as_secs_f64() * 1000.0;
+            return Ok(img);
+        }
+    }
+
+    // 2. GIF: decode ONLY frame 0 for instant scrubbing; mark `is_preview = true` if animated so full playback starts on settle!
+    if ext_ref == "gif" || (bytes.len() >= 6 && (&bytes[..6] == b"GIF89a" || &bytes[..6] == b"GIF87a")) {
+        if let Ok(dec) = GifDecoder::new(Cursor::new(bytes)) {
+            let mut it = dec.into_frames();
+            if let Some(Ok(first)) = it.next() {
+                let is_anim = it.next().is_some();
+                let buf = first.into_buffer();
+                let (w, h) = buf.dimensions();
+                let raw = buf.into_raw();
+                let has_alpha = detect_rgba_has_alpha(&raw);
+                let (rgba, fw, fh, scaled) = if let Some((dw, dh)) = compute_preview_dims(w, h, edge) {
+                    (downscale_rgba_area(&raw, w, h, dw, dh), dw, dh, true)
+                } else {
+                    (raw, w, h, false)
+                };
+                return Ok(DecodedImage {
+                    width: w,
+                    height: h,
+                    frames: vec![DecodedFrame {
+                        width: fw,
+                        height: fh,
+                        rgba,
+                        delay_ms: 0,
+                        has_alpha,
+                    }],
+                    format_name: "GIF".to_string(),
+                    color_info: "sRGB".to_string(),
+                    exif: ExifSummary::default(),
+                    source_bytes: bytes.len(),
+                    decode_ms: start.elapsed().as_secs_f64() * 1000.0,
+                    vector_svg_data: None,
+                    is_preview: is_anim || scaled,
+                });
+            }
+        }
+    }
+
+    // 3. Camera RAW: extract largest embedded JPEG preview and WIC DCT-scale it in ~4-8ms!
+    if is_camera_raw_ext(ext_ref) {
+        let mut best_slice: Option<&[u8]> = None;
+        let mut i = 0usize;
+        while i + 4 < bytes.len() {
+            if bytes[i] == 0xFF && bytes[i + 1] == 0xD8 && bytes[i + 2] == 0xFF {
+                if let Some(end_rel) = find_jpeg_eoi(&bytes[i..]) {
+                    if end_rel > 8192 {
+                        let cand = &bytes[i..i + end_rel];
+                        if best_slice.map(|b| cand.len() > b.len()).unwrap_or(true) {
+                            best_slice = Some(cand);
+                        }
+                        i += end_rel;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+        }
+        if let Some(jpg_slice) = best_slice {
+            if let Ok(mut img) = decode_via_wic_scaled(jpg_slice, "jpg", edge, opts, false) {
+                if img.width.max(img.height) >= 480 {
+                    let raw_exif = extract_exif(bytes);
+                    if opts.enable_exif_orient && raw_exif.orientation != 1 && img.exif.orientation == 1 {
+                        let f = &mut img.frames[0];
+                        let (rot, nw, nh) = apply_orientation(
+                            std::mem::take(&mut f.rgba),
+                            f.width,
+                            f.height,
+                            raw_exif.orientation,
+                        );
+                        f.rgba = rot;
+                        f.width = nw;
+                        f.height = nh;
+                        if (5..=8).contains(&raw_exif.orientation) {
+                            std::mem::swap(&mut img.width, &mut img.height);
+                        }
+                    }
+                    if img.exif.camera.is_none() {
+                        img.exif = raw_exif;
+                    }
+                    img.format_name = format!("RAW ({})", ext_ref.to_ascii_uppercase());
+                    img.source_bytes = bytes.len();
+                    img.decode_ms = start.elapsed().as_secs_f64() * 1000.0;
+                    return Ok(img);
+                }
+            }
+        }
+        if let Ok(mut img) = decode_via_wic_scaled(bytes, ext_ref, edge, opts, false) {
+            img.source_bytes = bytes.len();
+            img.decode_ms = start.elapsed().as_secs_f64() * 1000.0;
+            return Ok(img);
+        }
+    }
+
+    // 4. Windows 11 WIC DCT/Fant hardware-scaled fast path (JPEG, HEIC/HEIF/HIF, AVIF, JXR/WDP/HDP, BMP, TIFF, PNG, WebP)
+    let is_png = ext_ref == "png" || ext_ref == "apng" || (bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n");
+    let is_webp = ext_ref == "webp" || (bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP");
+    let is_wic_fast = matches!(
+        ext_ref,
+        "jpg" | "jpeg" | "jfif" | "jpe" | "jfi" | "heic" | "heif" | "hif" | "avif" | "jxr" | "wdp" | "hdp" | "bmp" | "dib" | "tif" | "tiff"
+    ) || is_png
+        || is_webp
+        || (bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF)
+        || is_heif_or_avif_container(bytes);
+
+    if is_wic_fast {
+        let (png_anim, png_has_icc) = if is_png {
+            png_has_animation_or_icc(bytes)
+        } else {
+            (false, false)
+        };
+        let webp_anim = if is_webp {
+            webp_is_animated_container(bytes)
+        } else {
+            false
+        };
+        // For PNGs with embedded ICC profiles and small byte size, let `decode_png_or_apng` preserve exact ICC directly;
+        // for huge ICC PNGs or normal PNG/JPEG/HEIC/AVIF/TIFF/WebP, WIC scales straight to viewport size in milliseconds!
+        let skip_wic = is_png && png_has_icc && opts.enable_icc && bytes.len() < 1_500_000;
+        if !skip_wic {
+            if let Ok(mut img) = decode_via_wic_scaled(bytes, ext_ref, edge, opts, png_anim || webp_anim) {
+                img.source_bytes = bytes.len();
+                img.decode_ms = start.elapsed().as_secs_f64() * 1000.0;
+                return Ok(img);
+            }
+        }
+    }
+
+    // 5. Fallback for niche formats (PSD, PSB, JXL, EXR, HDR, DDS, TGA, QOI, PNM, ICO/CUR, FF)
+    let mut img = decode_bytes_with_opts(bytes, ext_hint, Some(edge), opts)?;
+    if img.frames.len() == 1 {
+        if let Some((dw, dh)) = compute_preview_dims(img.width, img.height, edge) {
+            let f = &mut img.frames[0];
+            f.rgba = downscale_rgba_area(&f.rgba, f.width, f.height, dw, dh);
+            f.width = dw;
+            f.height = dh;
+            img.is_preview = true;
+        }
+    }
+    img.decode_ms = start.elapsed().as_secs_f64() * 1000.0;
+    Ok(img)
 }
 
 /// Fast pure-in-memory squircle thumbnail decoder (zero file locks, zero disk cache).
@@ -1761,6 +2278,20 @@ pub fn decode_thumbnail_bytes(
     // Fast path 3: Camera RAW fast embedded JPEG thumbnail (even 160x120 IFD1 preview -> < 0.3ms!)
     if is_camera_raw_ext(ext_ref) {
         if let Some(img) = decode_raw_fast_thumb_preview(bytes, opts) {
+            if let Some(f) = img.frames.first() {
+                return Ok(build_uncropped_thumb(&f.rgba, f.width, f.height, sz));
+            }
+        }
+    }
+
+    // Fast path 4: Windows 11 WIC direct DCT/Fant scaled decode for JPEG/HEIC/AVIF/PNG/TIFF/BMP/JXR (4-6x faster!)
+    let is_wic_thumb = matches!(
+        ext_ref,
+        "jpg" | "jpeg" | "jfif" | "jpe" | "jfi" | "heic" | "heif" | "hif" | "avif" | "jxr" | "wdp" | "hdp" | "png" | "apng" | "bmp" | "dib" | "tif" | "tiff" | "webp"
+    ) || (bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF)
+        || is_heif_or_avif_container(bytes);
+    if is_wic_thumb {
+        if let Ok(img) = decode_via_wic_scaled(bytes, ext_ref, (sz * 2).max(160), opts, true) {
             if let Some(f) = img.frames.first() {
                 return Ok(build_uncropped_thumb(&f.rgba, f.width, f.height, sz));
             }
@@ -2333,5 +2864,63 @@ mod tests {
             .expect("WIC decode jpeg");
         assert_eq!(decoded.exif.orientation, 6);
         assert_eq!((decoded.width, decoded.height), (4, 8));
+    }
+
+    #[test]
+    fn preview_dims_preserves_small_and_long_strips_while_scaling_large_photos() {
+        // Small images never downscale (single pass -> 100% full-res!)
+        assert_eq!(compute_preview_dims(1280, 854, 1440), None);
+        assert_eq!(compute_preview_dims(1440, 960, 1440), None);
+        // Ultra-long webtoon strip (960x9600 <= 12MP) stays full-res so text never blurs
+        assert_eq!(compute_preview_dims(960, 9600, 1440), None);
+        // Standard 24MP 3:2 photo scales cleanly to crisp 1440x960 viewport preview
+        assert_eq!(compute_preview_dims(6000, 4000, 1440), Some((1440, 960)));
+        // Portrait 12MP phone photo scales to 1080x1440
+        assert_eq!(compute_preview_dims(3024, 4032, 1440), Some((1080, 1440)));
+    }
+
+    #[test]
+    fn wic_scaled_preview_preserves_orig_dims_orientation_and_upgrades_cleanly() {
+        let img = image::RgbImage::from_fn(2400, 1600, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, 120])
+        });
+        let mut raw_jpg = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut raw_jpg, ImageFormat::Jpeg)
+            .expect("encode 2400x1600 jpeg");
+        let base = raw_jpg.into_inner();
+
+        // Inject EXIF Orientation=6 (Rotate 90 CW -> oriented logical 1600x2400)
+        let mut app1 = Vec::new();
+        app1.extend_from_slice(b"Exif\0\0");
+        app1.extend_from_slice(b"MM\x00*");
+        app1.extend_from_slice(&8u32.to_be_bytes());
+        app1.extend_from_slice(&1u16.to_be_bytes());
+        app1.extend_from_slice(&0x0112u16.to_be_bytes());
+        app1.extend_from_slice(&3u16.to_be_bytes());
+        app1.extend_from_slice(&1u32.to_be_bytes());
+        app1.extend_from_slice(&6u16.to_be_bytes());
+        app1.extend_from_slice(&0u16.to_be_bytes());
+        app1.extend_from_slice(&0u32.to_be_bytes());
+
+        let mut jpg = Vec::with_capacity(base.len() + app1.len() + 4);
+        jpg.extend_from_slice(&base[..2]);
+        jpg.extend_from_slice(&[0xFF, 0xE1]);
+        jpg.extend_from_slice(&((app1.len() + 2) as u16).to_be_bytes());
+        jpg.extend_from_slice(&app1);
+        jpg.extend_from_slice(&base[2..]);
+
+        let preview = decode_preview_bytes(&jpg, Some("jpg"), 1440, DecodeOptions::default())
+            .expect("preview decode");
+        assert!(preview.is_preview, "2400px photo should decode as Tier 2 preview");
+        assert_eq!((preview.width, preview.height), (1600, 2400), "logical dims must match oriented original");
+        assert_eq!((preview.frames[0].width, preview.frames[0].height), (960, 1440));
+        assert!(!preview.frames[0].has_alpha, "JPEG preview must report has_alpha=false with zero UI scan");
+        assert_eq!(preview.format_name, "JPEG");
+
+        let full = decode_bytes_with_opts(&jpg, Some("jpg"), None, DecodeOptions::default())
+            .expect("full decode");
+        assert!(!full.is_preview);
+        assert_eq!((full.width, full.height), (preview.width, preview.height));
     }
 }

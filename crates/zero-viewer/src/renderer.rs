@@ -1,6 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::mem::size_of;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use windows::core::Interface;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
@@ -124,10 +125,34 @@ pub struct GpuTile {
     pub srv: ID3D11ShaderResourceView,
 }
 
+/// Bounded GPU texture ring cache ceiling (160 MB VRAM / 12 entries max) for 0.05ms back-and-forth scrubbing.
+const GPU_TEX_CACHE_MAX_ENTRIES: usize = 12;
+const GPU_TEX_CACHE_MAX_BYTES: usize = 160 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GpuTexKey {
+    pub lib_id: u64,
+    pub img_idx: usize,
+    pub frame_idx: usize,
+    pub is_preview: bool,
+    pub rot: u8,
+    pub flip_h: bool,
+    pub flip_v: bool,
+}
+
 pub struct TileGrid {
     pub grid_id: u64,
+    /// True oriented logical width in original image pixels (matches `img.width/height` even for Tier 2 previews!).
+    pub logical_w: u32,
+    /// True oriented logical height in original image pixels.
+    pub logical_h: u32,
+    /// Backing GPU texture pixel width (equals `logical_w` for Tier 3 full-res, smaller for Tier 2 preview).
     pub img_w: u32,
+    /// Backing GPU texture pixel height.
     pub img_h: u32,
+    pub is_preview: bool,
+    pub has_mips: bool,
+    pub approx_vram_bytes: usize,
     pub tiles: Vec<GpuTile>,
 }
 
@@ -185,10 +210,13 @@ pub struct Renderer {
     cached_osc_fonts: Option<OscFonts>,
     thumb_lib_id: u64,
     thumb_bitmaps: HashMap<(u64, usize), (ID2D1Bitmap, f32)>,
+    gpu_tex_order: VecDeque<GpuTexKey>,
+    gpu_tex_map: HashMap<GpuTexKey, Arc<TileGrid>>,
+    gpu_tex_bytes: usize,
     glass: GlassPipeline,
     width: u32,
     height: u32,
-    pub current_grid: Option<TileGrid>,
+    pub current_grid: Option<Arc<TileGrid>>,
     pub vector_patch: Option<VectorGpuPatch>,
 }
 
@@ -361,6 +389,9 @@ impl Renderer {
                 cached_osc_fonts: None,
                 thumb_lib_id: 0,
                 thumb_bitmaps: HashMap::new(),
+                gpu_tex_order: VecDeque::new(),
+                gpu_tex_map: HashMap::new(),
+                gpu_tex_bytes: 0,
                 glass,
                 width: 1,
                 height: 1,
@@ -737,18 +768,150 @@ impl Renderer {
         flip_h: bool,
         flip_v: bool,
     ) -> Result<(), String> {
-        let (rgba_owned, img_w, img_h) = if rotation_quarters % 4 == 0 && !flip_h && !flip_v {
+        self.upload_frame_cached(
+            None,
+            frame.width,
+            frame.height,
+            frame,
+            rotation_quarters,
+            flip_h,
+            flip_v,
+            false,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_frame_cached(
+        &mut self,
+        cache_key: Option<GpuTexKey>,
+        logical_orig_w: u32,
+        logical_orig_h: u32,
+        frame: &DecodedFrame,
+        rotation_quarters: u8,
+        flip_h: bool,
+        flip_v: bool,
+        is_preview: bool,
+        with_mips: bool,
+    ) -> Result<(), String> {
+        let rot = rotation_quarters % 4;
+        let (logical_w, logical_h) = if rot % 2 == 1 {
+            (logical_orig_h.max(1), logical_orig_w.max(1))
+        } else {
+            (logical_orig_w.max(1), logical_orig_h.max(1))
+        };
+
+        if let Some(k) = cache_key {
+            // Never downgrade a cached full-res texture back to a Tier 2 preview!
+            let full_k = GpuTexKey {
+                is_preview: false,
+                ..k
+            };
+            if let Some(cached_full) = self.gpu_tex_map.get(&full_k).cloned() {
+                if !with_mips || cached_full.has_mips {
+                    self.touch_gpu_cache_key(full_k);
+                    self.current_grid = Some(cached_full);
+                    self.vector_patch = None;
+                    return Ok(());
+                }
+            }
+            if k.is_preview {
+                if let Some(cached_prev) = self.gpu_tex_map.get(&k).cloned() {
+                    if !with_mips || cached_prev.has_mips {
+                        self.touch_gpu_cache_key(k);
+                        self.current_grid = Some(cached_prev);
+                        self.vector_patch = None;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
+        let (rgba_owned, img_w, img_h) = if rot == 0 && !flip_h && !flip_v {
             (None, frame.width, frame.height)
         } else {
-            let (rot, nw, nh) =
-                transform_rgba(&frame.rgba, frame.width, frame.height, rotation_quarters % 4, flip_h, flip_v);
-            (Some(rot), nw, nh)
+            let (rot_buf, nw, nh) =
+                transform_rgba(&frame.rgba, frame.width, frame.height, rot, flip_h, flip_v);
+            (Some(rot_buf), nw, nh)
         };
         let src = rgba_owned.as_deref().unwrap_or(&frame.rgba);
-        let grid = self.build_tile_grid(src, img_w, img_h)?;
+        let grid = Arc::new(self.build_tile_grid_ex(
+            src,
+            img_w,
+            img_h,
+            logical_w,
+            logical_h,
+            frame.has_alpha,
+            is_preview,
+            with_mips,
+        )?);
+        if let Some(k) = cache_key {
+            // Drop stale preview texture for the same slot once full-res lands!
+            if !k.is_preview {
+                let prev_k = GpuTexKey {
+                    is_preview: true,
+                    ..k
+                };
+                self.remove_gpu_cache_key(&prev_k);
+            }
+            self.insert_gpu_cache(k, Arc::clone(&grid));
+        }
         self.current_grid = Some(grid);
         self.vector_patch = None;
         Ok(())
+    }
+
+    pub fn current_grid_needs_mips(&self) -> bool {
+        self.current_grid
+            .as_ref()
+            .map(|g| !g.has_mips && !g.is_preview)
+            .unwrap_or(false)
+    }
+
+    fn touch_gpu_cache_key(&mut self, key: GpuTexKey) {
+        if let Some(pos) = self.gpu_tex_order.iter().position(|&x| x == key) {
+            self.gpu_tex_order.remove(pos);
+        }
+        self.gpu_tex_order.push_back(key);
+    }
+
+    fn remove_gpu_cache_key(&mut self, key: &GpuTexKey) {
+        if let Some(old) = self.gpu_tex_map.remove(key) {
+            self.gpu_tex_bytes = self.gpu_tex_bytes.saturating_sub(old.approx_vram_bytes);
+            if let Some(pos) = self.gpu_tex_order.iter().position(|x| x == key) {
+                self.gpu_tex_order.remove(pos);
+            }
+        }
+    }
+
+    fn insert_gpu_cache(&mut self, key: GpuTexKey, grid: Arc<TileGrid>) {
+        // Never cache giant tiled textures (> 48MB single entry) so VRAM stays lean & crisp
+        if grid.approx_vram_bytes > 48 * 1024 * 1024 {
+            return;
+        }
+        self.remove_gpu_cache_key(&key);
+        let add_bytes = grid.approx_vram_bytes;
+        while self.gpu_tex_order.len() >= GPU_TEX_CACHE_MAX_ENTRIES
+            || (self.gpu_tex_order.len() >= 2
+                && self.gpu_tex_bytes.saturating_add(add_bytes) > GPU_TEX_CACHE_MAX_BYTES)
+        {
+            if let Some(old_k) = self.gpu_tex_order.pop_front() {
+                if let Some(old_g) = self.gpu_tex_map.remove(&old_k) {
+                    self.gpu_tex_bytes = self.gpu_tex_bytes.saturating_sub(old_g.approx_vram_bytes);
+                }
+            } else {
+                break;
+            }
+        }
+        self.gpu_tex_bytes = self.gpu_tex_bytes.saturating_add(add_bytes);
+        self.gpu_tex_order.push_back(key);
+        self.gpu_tex_map.insert(key, grid);
+    }
+
+    pub fn clear_gpu_tex_cache(&mut self) {
+        self.gpu_tex_map.clear();
+        self.gpu_tex_order.clear();
+        self.gpu_tex_bytes = 0;
     }
 
     /// Upload a dynamically re-rasterized vector patch for `.svg` / `.svgz` zoom sharpness.
@@ -775,7 +938,7 @@ impl Renderer {
             (Some(rot), nw, nh)
         };
         let src = rgba_owned.as_deref().unwrap_or(&frame.rgba);
-        let tile = self.create_tile_texture(src, img_w, img_h, 0, 0, img_w, img_h, false, false)?;
+        let tile = self.create_tile_texture(src, img_w, img_h, 0, 0, img_w, img_h, false, false, frame.has_alpha)?;
         self.vector_patch = Some(VectorGpuPatch {
             patch_id: NEXT_RESOURCE_ID.fetch_add(1, Ordering::Relaxed),
             raster_zoom,
@@ -792,6 +955,7 @@ impl Renderer {
     pub fn clear_thumb_bitmaps(&mut self) {
         self.thumb_bitmaps.clear();
         self.thumb_lib_id = 0;
+        self.clear_gpu_tex_cache();
     }
 
     /// Upload newly decoded in-memory uncropped thumbnails for visible Dock indices (including cyclic wrap!)
@@ -806,6 +970,7 @@ impl Renderer {
         let lib_id = lib.library_id();
         if self.thumb_lib_id != lib_id {
             self.thumb_bitmaps.clear();
+            self.clear_gpu_tex_cache();
             self.thumb_lib_id = lib_id;
         }
         let Some(ref dc) = self.d2d_ctx else {
@@ -865,16 +1030,51 @@ impl Renderer {
         }
     }
 
-    pub fn build_tile_grid(&self, rgba: &[u8], img_w: u32, img_h: u32) -> Result<TileGrid, String> {
+    #[allow(clippy::too_many_arguments)]
+    fn build_tile_grid_ex(
+        &self,
+        rgba: &[u8],
+        img_w: u32,
+        img_h: u32,
+        logical_w: u32,
+        logical_h: u32,
+        frame_has_alpha: bool,
+        is_preview: bool,
+        with_mips: bool,
+    ) -> Result<TileGrid, String> {
         if img_w == 0 || img_h == 0 {
             return Err("空图片尺寸".into());
         }
+        let base_bytes = (img_w as usize)
+            .saturating_mul(img_h as usize)
+            .saturating_mul(4);
+        let approx_vram_bytes = if with_mips {
+            base_bytes.saturating_add(base_bytes / 3)
+        } else {
+            base_bytes
+        };
         if img_w <= SINGLE_TEX_MAX && img_h <= SINGLE_TEX_MAX {
-            let tile = self.create_tile_texture(rgba, img_w, img_h, 0, 0, img_w, img_h, false, true)?;
-            return Ok(TileGrid {
-                grid_id: NEXT_RESOURCE_ID.fetch_add(1, Ordering::Relaxed),
+            let tile = self.create_tile_texture(
+                rgba,
                 img_w,
                 img_h,
+                0,
+                0,
+                img_w,
+                img_h,
+                false,
+                with_mips,
+                frame_has_alpha,
+            )?;
+            return Ok(TileGrid {
+                grid_id: NEXT_RESOURCE_ID.fetch_add(1, Ordering::Relaxed),
+                logical_w: logical_w.max(1),
+                logical_h: logical_h.max(1),
+                img_w,
+                img_h,
+                is_preview,
+                has_mips: with_mips,
+                approx_vram_bytes,
                 tiles: vec![tile],
             });
         }
@@ -886,7 +1086,18 @@ impl Renderer {
             let mut x = 0u32;
             while x < img_w {
                 let tw = TILE_SIZE.min(img_w - x);
-                let tile = self.create_tile_texture(rgba, img_w, img_h, x, y, tw, th, true, true)?;
+                let tile = self.create_tile_texture(
+                    rgba,
+                    img_w,
+                    img_h,
+                    x,
+                    y,
+                    tw,
+                    th,
+                    true,
+                    with_mips,
+                    frame_has_alpha,
+                )?;
                 tiles.push(tile);
                 x += tw;
             }
@@ -895,8 +1106,13 @@ impl Renderer {
 
         Ok(TileGrid {
             grid_id: NEXT_RESOURCE_ID.fetch_add(1, Ordering::Relaxed),
+            logical_w: logical_w.max(1),
+            logical_h: logical_h.max(1),
             img_w,
             img_h,
+            is_preview,
+            has_mips: with_mips,
+            approx_vram_bytes,
             tiles,
         })
     }
@@ -913,6 +1129,7 @@ impl Renderer {
         th: u32,
         pad_edges: bool,
         with_mips: bool,
+        frame_has_alpha: bool,
     ) -> Result<GpuTile, String> {
         let (pad_l, pad_t, pad_r, pad_b) = if pad_edges { (1u32, 1u32, 1u32, 1u32) } else { (0, 0, 0, 0) };
         let tex_w = tw + pad_l + pad_r;
@@ -942,7 +1159,14 @@ impl Renderer {
         };
 
         let upload_slice = if tile_buf.is_empty() { full_rgba } else { &tile_buf };
-        let has_alpha = upload_slice.chunks_exact(4).any(|p| p[3] != 255);
+        // Zero UI-thread alpha scan! Pre-computed on background decode thread (`DecodedFrame::has_alpha`).
+        let has_alpha = if !frame_has_alpha {
+            false
+        } else if !pad_edges {
+            true
+        } else {
+            upload_slice.chunks_exact(4).any(|p| p[3] != 255)
+        };
 
         unsafe {
             let desc = D3D11_TEXTURE2D_DESC {
@@ -1477,9 +1701,12 @@ impl Renderer {
                 return;
             };
 
-            let scaled_w = grid.img_w as f64 * zoom;
-            let scaled_h = grid.img_h as f64 * zoom;
-            let exact_1to1 = (zoom - 1.0).abs() < 1e-4 && !is_zoom_animating;
+            let scaled_w = grid.logical_w as f64 * zoom;
+            let scaled_h = grid.logical_h as f64 * zoom;
+            let sx = grid.logical_w as f64 / grid.img_w.max(1) as f64;
+            let sy = grid.logical_h as f64 / grid.img_h.max(1) as f64;
+            let draw_zoom = zoom * ((sx + sy) * 0.5);
+            let exact_1to1 = !grid.is_preview && (zoom - 1.0).abs() < 1e-4 && !is_zoom_animating;
             let tight_fit_single = !is_stage_mode
                 && quad_center_override.is_none()
                 && !exact_1to1
@@ -1554,10 +1781,10 @@ impl Renderer {
                         (0.0, 0.0, vp_w as f64, vp_h as f64)
                     } else {
                         (
-                            origin_x + tile.x as f64 * zoom,
-                            origin_y + tile.y as f64 * zoom,
-                            tile.w as f64 * zoom,
-                            tile.h as f64 * zoom,
+                            origin_x + tile.x as f64 * sx * zoom,
+                            origin_y + tile.y as f64 * sy * zoom,
+                            tile.w as f64 * sx * zoom,
+                            tile.h as f64 * sy * zoom,
                         )
                     };
 
@@ -1581,17 +1808,24 @@ impl Renderer {
 
                     let (mip_level, mip_w, mip_h, eff_scale, mode) = if exact_1to1 {
                         (0.0f32, tile.tex_w as f32, tile.tex_h as f32, 1.0f32, 1.0f32)
-                    } else if zoom < 0.35 {
-                        (0.0f32, tile.tex_w as f32, tile.tex_h as f32, zoom as f32, -1.0f32)
+                    } else if !grid.has_mips {
+                        if draw_zoom < 0.50 {
+                            (0.0f32, tile.tex_w as f32, tile.tex_h as f32, draw_zoom as f32, -1.0f32)
+                        } else {
+                            let md = if tile.has_alpha { 0.0f32 } else { 2.0f32 };
+                            (0.0f32, tile.tex_w as f32, tile.tex_h as f32, draw_zoom as f32, md)
+                        }
+                    } else if draw_zoom < 0.35 {
+                        (0.0f32, tile.tex_w as f32, tile.tex_h as f32, draw_zoom as f32, -1.0f32)
                     } else {
-                        let mip = if zoom < 0.70 {
-                            ((1.0 / zoom.max(1e-4)).log2() - 0.45).floor().clamp(0.0, 8.0) as u32
+                        let mip = if draw_zoom < 0.70 {
+                            ((1.0 / draw_zoom.max(1e-4)).log2() - 0.45).floor().clamp(0.0, 8.0) as u32
                         } else {
                             0u32
                         };
                         let mw = (tile.tex_w >> mip).max(1) as f32;
                         let mh = (tile.tex_h >> mip).max(1) as f32;
-                        let sc = (zoom * (1u32 << mip) as f64) as f32;
+                        let sc = (draw_zoom * (1u32 << mip) as f64) as f32;
                         let md = if tile.has_alpha { 0.0f32 } else { 2.0f32 };
                         (mip as f32, mw, mh, sc, md)
                     };

@@ -1608,13 +1608,20 @@ mod tests {
         let img = DecodedImage {
             width: w,
             height: h,
-            frames: vec![DecodedFrame { width: w, height: h, rgba, delay_ms: 0 }],
+            frames: vec![DecodedFrame {
+                width: w,
+                height: h,
+                rgba,
+                delay_ms: 0,
+                has_alpha: true,
+            }],
             format_name: "PNG".into(),
             color_info: "sRGB".into(),
             exif: ExifSummary::default(),
             source_bytes: w as usize * h as usize * 4,
             decode_ms: 0.0,
             vector_svg_data: None,
+            is_preview: false,
         };
         let crop = CropBox { x: 100.0, y: 50.0, w: 200.0, h: 112.5 };
         let tmp = std::env::temp_dir().join("zero_wp_unit_test_v121.png");

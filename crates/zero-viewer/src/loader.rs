@@ -1,26 +1,48 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use zero_core::fs_unlock::is_archive_path;
 use zero_core::{
-    decode_bytes_with_opts, decode_file_unlocked_with_opts, decode_thumbnail_bytes,
-    decode_thumbnail_file_unlocked, list_folder_images_sorted, list_sibling_images_sorted,
-    DecodeOptions, DecodedImage, DecodedThumb, MemoryArchive, SortOrder,
+    decode_bytes_with_opts, decode_file_unlocked_with_opts, decode_preview_bytes,
+    decode_preview_file_unlocked, decode_thumbnail_bytes, decode_thumbnail_file_unlocked,
+    list_folder_images_sorted, list_sibling_images_sorted, DecodeOptions, DecodedImage,
+    DecodedThumb, MemoryArchive, SortOrder,
 };
 
 static NEXT_LIBRARY_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Tier 1: Dock squircle thumbnail (`112px`, ~50KB each -> 384 entries ≈ 18MB RAM).
 const THUMB_PIXEL_SIZE: u32 = 112;
 const THUMB_RAM_CAPACITY: usize = 384;
 const THUMB_WINDOW_RADIUS: usize = 48;
-/// Soft decoded-RGBA RAM cap for the 5-slot neighbor cache (normal 4K/24MP photos keep all 5 slots;
-/// giant 100MP TIFF/PSD sequences cap gracefully at >=2 slots instead of ballooning gigabytes).
-const LRU_MAX_BYTES: usize = 256 * 1024 * 1024;
+
+/// Tier 2: Apple Photos / Win11 Photos viewport-level crisp preview (`1440px`, ~4-6MB each).
+/// Strict 128 MB RAM ceiling keeps ~24-45 nearby photos instantly hot for 60-120Hz scrubbing!
+pub const PREVIEW_MAX_EDGE: u32 = 1440;
+const PREVIEW_CAPACITY: usize = 48;
+const PREVIEW_MAX_BYTES: usize = 128 * 1024 * 1024;
+const PREVIEW_WARM_FWD: usize = 14;
+const PREVIEW_WARM_BWD: usize = 5;
+
+/// Tier 3: 100% original full-resolution lossless cache (up to 12 slots, strict 256 MB RAM ceiling).
+const FULL_LRU_CAPACITY: usize = 12;
+const FULL_LRU_MAX_BYTES: usize = 256 * 1024 * 1024;
+
+#[inline]
+fn set_current_thread_below_normal() {
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
 
 pub enum SourceKind {
     Folder {
@@ -32,6 +54,52 @@ pub enum SourceKind {
     },
 }
 
+fn build_directional_window(focus: usize, total: usize, dir: i8, fwd_r: usize, bwd_r: usize) -> Vec<usize> {
+    if total <= 1 {
+        return Vec::new();
+    }
+    let f = focus.min(total - 1);
+    let mut out = Vec::with_capacity((fwd_r + bwd_r).min(total));
+    let mut seen = HashSet::with_capacity((fwd_r + bwd_r).min(total) + 1);
+    seen.insert(f);
+
+    let step_idx = |d: usize, forward: bool| -> usize {
+        if forward {
+            (f + d) % total
+        } else {
+            (f + total - (d % total)) % total
+        }
+    };
+
+    let primary_fwd = dir >= 0;
+    let mut p = 1usize;
+    let mut b = 1usize;
+    // Interleave 3 forward steps per 1 backward step for Apple Photos-style directional bias!
+    while p <= fwd_r || b <= bwd_r {
+        for _ in 0..3 {
+            if p <= fwd_r {
+                let idx = step_idx(p, primary_fwd);
+                if seen.insert(idx) {
+                    out.push(idx);
+                }
+                p += 1;
+            }
+        }
+        if b <= bwd_r {
+            let idx = step_idx(b, !primary_fwd);
+            if seen.insert(idx) {
+                out.push(idx);
+            }
+            b += 1;
+        }
+        if out.len() + 1 >= total {
+            break;
+        }
+    }
+    out
+}
+
+/// Tier 1: Background Dock thumbnail pool (`112px`, WIC fast-scaled, low thread priority).
 struct ThumbPool {
     thumbs: Arc<Mutex<HashMap<usize, Arc<DecodedThumb>>>>,
     ready_seq: Arc<AtomicU64>,
@@ -92,96 +160,98 @@ impl ThumbPool {
             let files_w = folder_files.as_ref().map(Arc::clone);
             let arc_w = archive_arc.as_ref().map(Arc::clone);
 
-            thread::spawn(move || loop {
-                if cancel_w.load(Ordering::Relaxed) {
-                    break;
-                }
-                let next_idx = {
-                    let focus = focus_w.load(Ordering::Relaxed).min(total - 1);
-                    let map = thumbs_w.lock().unwrap();
-                    let mut infl = in_flight_w.lock().unwrap();
-                    let radius = if total <= 96 { total } else { THUMB_WINDOW_RADIUS };
-                    let mut picked = None;
-                    for d in 0..=radius {
-                        let cands = if d == 0 {
-                            [Some(focus), None]
-                        } else if d < total {
-                            let fwd = (focus + d) % total;
-                            let bwd = (focus + total - d) % total;
-                            [Some(fwd), if bwd != fwd { Some(bwd) } else { None }]
-                        } else {
-                            [None, None]
-                        };
-                        for cand in cands.into_iter().flatten() {
-                            if !map.contains_key(&cand) && !infl.contains(&cand) {
-                                infl.insert(cand);
-                                picked = Some(cand);
-                                break;
-                            }
-                        }
-                        if picked.is_some() {
-                            break;
-                        }
-                    }
-                    picked
-                };
-
-                let Some(idx) = next_idx else {
-                    let (lock, cvar) = &*cv_w;
-                    let guard = lock.lock().unwrap();
+            thread::spawn(move || {
+                set_current_thread_below_normal();
+                loop {
                     if cancel_w.load(Ordering::Relaxed) {
                         break;
                     }
-                    drop(cvar.wait(guard).unwrap());
-                    continue;
-                };
-
-                if cancel_w.load(Ordering::Relaxed) {
-                    break;
-                }
-
-                let decoded = if let Some(ref files) = files_w {
-                    files
-                        .get(idx)
-                        .and_then(|p| decode_thumbnail_file_unlocked(p, THUMB_PIXEL_SIZE, decode_opts).ok())
-                } else if let Some(ref arc) = arc_w {
-                    arc.read_entry(idx).ok().and_then(|(name, bytes)| {
-                        let ext = Path::new(&name).extension().and_then(|s| s.to_str());
-                        decode_thumbnail_bytes(&bytes, ext, THUMB_PIXEL_SIZE, decode_opts).ok()
-                    })
-                } else {
-                    None
-                };
-
-                if let Some(thumb) = decoded {
-                    let focus = focus_w.load(Ordering::Relaxed);
-                    if let Ok(mut map) = thumbs_w.lock() {
-                        if map.len() >= THUMB_RAM_CAPACITY && !map.contains_key(&idx) {
-                            if let Some(&evict_k) = map.keys().max_by_key(|&&k| {
-                                let lin = k.abs_diff(focus);
-                                lin.min(total.saturating_sub(lin))
-                            }) {
-                                map.remove(&evict_k);
+                    let next_idx = {
+                        let focus = focus_w.load(Ordering::Relaxed).min(total - 1);
+                        let map = thumbs_w.lock().unwrap();
+                        let mut infl = in_flight_w.lock().unwrap();
+                        let radius = if total <= 96 { total } else { THUMB_WINDOW_RADIUS };
+                        let mut picked = None;
+                        for d in 0..=radius {
+                            let cands = if d == 0 {
+                                [Some(focus), None]
+                            } else if d < total {
+                                let fwd = (focus + d) % total;
+                                let bwd = (focus + total - d) % total;
+                                [Some(fwd), if bwd != fwd { Some(bwd) } else { None }]
+                            } else {
+                                [None, None]
+                            };
+                            for cand in cands.into_iter().flatten() {
+                                if !map.contains_key(&cand) && !infl.contains(&cand) {
+                                    infl.insert(cand);
+                                    picked = Some(cand);
+                                    break;
+                                }
+                            }
+                            if picked.is_some() {
+                                break;
                             }
                         }
-                        map.insert(idx, Arc::new(thumb));
-                        seq_w.fetch_add(1, Ordering::Release);
-                    }
-                    let hv = hwnd_w.load(Ordering::Relaxed);
-                    let mv = msg_w.load(Ordering::Relaxed) as u32;
-                    if hv != 0 && mv != 0 && !cancel_w.load(Ordering::Relaxed) {
-                        unsafe {
-                            let _ = PostMessageW(HWND(hv as *mut _), mv, WPARAM(0), LPARAM(0));
-                        }
-                    }
-                } else {
-                    // Prevent hot spin on corrupt/unreadable files by storing a transparent sentinel?
-                    // Leave out of `thumbs` while keeping `in_flight` cleared? No, keep in `in_flight` so we don't retry forever!
-                    continue;
-                }
+                        picked
+                    };
 
-                if let Ok(mut infl) = in_flight_w.lock() {
-                    infl.remove(&idx);
+                    let Some(idx) = next_idx else {
+                        let (lock, cvar) = &*cv_w;
+                        let guard = lock.lock().unwrap();
+                        if cancel_w.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        drop(cvar.wait(guard).unwrap());
+                        continue;
+                    };
+
+                    if cancel_w.load(Ordering::Relaxed) {
+                        break;
+                    }
+
+                    let decoded = if let Some(ref files) = files_w {
+                        files
+                            .get(idx)
+                            .and_then(|p| decode_thumbnail_file_unlocked(p, THUMB_PIXEL_SIZE, decode_opts).ok())
+                    } else if let Some(ref arc) = arc_w {
+                        arc.read_entry(idx).ok().and_then(|(name, bytes)| {
+                            let ext = Path::new(&name).extension().and_then(|s| s.to_str());
+                            decode_thumbnail_bytes(&bytes, ext, THUMB_PIXEL_SIZE, decode_opts).ok()
+                        })
+                    } else {
+                        None
+                    };
+
+                    if let Some(thumb) = decoded {
+                        let focus = focus_w.load(Ordering::Relaxed);
+                        if let Ok(mut map) = thumbs_w.lock() {
+                            if map.len() >= THUMB_RAM_CAPACITY && !map.contains_key(&idx) {
+                                if let Some(&evict_k) = map.keys().max_by_key(|&&k| {
+                                    let lin = k.abs_diff(focus);
+                                    lin.min(total.saturating_sub(lin))
+                                }) {
+                                    map.remove(&evict_k);
+                                }
+                            }
+                            map.insert(idx, Arc::new(thumb));
+                            seq_w.fetch_add(1, Ordering::Release);
+                        }
+                        let hv = hwnd_w.load(Ordering::Relaxed);
+                        let mv = msg_w.load(Ordering::Relaxed) as u32;
+                        if hv != 0 && mv != 0 && !cancel_w.load(Ordering::Relaxed) {
+                            unsafe {
+                                let _ = PostMessageW(HWND(hv as *mut _), mv, WPARAM(0), LPARAM(0));
+                            }
+                        }
+                    } else {
+                        // Keep failed index in `in_flight` so unreadable files never trigger a hot spin.
+                        continue;
+                    }
+
+                    if let Ok(mut infl) = in_flight_w.lock() {
+                        infl.remove(&idx);
+                    }
                 }
             });
         }
@@ -233,8 +303,352 @@ impl Drop for ThumbPool {
     }
 }
 
-/// Single persistent latest-wins async image decode worker for silky Dock wheel photo switching.
-/// Never blocks the UI thread and automatically skips stale intermediate indices during fast wheel spins.
+struct PreviewWorkState {
+    urgent: Option<(u64, usize)>,
+    warm_queue: VecDeque<usize>,
+    warm_gen: u64,
+}
+
+/// Tier 2: 2-worker display-first crisp viewport preview pool (`~1440px`, 128 MB RAM cap).
+/// - Priority 1: `urgent` latest-wins target from rapid Dock wheel / click switch (zero queue stall!).
+/// - Priority 2: Directional background warm-up (`+1..+14, -1..-5`) running at `BELOW_NORMAL` priority
+///   and sleeping cleanly at 0% CPU once the local window is warm (zero cache thrashing!).
+struct PreviewPool {
+    urgent_seq: Arc<AtomicU64>,
+    state_cv: Arc<(Mutex<PreviewWorkState>, Condvar)>,
+    ready_urgent: Arc<Mutex<Option<(u64, usize, Arc<DecodedImage>)>>>,
+    focus_idx: Arc<AtomicUsize>,
+    scroll_dir: Arc<AtomicI8>,
+    total: usize,
+    cancelled: Arc<AtomicBool>,
+    notify_hwnd: Arc<AtomicUsize>,
+    notify_msg: Arc<AtomicUsize>,
+}
+
+impl PreviewPool {
+    fn spawn(
+        library_id: u64,
+        source: &SourceKind,
+        initial_focus: usize,
+        decode_opts: DecodeOptions,
+        preview_cache: Arc<Mutex<LruCache>>,
+        full_cache: Arc<Mutex<LruCache>>,
+        prefetch_enabled: bool,
+    ) -> Option<Self> {
+        let total = match source {
+            SourceKind::Folder { files } => files.len(),
+            SourceKind::Archive { archive, .. } => archive.len(),
+        };
+        if total <= 1 {
+            return None;
+        }
+
+        let init_focus = initial_focus.min(total - 1);
+        let init_queue = if prefetch_enabled {
+            VecDeque::from(build_directional_window(
+                init_focus,
+                total,
+                1,
+                PREVIEW_WARM_FWD,
+                PREVIEW_WARM_BWD,
+            ))
+        } else {
+            VecDeque::new()
+        };
+
+        let urgent_seq = Arc::new(AtomicU64::new(0));
+        let state_cv = Arc::new((
+            Mutex::new(PreviewWorkState {
+                urgent: None,
+                warm_queue: init_queue,
+                warm_gen: 1,
+            }),
+            Condvar::new(),
+        ));
+        let ready_urgent = Arc::new(Mutex::new(None::<(u64, usize, Arc<DecodedImage>)>));
+        let in_flight = Arc::new(Mutex::new(HashSet::<usize>::new()));
+        let failed = Arc::new(Mutex::new(HashSet::<usize>::new()));
+        let focus_idx = Arc::new(AtomicUsize::new(init_focus));
+        let scroll_dir = Arc::new(AtomicI8::new(1));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let notify_hwnd = Arc::new(AtomicUsize::new(0));
+        let notify_msg = Arc::new(AtomicUsize::new(0));
+
+        let workers = if total <= 4 { 1 } else { 2 };
+        let folder_files: Option<Arc<Vec<PathBuf>>> = match source {
+            SourceKind::Folder { files } => Some(Arc::new(files.clone())),
+            SourceKind::Archive { .. } => None,
+        };
+        let archive_arc: Option<Arc<MemoryArchive>> = match source {
+            SourceKind::Archive { archive, .. } => Some(Arc::clone(archive)),
+            SourceKind::Folder { .. } => None,
+        };
+
+        for worker_id in 0..workers {
+            let seq_w = Arc::clone(&urgent_seq);
+            let cv_w = Arc::clone(&state_cv);
+            let ready_w = Arc::clone(&ready_urgent);
+            let infl_w = Arc::clone(&in_flight);
+            let fail_w = Arc::clone(&failed);
+            let pcache_w = Arc::clone(&preview_cache);
+            let fcache_w = Arc::clone(&full_cache);
+            let cancel_w = Arc::clone(&cancelled);
+            let hwnd_w = Arc::clone(&notify_hwnd);
+            let msg_w = Arc::clone(&notify_msg);
+            let files_w = folder_files.as_ref().map(Arc::clone);
+            let arc_w = archive_arc.as_ref().map(Arc::clone);
+
+            thread::spawn(move || {
+                // Keep background warm-up thread quiet; worker 0 stays normal for instant urgent response.
+                if worker_id > 0 {
+                    set_current_thread_below_normal();
+                }
+                loop {
+                    // Pick urgent job first, otherwise pull next warm-up candidate from bounded queue.
+                    let job: (Option<u64>, usize) = {
+                        let (lock, cvar) = &*cv_w;
+                        let mut st = match lock.lock() {
+                            Ok(g) => g,
+                            Err(_) => break,
+                        };
+                        loop {
+                            if cancel_w.load(Ordering::Acquire) {
+                                return;
+                            }
+                            if let Some((my_seq, idx)) = st.urgent.take() {
+                                if seq_w.load(Ordering::Acquire) == my_seq {
+                                    // Deduplicate in-flight urgent target cleanly
+                                    let mut infl = infl_w.lock().unwrap();
+                                    if !infl.contains(&idx) {
+                                        infl.insert(idx);
+                                        break (Some(my_seq), idx);
+                                    }
+                                    // Already being decoded by sibling worker; wait briefly on condvar
+                                    st.urgent = Some((my_seq, idx));
+                                    drop(infl);
+                                    let (g2, _) = match cvar.wait_timeout(st, std::time::Duration::from_millis(8)) {
+                                        Ok(res) => res,
+                                        Err(_) => return,
+                                    };
+                                    st = g2;
+                                    continue;
+                                }
+                            }
+
+                            let mut picked_warm = None;
+                            while let Some(cand) = st.warm_queue.pop_front() {
+                                // Stop warming early once preview cache is >= 82% full so we NEVER evict hot neighbors!
+                                let over_soft_cap = pcache_w
+                                    .lock()
+                                    .map(|c| c.total_bytes >= (c.max_bytes * 82) / 100 && c.order.len() >= 12)
+                                    .unwrap_or(false);
+                                if over_soft_cap {
+                                    st.warm_queue.clear();
+                                    break;
+                                }
+                                let already_cached = fcache_w.lock().map(|c| c.contains(cand)).unwrap_or(false)
+                                    || pcache_w.lock().map(|c| c.contains(cand)).unwrap_or(false);
+                                if already_cached {
+                                    continue;
+                                }
+                                if fail_w.lock().map(|f| f.contains(&cand)).unwrap_or(false) {
+                                    continue;
+                                }
+                                let mut infl = infl_w.lock().unwrap();
+                                if infl.insert(cand) {
+                                    picked_warm = Some(cand);
+                                    break;
+                                }
+                            }
+                            if let Some(cand) = picked_warm {
+                                break (None, cand);
+                            }
+
+                            st = match cvar.wait(st) {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            };
+                        }
+                    };
+
+                    let (urgent_opt, idx) = job;
+                    if cancel_w.load(Ordering::Acquire) {
+                        if let Ok(mut infl) = infl_w.lock() {
+                            infl.remove(&idx);
+                        }
+                        break;
+                    }
+                    if let Some(my_seq) = urgent_opt {
+                        if seq_w.load(Ordering::Acquire) != my_seq {
+                            if let Ok(mut infl) = infl_w.lock() {
+                                infl.remove(&idx);
+                            }
+                            continue;
+                        }
+                    }
+
+                    // Fast RAM re-check (sibling worker may have finished while we woke)
+                    let cached_img = fcache_w
+                        .lock()
+                        .ok()
+                        .and_then(|mut c| c.get(idx))
+                        .or_else(|| pcache_w.lock().ok().and_then(|mut c| c.get(idx)));
+
+                    let decoded_arc = if let Some(hit) = cached_img {
+                        Some(hit)
+                    } else {
+                        let res = if let Some(ref files) = files_w {
+                            files
+                                .get(idx)
+                                .and_then(|p| decode_preview_file_unlocked(p, PREVIEW_MAX_EDGE, decode_opts).ok())
+                        } else if let Some(ref arc) = arc_w {
+                            arc.read_entry(idx).ok().and_then(|(name, bytes)| {
+                                let ext = Path::new(&name).extension().and_then(|s| s.to_str());
+                                decode_preview_bytes(&bytes, ext, PREVIEW_MAX_EDGE, decode_opts).ok()
+                            })
+                        } else {
+                            None
+                        };
+                        match res {
+                            Some(img) => {
+                                let is_full_already = !img.is_preview;
+                                let arc_img = Arc::new(img);
+                                if let Ok(mut pc) = pcache_w.lock() {
+                                    pc.insert(idx, Arc::clone(&arc_img));
+                                }
+                                // Compact photos (<=1440px static) are ALREADY 100% full-res: share zero-copy into FullCache!
+                                if is_full_already {
+                                    if let Ok(mut fc) = fcache_w.lock() {
+                                        fc.insert(idx, Arc::clone(&arc_img));
+                                    }
+                                }
+                                Some(arc_img)
+                            }
+                            None => {
+                                if let Ok(mut f) = fail_w.lock() {
+                                    f.insert(idx);
+                                }
+                                None
+                            }
+                        }
+                    };
+
+                    if let Ok(mut infl) = infl_w.lock() {
+                        infl.remove(&idx);
+                    }
+                    cv_w.1.notify_all();
+
+                    // Deliver to UI if this was the latest urgent request (OR if an urgent request arrived for this exact index while warming!)
+                    let deliver = match urgent_opt {
+                        Some(my_seq) => seq_w.load(Ordering::Acquire) == my_seq,
+                        None => false,
+                    };
+                    if deliver {
+                        if let Some(arc_img) = decoded_arc {
+                            if !cancel_w.load(Ordering::Acquire) {
+                                if let Ok(mut slot) = ready_w.lock() {
+                                    *slot = Some((library_id, idx, arc_img));
+                                }
+                                let hv = hwnd_w.load(Ordering::Relaxed);
+                                let mv = msg_w.load(Ordering::Relaxed) as u32;
+                                if hv != 0 && mv != 0 {
+                                    unsafe {
+                                        let _ = PostMessageW(HWND(hv as *mut _), mv, WPARAM(0), LPARAM(0));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        Some(Self {
+            urgent_seq,
+            state_cv,
+            ready_urgent,
+            focus_idx,
+            scroll_dir,
+            total,
+            cancelled,
+            notify_hwnd,
+            notify_msg,
+        })
+    }
+
+    fn bind_notify(&self, hwnd_val: usize, msg: u32) {
+        self.notify_hwnd.store(hwnd_val, Ordering::Relaxed);
+        self.notify_msg.store(msg as usize, Ordering::Relaxed);
+    }
+
+    fn set_focus(&self, idx: usize, dir: i8, prefetch_enabled: bool) {
+        let clamped = idx.min(self.total.saturating_sub(1));
+        let prev_idx = self.focus_idx.swap(clamped, Ordering::Relaxed);
+        let eff_dir = if dir == 0 {
+            self.scroll_dir.load(Ordering::Relaxed)
+        } else {
+            self.scroll_dir.swap(dir, Ordering::Relaxed);
+            dir
+        };
+        if !prefetch_enabled {
+            return;
+        }
+        if prev_idx != clamped {
+            let queue = VecDeque::from(build_directional_window(
+                clamped,
+                self.total,
+                eff_dir,
+                PREVIEW_WARM_FWD,
+                PREVIEW_WARM_BWD,
+            ));
+            let (lock, cvar) = &*self.state_cv;
+            if let Ok(mut st) = lock.lock() {
+                st.warm_queue = queue;
+                st.warm_gen = st.warm_gen.wrapping_add(1);
+                cvar.notify_all();
+            }
+        }
+    }
+
+    fn cancel_urgent(&self) {
+        self.urgent_seq.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut st) = self.state_cv.0.lock() {
+            st.urgent = None;
+        }
+        if let Ok(mut r) = self.ready_urgent.lock() {
+            *r = None;
+        }
+    }
+
+    fn request_urgent(&self, idx: usize) {
+        let next = self.urgent_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let (lock, cvar) = &*self.state_cv;
+        if let Ok(mut st) = lock.lock() {
+            st.urgent = Some((next, idx));
+            cvar.notify_all();
+        }
+    }
+
+    fn take_ready(&self) -> Option<(u64, usize, Arc<DecodedImage>)> {
+        self.ready_urgent.lock().ok()?.take()
+    }
+}
+
+impl Drop for PreviewPool {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.urgent_seq.fetch_add(1, Ordering::AcqRel);
+        let (lock, cvar) = &*self.state_cv;
+        if let Ok(mut st) = lock.lock() {
+            st.urgent = None;
+            st.warm_queue.clear();
+            cvar.notify_all();
+        }
+    }
+}
+
+/// Tier 3: 2-worker latest-wins async 100% original full-res decode pool.
+/// Having 2 workers ensures one slow 45MB RAW/HEIC never blocks subsequent photo upgrades!
 struct AsyncSwitchPool {
     req_seq: Arc<AtomicU64>,
     req_cv: Arc<(Mutex<Option<(u64, usize)>>, Condvar)>,
@@ -255,17 +669,19 @@ impl AsyncSwitchPool {
             SourceKind::Folder { files } => files.len(),
             SourceKind::Archive { archive, .. } => archive.len(),
         };
-        if total <= 1 {
+        if total == 0 {
             return None;
         }
 
         let req_seq = Arc::new(AtomicU64::new(0));
         let req_cv = Arc::new((Mutex::new(None::<(u64, usize)>), Condvar::new()));
         let ready = Arc::new(Mutex::new(None::<(u64, usize, Arc<DecodedImage>)>));
+        let in_flight = Arc::new(Mutex::new(HashSet::<usize>::new()));
         let cancelled = Arc::new(AtomicBool::new(false));
         let notify_hwnd = Arc::new(AtomicUsize::new(0));
         let notify_msg = Arc::new(AtomicUsize::new(0));
 
+        let workers = if total <= 4 { 1 } else { 2 };
         let folder_files: Option<Arc<Vec<PathBuf>>> = match source {
             SourceKind::Folder { files } => Some(Arc::new(files.clone())),
             SourceKind::Archive { .. } => None,
@@ -275,79 +691,108 @@ impl AsyncSwitchPool {
             SourceKind::Folder { .. } => None,
         };
 
-        let seq_w = Arc::clone(&req_seq);
-        let cv_w = Arc::clone(&req_cv);
-        let ready_w = Arc::clone(&ready);
-        let cancel_w = Arc::clone(&cancelled);
-        let hwnd_w = Arc::clone(&notify_hwnd);
-        let msg_w = Arc::clone(&notify_msg);
+        for _ in 0..workers {
+            let seq_w = Arc::clone(&req_seq);
+            let cv_w = Arc::clone(&req_cv);
+            let ready_w = Arc::clone(&ready);
+            let infl_w = Arc::clone(&in_flight);
+            let cache_w = Arc::clone(&cache);
+            let cancel_w = Arc::clone(&cancelled);
+            let hwnd_w = Arc::clone(&notify_hwnd);
+            let msg_w = Arc::clone(&notify_msg);
+            let files_w = folder_files.as_ref().map(Arc::clone);
+            let arc_w = archive_arc.as_ref().map(Arc::clone);
 
-        thread::spawn(move || loop {
-            let job = {
-                let (lock, cvar) = &*cv_w;
-                let mut guard = match lock.lock() {
-                    Ok(g) => g,
-                    Err(_) => break,
-                };
-                loop {
-                    if cancel_w.load(Ordering::Acquire) {
-                        return;
-                    }
-                    if let Some(item) = guard.take() {
-                        break item;
-                    }
-                    guard = match cvar.wait(guard) {
+            thread::spawn(move || loop {
+                let job = {
+                    let (lock, cvar) = &*cv_w;
+                    let mut guard = match lock.lock() {
                         Ok(g) => g,
-                        Err(_) => return,
+                        Err(_) => break,
                     };
-                }
-            };
-            let (my_seq, idx) = job;
-            if cancel_w.load(Ordering::Acquire) || seq_w.load(Ordering::Acquire) != my_seq {
-                continue;
-            }
-
-            let cached = cache.lock().ok().and_then(|mut c| c.get(idx));
-            let decoded = if let Some(hit) = cached {
-                Some(hit)
-            } else {
-                let res = if let Some(ref files) = folder_files {
-                    files
-                        .get(idx)
-                        .and_then(|p| decode_file_unlocked_with_opts(p, decode_opts).ok())
-                } else if let Some(ref arc) = archive_arc {
-                    arc.read_entry(idx).ok().and_then(|(name, bytes)| {
-                        let ext = Path::new(&name).extension().and_then(|s| s.to_str());
-                        decode_bytes_with_opts(&bytes, ext, None, decode_opts).ok()
-                    })
-                } else {
-                    None
+                    loop {
+                        if cancel_w.load(Ordering::Acquire) {
+                            return;
+                        }
+                        if let Some((my_seq, idx)) = guard.take() {
+                            if seq_w.load(Ordering::Acquire) != my_seq {
+                                continue;
+                            }
+                            let mut infl = infl_w.lock().unwrap();
+                            if infl.insert(idx) {
+                                break (my_seq, idx);
+                            }
+                            // Sibling worker is already decoding this exact index; wait briefly
+                            *guard = Some((my_seq, idx));
+                            drop(infl);
+                            let (g2, _) = match cvar.wait_timeout(guard, std::time::Duration::from_millis(10)) {
+                                Ok(res) => res,
+                                Err(_) => return,
+                            };
+                            guard = g2;
+                            continue;
+                        }
+                        guard = match cvar.wait(guard) {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                    }
                 };
-                res.map(|img| {
-                    let arc_img = Arc::new(img);
-                    if let Ok(mut c) = cache.lock() {
-                        c.insert(idx, Arc::clone(&arc_img));
+                let (my_seq, idx) = job;
+                if cancel_w.load(Ordering::Acquire) || seq_w.load(Ordering::Acquire) != my_seq {
+                    if let Ok(mut infl) = infl_w.lock() {
+                        infl.remove(&idx);
                     }
-                    arc_img
-                })
-            };
+                    cv_w.1.notify_all();
+                    continue;
+                }
 
-            if cancel_w.load(Ordering::Acquire) || seq_w.load(Ordering::Acquire) != my_seq {
-                continue;
-            }
-            if let Some(arc_img) = decoded {
-                if let Ok(mut slot) = ready_w.lock() {
-                    *slot = Some((library_id, idx, arc_img));
+                let cached = cache_w.lock().ok().and_then(|mut c| c.get(idx));
+                let decoded = if let Some(hit) = cached {
+                    Some(hit)
+                } else {
+                    let res = if let Some(ref files) = files_w {
+                        files
+                            .get(idx)
+                            .and_then(|p| decode_file_unlocked_with_opts(p, decode_opts).ok())
+                    } else if let Some(ref arc) = arc_w {
+                        arc.read_entry(idx).ok().and_then(|(name, bytes)| {
+                            let ext = Path::new(&name).extension().and_then(|s| s.to_str());
+                            decode_bytes_with_opts(&bytes, ext, None, decode_opts).ok()
+                        })
+                    } else {
+                        None
+                    };
+                    res.map(|img| {
+                        let arc_img = Arc::new(img);
+                        if let Ok(mut c) = cache_w.lock() {
+                            c.insert(idx, Arc::clone(&arc_img));
+                        }
+                        arc_img
+                    })
+                };
+
+                if let Ok(mut infl) = infl_w.lock() {
+                    infl.remove(&idx);
                 }
-                let hv = hwnd_w.load(Ordering::Relaxed);
-                let mv = msg_w.load(Ordering::Relaxed) as u32;
-                if hv != 0 && mv != 0 && !cancel_w.load(Ordering::Acquire) {
-                    unsafe {
-                        let _ = PostMessageW(HWND(hv as *mut _), mv, WPARAM(0), LPARAM(0));
+
+                if cancel_w.load(Ordering::Acquire) || seq_w.load(Ordering::Acquire) != my_seq {
+                    continue;
+                }
+                if let Some(arc_img) = decoded {
+                    if let Ok(mut slot) = ready_w.lock() {
+                        *slot = Some((library_id, idx, arc_img));
+                    }
+                    let hv = hwnd_w.load(Ordering::Relaxed);
+                    let mv = msg_w.load(Ordering::Relaxed) as u32;
+                    if hv != 0 && mv != 0 && !cancel_w.load(Ordering::Acquire) {
+                        unsafe {
+                            let _ = PostMessageW(HWND(hv as *mut _), mv, WPARAM(0), LPARAM(0));
+                        }
                     }
                 }
-            }
-        });
+            });
+        }
 
         Some(Self {
             req_seq,
@@ -379,7 +824,7 @@ impl AsyncSwitchPool {
         let (lock, cvar) = &*self.req_cv;
         if let Ok(mut g) = lock.lock() {
             *g = Some((next, idx));
-            cvar.notify_one();
+            cvar.notify_all();
         }
     }
 
@@ -399,7 +844,7 @@ impl Drop for AsyncSwitchPool {
     }
 }
 
-/// Single persistent latest-wins neighbor prefetcher (replaces per-keypress thread spawning).
+/// Single persistent latest-wins directional Tier 3 neighbor prefetcher (runs at `BELOW_NORMAL` priority).
 struct PrefetchWorker {
     generation: Arc<AtomicU64>,
     queue_cv: Arc<(Mutex<Option<(u64, Vec<usize>)>>, Condvar)>,
@@ -436,52 +881,55 @@ impl PrefetchWorker {
         let cv_w = Arc::clone(&queue_cv);
         let cancel_w = Arc::clone(&cancelled);
 
-        thread::spawn(move || loop {
-            let batch = {
-                let (lock, cvar) = &*cv_w;
-                let mut guard = match lock.lock() {
-                    Ok(g) => g,
-                    Err(_) => break,
-                };
-                loop {
-                    if cancel_w.load(Ordering::Acquire) {
-                        return;
-                    }
-                    if let Some(item) = guard.take() {
-                        break item;
-                    }
-                    guard = match cvar.wait(guard) {
+        thread::spawn(move || {
+            set_current_thread_below_normal();
+            loop {
+                let batch = {
+                    let (lock, cvar) = &*cv_w;
+                    let mut guard = match lock.lock() {
                         Ok(g) => g,
-                        Err(_) => return,
+                        Err(_) => break,
                     };
-                }
-            };
-            let (my_gen, targets) = batch;
-            for idx in targets {
-                if cancel_w.load(Ordering::Acquire) || gen_w.load(Ordering::Acquire) != my_gen {
-                    break;
-                }
-                if cache.lock().map(|c| c.contains(idx)).unwrap_or(false) {
-                    continue;
-                }
-                let decoded = if let Some(ref files) = folder_files {
-                    files
-                        .get(idx)
-                        .and_then(|p| decode_file_unlocked_with_opts(p, decode_opts).ok())
-                } else if let Some(ref arc) = archive_arc {
-                    arc.read_entry(idx).ok().and_then(|(name, bytes)| {
-                        let ext = Path::new(&name).extension().and_then(|s| s.to_str());
-                        decode_bytes_with_opts(&bytes, ext, None, decode_opts).ok()
-                    })
-                } else {
-                    None
+                    loop {
+                        if cancel_w.load(Ordering::Acquire) {
+                            return;
+                        }
+                        if let Some(item) = guard.take() {
+                            break item;
+                        }
+                        guard = match cvar.wait(guard) {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                    }
                 };
-                if cancel_w.load(Ordering::Acquire) || gen_w.load(Ordering::Acquire) != my_gen {
-                    break;
-                }
-                if let Some(img) = decoded {
-                    if let Ok(mut c) = cache.lock() {
-                        c.insert(idx, Arc::new(img));
+                let (my_gen, targets) = batch;
+                for idx in targets {
+                    if cancel_w.load(Ordering::Acquire) || gen_w.load(Ordering::Acquire) != my_gen {
+                        break;
+                    }
+                    if cache.lock().map(|c| c.contains(idx)).unwrap_or(false) {
+                        continue;
+                    }
+                    let decoded = if let Some(ref files) = folder_files {
+                        files
+                            .get(idx)
+                            .and_then(|p| decode_file_unlocked_with_opts(p, decode_opts).ok())
+                    } else if let Some(ref arc) = archive_arc {
+                        arc.read_entry(idx).ok().and_then(|(name, bytes)| {
+                            let ext = Path::new(&name).extension().and_then(|s| s.to_str());
+                            decode_bytes_with_opts(&bytes, ext, None, decode_opts).ok()
+                        })
+                    } else {
+                        None
+                    };
+                    if cancel_w.load(Ordering::Acquire) || gen_w.load(Ordering::Acquire) != my_gen {
+                        break;
+                    }
+                    if let Some(img) = decoded {
+                        if let Ok(mut c) = cache.lock() {
+                            c.insert(idx, Arc::new(img));
+                        }
                     }
                 }
             }
@@ -502,6 +950,13 @@ impl PrefetchWorker {
             cvar.notify_one();
         }
     }
+
+    fn cancel_current(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut g) = self.queue_cv.0.lock() {
+            *g = None;
+        }
+    }
 }
 
 impl Drop for PrefetchWorker {
@@ -520,12 +975,15 @@ pub struct ImageLibrary {
     library_id: u64,
     source: SourceKind,
     index: usize,
+    scroll_dir: i8,
     sort_order: SortOrder,
     prefetch_enabled: bool,
     decode_opts: DecodeOptions,
     cache: Arc<Mutex<LruCache>>,
+    preview_cache: Arc<Mutex<LruCache>>,
     prefetch_worker: Option<PrefetchWorker>,
     thumb_pool: Option<ThumbPool>,
+    preview_pool: Option<PreviewPool>,
     async_switch: Option<AsyncSwitchPool>,
     notify_hwnd: usize,
     notify_msg: u32,
@@ -546,10 +1004,10 @@ fn approx_image_bytes(img: &DecodedImage) -> usize {
 }
 
 impl LruCache {
-    fn new(capacity: usize) -> Self {
+    fn new_with_limits(capacity: usize, max_bytes: usize) -> Self {
         Self {
             capacity,
-            max_bytes: LRU_MAX_BYTES,
+            max_bytes,
             total_bytes: 0,
             order: VecDeque::new(),
             map: HashMap::new(),
@@ -603,7 +1061,7 @@ impl LruCache {
     }
 
     /// Remove `deleted_idx` and shift all higher indices `k > deleted_idx` down by 1,
-    /// keeping neighbor decoded full images instantaneously hot in RAM with zero re-decode!
+    /// keeping neighbor decoded images instantaneously hot in RAM with zero re-decode!
     fn remove_and_shift(&mut self, deleted_idx: usize) {
         if let Some(removed) = self.map.remove(&deleted_idx) {
             self.total_bytes = self.total_bytes.saturating_sub(approx_image_bytes(&removed));
@@ -657,20 +1115,39 @@ impl ImageLibrary {
             (SourceKind::Folder { files }, idx)
         };
         let library_id = NEXT_LIBRARY_ID.fetch_add(1, Ordering::Relaxed);
-        let cache = Arc::new(Mutex::new(LruCache::new(5)));
+        let cache = Arc::new(Mutex::new(LruCache::new_with_limits(
+            FULL_LRU_CAPACITY,
+            FULL_LRU_MAX_BYTES,
+        )));
+        let preview_cache = Arc::new(Mutex::new(LruCache::new_with_limits(
+            PREVIEW_CAPACITY,
+            PREVIEW_MAX_BYTES,
+        )));
         let prefetch_worker = PrefetchWorker::spawn(&source, decode_opts, Arc::clone(&cache));
         let thumb_pool = ThumbPool::spawn(&source, index, decode_opts);
+        let preview_pool = PreviewPool::spawn(
+            library_id,
+            &source,
+            index,
+            decode_opts,
+            Arc::clone(&preview_cache),
+            Arc::clone(&cache),
+            prefetch_enabled,
+        );
         let async_switch = AsyncSwitchPool::spawn(library_id, &source, decode_opts, Arc::clone(&cache));
         Ok(Self {
             library_id,
             source,
             index,
+            scroll_dir: 1,
             sort_order,
             prefetch_enabled,
             decode_opts,
             cache,
+            preview_cache,
             prefetch_worker,
             thumb_pool,
+            preview_pool,
             async_switch,
             notify_hwnd: 0,
             notify_msg: 0,
@@ -694,74 +1171,150 @@ impl ImageLibrary {
         if let Some(ref pool) = self.thumb_pool {
             pool.bind_notify(hwnd_val, msg);
         }
+        if let Some(ref prev) = self.preview_pool {
+            prev.bind_notify(hwnd_val, msg);
+        }
         if let Some(ref sw) = self.async_switch {
             sw.bind_notify(hwnd_val, msg);
         }
     }
 
-    /// Non-blocking cache-only switch for ultra-fast inertial Dock coasting:
-    /// updates library index & thumbnail focus without saturating disk I/O on skipped uncached RAW files.
-    #[allow(dead_code)]
-    pub fn try_switch_cached_only(&mut self, idx: usize) -> Option<Arc<DecodedImage>> {
-        let len = self.len();
-        if len == 0 {
-            return None;
+    /// Returns `true` if `idx` is already hot in Tier 3 FullCache or Tier 2 PreviewCache (0ms switch!).
+    pub fn has_hot_cache_for(&self, idx: usize) -> bool {
+        if self.cache.lock().map(|c| c.contains(idx)).unwrap_or(false) {
+            return true;
         }
-        let target = idx.min(len - 1);
-        self.index = target;
-        self.set_thumb_focus(target);
-        let hit = self.cache.lock().ok().and_then(|mut c| c.get(target));
-        if let Some(img) = hit {
-            if let Some(ref sw) = self.async_switch {
-                sw.cancel_pending();
-            }
-            return Some(img);
-        }
-        None
+        self.preview_cache.lock().map(|c| c.contains(idx)).unwrap_or(false)
     }
 
-    /// Non-blocking switch for rapid Dock wheel photo stepping:
-    /// - Cache hit: returns `Some(Arc<DecodedImage>)` immediately (<0.01ms).
-    /// - Cache miss: dispatches latest-wins async decode and returns `None` so UI/Dock keeps 100% VSync smoothness.
-    pub fn switch_to_fast_or_async(&mut self, idx: usize) -> Option<Arc<DecodedImage>> {
+    /// Apple Photos / Windows 11 Photos 3-tier progressive switch:
+    /// 1. Tier 3 `FullCache` hit -> instant 0ms 100% original pixels.
+    /// 2. Tier 2 `PreviewCache` hit -> instant 0ms crisp `1440px` preview (and silent Tier 3 upgrade when `!is_fast_scrub`).
+    /// 3. Cold miss -> non-blocking urgent Tier 2 decode (display-first!), followed by Tier 3 upgrade on settle.
+    pub fn switch_to_progressive(
+        &mut self,
+        idx: usize,
+        scroll_dir: i8,
+        is_fast_scrub: bool,
+    ) -> Option<Arc<DecodedImage>> {
         let len = self.len();
         if len == 0 {
             return None;
         }
         let target = idx.min(len - 1);
+        let dir = if scroll_dir != 0 { scroll_dir } else { self.scroll_dir };
         self.index = target;
+        self.scroll_dir = dir;
         self.set_thumb_focus(target);
+        if let Some(ref prev) = self.preview_pool {
+            prev.set_focus(target, dir, self.prefetch_enabled);
+        }
+        if is_fast_scrub {
+            // Pause background full-res neighbor prefetch during high-speed flywheel flight so CPU stays cool!
+            if let Some(ref pf) = self.prefetch_worker {
+                pf.cancel_current();
+            }
+        }
 
-        let hit = self.cache.lock().ok().and_then(|mut c| c.get(target));
-        if let Some(img) = hit {
+        // Tier 3 hit: 100% original lossless pixels ready in RAM
+        if let Some(full) = self.cache.lock().ok().and_then(|mut c| c.get(target)) {
+            if let Some(ref prev) = self.preview_pool {
+                prev.cancel_urgent();
+            }
             if let Some(ref sw) = self.async_switch {
                 sw.cancel_pending();
             }
-            self.spawn_prefetch();
-            return Some(img);
+            if !is_fast_scrub {
+                self.spawn_prefetch();
+            }
+            return Some(full);
         }
 
+        // Tier 2 hit: crisp 1440px viewport preview ready in RAM (0ms display!)
+        if let Some(prev_img) = self.preview_cache.lock().ok().and_then(|mut c| c.get(target)) {
+            if let Some(ref prev) = self.preview_pool {
+                prev.cancel_urgent();
+            }
+            if !is_fast_scrub {
+                if prev_img.is_preview {
+                    if let Some(ref sw) = self.async_switch {
+                        sw.request(target);
+                    }
+                } else {
+                    self.spawn_prefetch();
+                }
+            } else if let Some(ref sw) = self.async_switch {
+                sw.cancel_pending();
+            }
+            return Some(prev_img);
+        }
+
+        // Cold miss: request urgent Tier 2 crisp preview first (display-first, non-blocking!)
         if let Some(ref sw) = self.async_switch {
-            sw.request(target);
+            sw.cancel_pending();
+        }
+        if let Some(ref prev) = self.preview_pool {
+            prev.request_urgent(target);
             None
         } else {
             self.load_at(target).ok()
         }
     }
 
-    pub fn take_ready_async_image(&mut self) -> Option<(usize, Arc<DecodedImage>)> {
-        let (lib_id, idx, img) = self.async_switch.as_ref()?.take_ready()?;
-        if lib_id == self.library_id && idx == self.index {
+    /// Ensures the current photo is upgrading to Tier 3 100% original lossless pixels (called on Dock settle,
+    /// slow approach, or when zooming past preview resolution).
+    /// Returns `Some(full_img)` immediately if already decoded in Tier 3 RAM cache.
+    pub fn request_full_upgrade_current(&mut self) -> Option<Arc<DecodedImage>> {
+        let cur = self.index;
+        if let Some(full) = self.cache.lock().ok().and_then(|mut c| c.get(cur)) {
+            if let Some(ref sw) = self.async_switch {
+                sw.cancel_pending();
+            }
             self.spawn_prefetch();
-            Some((idx, img))
-        } else {
-            None
+            return Some(full);
         }
+        if let Some(ref sw) = self.async_switch {
+            sw.request(cur);
+        }
+        None
+    }
+
+    /// Non-blocking switch (kept for single-step & click switches).
+    pub fn switch_to_fast_or_async(&mut self, idx: usize) -> Option<Arc<DecodedImage>> {
+        let dir = if idx >= self.index { 1 } else { -1 };
+        self.switch_to_progressive(idx, dir, false)
+    }
+
+    /// Polls completed async decode results: Tier 3 full-res takes precedence over Tier 2 preview.
+    /// Returns `(idx, img, is_full_res)`.
+    pub fn take_ready_async_image(&mut self) -> Option<(usize, Arc<DecodedImage>, bool)> {
+        if let Some((lib_id, idx, img)) = self.async_switch.as_ref().and_then(|s| s.take_ready()) {
+            if lib_id == self.library_id && idx == self.index {
+                self.spawn_prefetch();
+                return Some((idx, img, true));
+            }
+        }
+        if let Some((lib_id, idx, img)) = self.preview_pool.as_ref().and_then(|p| p.take_ready()) {
+            if lib_id == self.library_id && idx == self.index {
+                let is_full = !img.is_preview;
+                if is_full {
+                    self.spawn_prefetch();
+                }
+                return Some((idx, img, is_full));
+            }
+        }
+        None
     }
 
     pub fn set_thumb_focus(&self, idx: usize) {
         if let Some(ref pool) = self.thumb_pool {
             pool.set_focus(idx);
+        }
+    }
+
+    pub fn set_preview_focus(&self, idx: usize, dir: i8) {
+        if let Some(ref pool) = self.preview_pool {
+            pool.set_focus(idx, dir, self.prefetch_enabled);
         }
     }
 
@@ -792,6 +1345,15 @@ impl ImageLibrary {
         self.library_id = NEXT_LIBRARY_ID.fetch_add(1, Ordering::Relaxed);
         self.prefetch_worker = PrefetchWorker::spawn(&self.source, self.decode_opts, Arc::clone(&self.cache));
         self.thumb_pool = ThumbPool::spawn_seeded(&self.source, self.index, self.decode_opts, seed_thumbs);
+        self.preview_pool = PreviewPool::spawn(
+            self.library_id,
+            &self.source,
+            self.index,
+            self.decode_opts,
+            Arc::clone(&self.preview_cache),
+            Arc::clone(&self.cache),
+            self.prefetch_enabled,
+        );
         self.async_switch = AsyncSwitchPool::spawn(
             self.library_id,
             &self.source,
@@ -801,6 +1363,9 @@ impl ImageLibrary {
         if self.notify_hwnd != 0 && self.notify_msg != 0 {
             if let Some(ref pool) = self.thumb_pool {
                 pool.bind_notify(self.notify_hwnd, self.notify_msg);
+            }
+            if let Some(ref prev) = self.preview_pool {
+                prev.bind_notify(self.notify_hwnd, self.notify_msg);
             }
             if let Some(ref sw) = self.async_switch {
                 sw.bind_notify(self.notify_hwnd, self.notify_msg);
@@ -821,6 +1386,9 @@ impl ImageLibrary {
                 if let Ok(mut c) = self.cache.lock() {
                     c.clear();
                 }
+                if let Ok(mut pc) = self.preview_cache.lock() {
+                    pc.clear();
+                }
                 self.respawn_thumb_pool();
             }
         }
@@ -838,6 +1406,9 @@ impl ImageLibrary {
         if let Ok(mut c) = self.cache.lock() {
             c.clear();
         }
+        if let Ok(mut pc) = self.preview_cache.lock() {
+            pc.clear();
+        }
         self.respawn_thumb_pool();
         true
     }
@@ -853,10 +1424,9 @@ impl ImageLibrary {
         }
     }
 
-    /// Removes the current image entry after it has been deleted/recycled, shifts all already-decoded
-    /// RAM caches and thumbnails (`k > deleted_idx -> k - 1`) for zero-flicker instant UI update,
-    /// and loads the next (or previous) image in the folder.
-    /// Returns `Ok(Some(img))` if another image remains, or `Ok(None)` if the folder is now empty.
+    /// Removes the current image entry after it has been deleted/recycled, shifts all 3 tiers
+    /// (Tier 3 FullCache, Tier 2 PreviewCache, Tier 1 ThumbPool) `k > deleted_idx -> k - 1`
+    /// for zero-flicker instant UI update, and loads the next (or previous) image in the folder.
     pub fn remove_current_and_advance(&mut self) -> Result<Option<Arc<DecodedImage>>, String> {
         let deleted_idx = self.index;
         let new_len = match &mut self.source {
@@ -869,8 +1439,12 @@ impl ImageLibrary {
                     if let Ok(mut c) = self.cache.lock() {
                         c.clear();
                     }
+                    if let Ok(mut pc) = self.preview_cache.lock() {
+                        pc.clear();
+                    }
                     self.prefetch_worker = None;
                     self.thumb_pool = None;
+                    self.preview_pool = None;
                     self.async_switch = None;
                     return Ok(None);
                 }
@@ -884,12 +1458,15 @@ impl ImageLibrary {
             }
         };
 
-        // Shift full-image LRU cache so adjacent photos remain 0ms RAM hits!
+        // Shift Tier 3 full-image cache + Tier 2 preview cache so adjacent photos stay 0ms RAM hits!
         if let Ok(mut c) = self.cache.lock() {
             c.remove_and_shift(deleted_idx);
         }
+        if let Ok(mut pc) = self.preview_cache.lock() {
+            pc.remove_and_shift(deleted_idx);
+        }
 
-        // Shift already-decoded thumbnail bitmaps so the Dock NEVER flashes blank placeholders!
+        // Shift Tier 1 Dock thumbnails so the strip NEVER flashes blank placeholders!
         let mut shifted_thumbs = HashMap::new();
         if let Some(ref pool) = self.thumb_pool {
             if let Ok(map) = pool.thumbs.lock() {
@@ -907,7 +1484,7 @@ impl ImageLibrary {
         }
 
         self.respawn_thumb_pool_seeded(shifted_thumbs);
-        self.load_current().map(Some)
+        self.load_current_progressive().map(Some)
     }
 
     pub fn len(&self) -> usize {
@@ -955,6 +1532,47 @@ impl ImageLibrary {
         }
     }
 
+    /// Display-first progressive open for cold start / open new file / drag-and-drop:
+    /// - Compact photos (`<= 1440px` static) decode 100% full-res in a single pass (`is_preview = false`).
+    /// - Large photos (12MP–100MP) or animated files return a crisp `~1440px` Tier 2 WIC preview in ~5-15ms
+    ///   AND immediately trigger background Tier 3 full-res upgrade (`WM_APP_ASYNC_READY`)!
+    pub fn load_current_progressive(&mut self) -> Result<Arc<DecodedImage>, String> {
+        let cur = self.index;
+        if let Ok(mut c) = self.cache.lock() {
+            if let Some(hit) = c.get(cur) {
+                self.spawn_prefetch();
+                return Ok(hit);
+            }
+        }
+        if let Ok(mut pc) = self.preview_cache.lock() {
+            if let Some(hit) = pc.get(cur) {
+                if hit.is_preview {
+                    if let Some(ref sw) = self.async_switch {
+                        sw.request(cur);
+                    }
+                } else {
+                    self.spawn_prefetch();
+                }
+                return Ok(hit);
+            }
+        }
+        let decoded = self.decode_preview_index_direct(cur)?;
+        let is_preview = decoded.is_preview;
+        let arc_img = Arc::new(decoded);
+        if let Ok(mut pc) = self.preview_cache.lock() {
+            pc.insert(cur, Arc::clone(&arc_img));
+        }
+        if !is_preview {
+            if let Ok(mut fc) = self.cache.lock() {
+                fc.insert(cur, Arc::clone(&arc_img));
+            }
+            self.spawn_prefetch();
+        } else if let Some(ref sw) = self.async_switch {
+            sw.request(cur);
+        }
+        Ok(arc_img)
+    }
+
     pub fn load_current(&mut self) -> Result<Arc<DecodedImage>, String> {
         let img = self.load_at(self.index)?;
         self.spawn_prefetch();
@@ -965,7 +1583,29 @@ impl ImageLibrary {
         if let Ok(mut c) = self.cache.lock() {
             c.clear();
         }
+        if let Ok(mut pc) = self.preview_cache.lock() {
+            pc.clear();
+        }
         self.load_current()
+    }
+
+    /// Progressive keyboard/side-button stepping: returns Tier 3 full-res immediately if cached,
+    /// else instant Tier 2 crisp preview (scheduling silent Tier 3 upgrade), or sync load if single item.
+    pub fn step_progressive(&mut self, delta: isize, loop_folder: bool) -> Option<Arc<DecodedImage>> {
+        let count = self.len();
+        if count == 0 {
+            return None;
+        }
+        let next = if loop_folder {
+            ((self.index as isize + delta).rem_euclid(count as isize)) as usize
+        } else {
+            (self.index as isize + delta).clamp(0, count as isize - 1) as usize
+        };
+        let dir: i8 = if delta >= 0 { 1 } else { -1 };
+        if next == self.index && !loop_folder {
+            return self.load_at(self.index).ok();
+        }
+        self.switch_to_progressive(next, dir, false)
     }
 
     pub fn step(&mut self, delta: isize, loop_folder: bool) -> Result<Arc<DecodedImage>, String> {
@@ -978,13 +1618,19 @@ impl ImageLibrary {
         } else {
             (self.index as isize + delta).clamp(0, count as isize - 1) as usize
         };
+        let dir: i8 = if delta >= 0 { 1 } else { -1 };
         if next == self.index && !loop_folder {
             return self.load_at(self.index);
+        }
+        if let Some(ref prev) = self.preview_pool {
+            prev.cancel_urgent();
+            prev.set_focus(next, dir, self.prefetch_enabled);
         }
         if let Some(ref sw) = self.async_switch {
             sw.cancel_pending();
         }
         self.index = next;
+        self.scroll_dir = dir;
         let img = self.load_at(next)?;
         self.spawn_prefetch();
         Ok(img)
@@ -994,10 +1640,17 @@ impl ImageLibrary {
         if self.len() == 0 {
             return Err("当前目录无可查看图片".into());
         }
+        let target = idx.min(self.len() - 1);
+        let dir: i8 = if target >= self.index { 1 } else { -1 };
+        if let Some(ref prev) = self.preview_pool {
+            prev.cancel_urgent();
+            prev.set_focus(target, dir, self.prefetch_enabled);
+        }
         if let Some(ref sw) = self.async_switch {
             sw.cancel_pending();
         }
-        self.index = idx.min(self.len() - 1);
+        self.index = target;
+        self.scroll_dir = dir;
         let img = self.load_at(self.index)?;
         self.spawn_prefetch();
         Ok(img)
@@ -1015,6 +1668,22 @@ impl ImageLibrary {
             c.insert(idx, Arc::clone(&arc_img));
         }
         Ok(arc_img)
+    }
+
+    fn decode_preview_index_direct(&self, idx: usize) -> Result<DecodedImage, String> {
+        match &self.source {
+            SourceKind::Folder { files } => {
+                let p = files.get(idx).ok_or_else(|| "索引越界".to_string())?;
+                decode_preview_file_unlocked(p, PREVIEW_MAX_EDGE, self.decode_opts)
+            }
+            SourceKind::Archive { archive, .. } => {
+                let (name, bytes) = archive
+                    .read_entry(idx)
+                    .map_err(|e| format!("读取压缩包条目失败: {e}"))?;
+                let ext = Path::new(&name).extension().and_then(|s| s.to_str());
+                decode_preview_bytes(&bytes, ext, PREVIEW_MAX_EDGE, self.decode_opts)
+            }
+        }
     }
 
     fn decode_index_direct(&self, idx: usize) -> Result<DecodedImage, String> {
@@ -1042,10 +1711,19 @@ impl ImageLibrary {
             return;
         }
         let cur = self.index;
+        let fwd = self.scroll_dir >= 0;
+        let step = |d: usize, forward: bool| -> usize {
+            if forward {
+                (cur + d) % count
+            } else {
+                (cur + count - (d % count)) % count
+            }
+        };
         let candidates = [
-            (cur + 1) % count,
-            (cur + count - 1) % count,
-            (cur + 2) % count,
+            step(1, fwd),
+            step(2, fwd),
+            step(1, !fwd),
+            step(3, fwd),
         ];
 
         let mut targets = Vec::new();
@@ -1091,6 +1769,17 @@ mod tests {
             }
         }
         std::fs::write(path, buf).unwrap();
+    }
+
+    #[test]
+    fn directional_window_biases_scroll_direction_without_duplicates() {
+        let fwd = build_directional_window(5, 30, 1, 6, 2);
+        assert_eq!(&fwd[..4], &[6, 7, 8, 4]);
+        assert!(!fwd.contains(&5));
+
+        let bwd = build_directional_window(5, 30, -1, 6, 2);
+        assert_eq!(&bwd[..4], &[4, 3, 2, 6]);
+        assert!(!bwd.contains(&5));
     }
 
     #[test]
@@ -1145,6 +1834,57 @@ mod tests {
         let next3 = lib.remove_current_and_advance().unwrap();
         assert!(next3.is_none());
         assert_eq!(lib.len(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_large_photo_progressive_open_returns_preview_then_upgrades_to_full() {
+        let dir = std::env::temp_dir().join(format!(
+            "zero_prog_open_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let big_jpg = dir.join("big_2400x1600.jpg");
+        let rgb = image::RgbImage::from_fn(2400, 1600, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, 80])
+        });
+        image::DynamicImage::ImageRgb8(rgb)
+            .save(&big_jpg)
+            .expect("save 2400x1600 jpeg");
+
+        let mut lib = ImageLibrary::open_with_options(
+            &big_jpg,
+            SortOrder::NaturalName,
+            false,
+            DecodeOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(lib.len(), 1);
+
+        // Step 1: Display-first progressive open returns crisp 1440x960 preview immediately with true 2400x1600 logical dims!
+        let prev = lib.load_current_progressive().expect("progressive open");
+        assert!(prev.is_preview, "large 2400x1600 photo should open via Tier 2 crisp preview first");
+        assert_eq!((prev.width, prev.height), (2400, 1600));
+        assert_eq!((prev.frames[0].width, prev.frames[0].height), (1440, 960));
+
+        // Step 2: Background Tier 3 full-res upgrade finishes automatically even for a 1-file folder!
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut upgraded = None;
+        while std::time::Instant::now() < deadline {
+            if let Some((idx, full, is_full)) = lib.take_ready_async_image() {
+                if idx == 0 && is_full {
+                    upgraded = Some(full);
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let full = upgraded.expect("Tier 3 full-res upgrade should arrive asynchronously");
+        assert!(!full.is_preview);
+        assert_eq!((full.width, full.height), (2400, 1600));
+        assert_eq!((full.frames[0].width, full.frames[0].height), (2400, 1600));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

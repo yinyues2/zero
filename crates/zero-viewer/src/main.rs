@@ -220,6 +220,7 @@ fn run_gpu_self_test(optional_image: Option<&std::path::Path>) -> i32 {
         height: h,
         rgba: src_rgba.clone(),
         delay_ms: 0,
+        has_alpha: false,
     };
     let Ok(readback) = r.render_offscreen_1to1(&frame) else {
         return 11;
@@ -241,6 +242,7 @@ fn run_gpu_self_test(optional_image: Option<&std::path::Path>) -> i32 {
         height: gh,
         rgba: vec![128u8; (gw as usize) * (gh as usize) * 4],
         delay_ms: 0,
+        has_alpha: false,
     };
     if r.upload_frame(&giant, 0, false, false).is_err() {
         return 13;
