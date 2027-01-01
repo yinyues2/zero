@@ -4,7 +4,7 @@
 
 **Windows 11 原生极速无边框图片查看器**
 
-[![Release](https://img.shields.io/badge/Release-v1.2.12-eb457d?style=flat-square)](https://github.com/yinyues2/zero/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v1.2.13-eb457d?style=flat-square)](https://github.com/yinyues2/zero/releases/latest)
 [![Platform](https://img.shields.io/badge/Windows%2011-x64-0078d4?style=flat-square&logo=windows11&logoColor=white)](https://github.com/yinyues2/zero/releases/latest)
 [![Built with Rust](https://img.shields.io/badge/Rust-Direct3D%2011%20%2B%20DComp-dea584?style=flat-square&logo=rust&logoColor=white)](./Cargo.toml)
 [![Formats](https://img.shields.io/badge/Formats-55%2B%20Native%20%2B%20Shell%20Thumbs-16a34a?style=flat-square)](#支持格式全景55-格式原片直出--资源管理器缩略图)
@@ -13,7 +13,7 @@
 
 **简体中文** · [English](./README.en.md)
 
-[⬇️ 下载 v1.2.12 便携绿色版](https://github.com/yinyues2/zero/releases/latest) · [✨ 界面预览](#界面预览) · [🌐 多语言支持](#7-国语言原生适配与实时热切换) · [⌨️ 键鼠操作](#默认键鼠操作) · [🛠️ 从源码构建](#从源码构建)
+[⬇️ 下载 v1.2.13 便携绿色版](https://github.com/yinyues2/zero/releases/latest) · [✨ 界面预览](#界面预览) · [🌐 多语言支持](#7-国语言原生适配与实时热切换) · [⌨️ 键鼠操作](#默认键鼠操作) · [🛠️ 从源码构建](#从源码构建)
 
 <br/>
 
@@ -154,7 +154,14 @@ Zero 首次启动自动识别 Windows 系统显示语言（`GetUserDefaultUILang
 
 - **紧凑原比例中心聚焦缩略图栏（线性惯性余量滑行 · 左右平滑渐隐渐显 · 1 秒顶层浮标 · 跨首尾微抖）**
   - 打开图片默认 100% 纯净无遮挡；鼠标移至底部（`118dp` 舒适触发高度，齐平第二高缩略图，兼顾顺手唤出与画面观感）即唤出居中控制胶囊与无外框、无底部灰影的缩略图栏。
-  - **类苹果相册飞轮滚轮 + 三级分辨率金字塔渐进渲染（低耗零落盘 × 秒开大图 × 满帧紧跟）**：无论**双击冷启动打开新图、拖入超大原图、还是高速甩动缩略图栏**，统一采用 **Tier 1 缩略图（`112px`）→ Tier 2 视口级高清预览（`~1440px`，WIC DCT/硬件缩放 `5~15ms` 清晰先显 + 方向感知预热，严控 `128 MB` 内存）→ Tier 3 100% 原片完全体（后台解码完成后零闪烁原位热替换，严控 `256 MB` 内存）** 与 **`160 MB` GPU 纹理环缓存**；高速滚动彻底解除 `15Hz` 限速实现满帧紧跟，小图（`<= 1440px`）单次直出完全体零重复解码，同时后台全图 Alpha 预检与滑行期延后 Mipmap 将 CPU/显存尖峰压至极低。
+  - **Win11 系统缩略图缓存互补直读 + 三级金字塔零跳帧飞轮（并行冷启动真秒开）**：
+    - 优先通过 Win11 原生 `IShellItemImageFactory`（`SIIGBF_INCACHEONLY`）在 **`0.2~0.5 ms`** 内零锁直读系统自带 `thumbcache_256.db` / `thumbcache_1280.db`（同时直接复用内嵌 `ZeroThumb.dll` 写入系统缓存的 30+ 新增格式，不重复自建磁盘库），未命中时无缝回退至零拷贝 `IWICStream` + WIC DCT/Fant 缩尺快解。
+    - 冷启动双击新图时 **CPU 首图快解、目录扫描与 GPU/DirectComposition 初始化多路并行**，首帧上屏后再启动后台预热池且跳过未展示的欢迎壁纸加载，实现真正点开即现；高速甩动滚轮启用「零跳帧飞行通道」，绝不丢弃刚解好的中间预览，停稳/放大瞬间零闪烁原位热替换 100% 原片（严控 `96 MB` 预览 / `160 MB` 原片 / `128 MB` GPU 纹理环缓存）。
+  - **深度原生 Windows 11 生态融合（真 HDR · 触屏/触控板捏合 · 原生打印 · 云盘防误下载）**：
+    - **Win11 真 HDR（16-bit 浮点 `scRGB`）**：通过 `IDXGIOutput6` 自动识别开启 HDR 的显示器并读取系统 `SDRWhiteLevel` 亮度滑块，浏览 `.exr` / `.hdr` / 浮点 HDR 图片时自动切入 `R16G16B16A16_FLOAT` 广色域高动态范围输出（UI 自动做精确 sRGB→scRGB 白点校准绝不发灰，普通 SDR 屏零开销自动旁路）。
+    - **触控板 & 触屏双指捏合缩放**：原生响应 Win11 精密触控板连续捏合与 `WM_POINTER`（`PT_TOUCH`）触屏双指捏合缩放 + 双指平移，缩放中心严丝合缝锁定于双指中点。
+    - **Win11 原生「打印图片」向导（`Ctrl+P`）**：直接调用系统 `photowiz.dll` COM 向导，55+ 全格式与旋转图均自动无损转交系统原生打印界面。
+    - **OneDrive / iCloud 云占位文件保护**：后台缩略图与预热池自动识别 `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS`，对未下载的云端按需文件只读系统缓存、绝不误触发批量拉取云端流量。
   - **紧凑自然间距 + 100% 原比例不裁剪 + 左右边缘柔和渐隐渐显**：所有相邻缩略图保持紧凑均匀间距（横图、竖图自然衔接无空洞）；底部缩略图同步启用 WIC 硬件缩尺快路径（打开大目录载入速度提升 4~6 倍）；两侧进出视界的缩略图均伴随不透明度与轻柔等比缩放平滑渐隐、渐显（零生硬跳变、零半截残片）。
   - **永久居中聚焦，1 秒顶层柔和渐显**：当前照片始终锁定正中放大、小白点固定于正中下方；快速划过缩略图不改变缩放、不闪烁弹出文件名，仅在悬停单张缩略图 **1 秒**后于最高缩略图顶部上方柔和渐显序号与文件名（置顶层级零遮挡），移开或滚动即平滑渐隐（等待期间零 CPU 占用）。
   - **首尾循环与跨界微抖**：默认开启首尾循环（支持右键菜单与 `F5 → 浏览` 开关）——开启时视觉无首尾断点、小目录不重复渲染分身，并在跨过「末张 ↔ 首张」时仅由缩略图栏给出清晰阻尼微抖提示（主图丝毫不动）；关闭循环时首张与末张依然稳居正中、外侧自然留空。
@@ -201,7 +208,7 @@ Zero 首次启动自动识别 Windows 系统显示语言（`GetUserDefaultUILang
 
 ## 快速上手
 
-1. 前往 [GitHub Releases](https://github.com/yinyues2/zero/releases/latest) 下载 `Zero-v1.2.12-win11-x64.zip`（便携绿色版，解压即用，不写后台服务）。
+1. 前往 [GitHub Releases](https://github.com/yinyues2/zero/releases/latest) 下载 `Zero-v1.2.13-win11-x64.zip`（便携绿色版，解压即用，不写后台服务）。
 2. 双击运行 `Zero.exe`，或直接将图片、文件夹、`.cbz`/`.zip` 拖入窗口即可查看。后续更新可在 **`F5 → 关于 → 检查更新`** 一键自动升级，无需手动覆盖，原有 `zero.toml` 完整保留并自动兼容新版。
 3. 如需开启右键菜单「在 Zero 中打开」、设为 Windows 默认看图程序或补全资源管理器缺失格式缩略图，按 `F5` 打开「设置 → 关联」一键开关（仅当前用户 `HKCU`，无需管理员权限，关闭即零残留清理）。
 
@@ -214,6 +221,7 @@ Zero 首次启动自动识别 Windows 系统显示语言（`GetUserDefaultUILang
 | 操作 | 默认功能 |
 | :--- | :--- |
 | **滚轮上 / 下** | 画面上：类地图 64 位纯浮点光标锚定无抖动整窗放大 / 缩小（无论左右上下放大或缩小，鼠标下像素严丝合缝零漂移）；悬停缩略图栏：慢滚精准切图、快滚触发类苹果相册飞轮惯性滑行（反向即刹停） |
+| **触控板 / 触屏双指捏合** | Win11 精密触控板连续无级捏合缩放，触屏支持原生双指中点锚定捏合缩放与双指平移 |
 | **滚轮中键单击** | 立即关闭并释放退出 |
 | **鼠标上侧键 / 下侧键** | 下一张 / 上一张（支持一键互换或改绑） |
 | **左键按住拖动** | 窗口模式拖动（`8px` 四边磁吸，`Shift` 跳过）；拖拽窗口四边/四角缩放同样支持四边磁吸；全屏/超屏内平移 |
@@ -227,7 +235,7 @@ Zero 首次启动自动识别 Windows 系统显示语言（`GetUserDefaultUILang
 | **`Tab`** | 显隐左上角分组图片信息浮层（HUD） |
 | **`Space` / `,` / `.`** | 动图播放暂停 / 上一帧 / 下一帧（仅动图生效） |
 | **`Esc`** | 优先关闭设置/浮层/文件列表，无浮层时立即退出 |
-| **`Ctrl+T` / `Ctrl+C` / `Ctrl+Shift+C` / `Ctrl+E` / `Delete`** | 窗口置顶 / 复制图片 / 复制路径 / 资源管理器定位文件 / 移至回收站（亦可在底部栏垃圾箱图标一键删除） |
+| **`Ctrl+T` / `Ctrl+C` / `Ctrl+Shift+C` / `Ctrl+E` / `Ctrl+P` / `Delete`** | 窗口置顶 / 复制图片 / 复制路径 / 资源管理器定位 / Win11 原生打印 / 移至回收站（亦可在底部栏垃圾箱一键删除） |
 
 ---
 

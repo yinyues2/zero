@@ -4,7 +4,7 @@
 
 **Ultra-Fast Native Borderless Image Viewer for Windows 11**
 
-[![Release](https://img.shields.io/badge/Release-v1.2.12-eb457d?style=flat-square)](https://github.com/yinyues2/zero/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v1.2.13-eb457d?style=flat-square)](https://github.com/yinyues2/zero/releases/latest)
 [![Platform](https://img.shields.io/badge/Windows%2011-x64-0078d4?style=flat-square&logo=windows11&logoColor=white)](https://github.com/yinyues2/zero/releases/latest)
 [![Built with Rust](https://img.shields.io/badge/Rust-Direct3D%2011%20%2B%20DComp-dea584?style=flat-square&logo=rust&logoColor=white)](./Cargo.toml)
 [![Formats](https://img.shields.io/badge/Formats-55%2B%20Native%20%2B%20Shell%20Thumbs-16a34a?style=flat-square)](#supported-formats-55-formats--explorer-thumbnails)
@@ -13,7 +13,7 @@
 
 [简体中文](./README.md) · **English**
 
-[⬇️ Download v1.2.12 Portable](https://github.com/yinyues2/zero/releases/latest) · [✨ Screenshots](#screenshots) · [🌐 Languages](#7-languages-with-os-auto-detection) · [⌨️ Controls](#default-mouse--keyboard-controls) · [🛠️ Build from Source](#build-from-source)
+[⬇️ Download v1.2.13 Portable](https://github.com/yinyues2/zero/releases/latest) · [✨ Screenshots](#screenshots) · [🌐 Languages](#7-languages-with-os-auto-detection) · [⌨️ Controls](#default-mouse--keyboard-controls) · [🛠️ Build from Source](#build-from-source)
 
 <br/>
 
@@ -154,7 +154,14 @@ On first launch, Zero automatically detects your Windows UI language (`GetUserDe
 
 - **Compact Center-Locked Thumbnail Strip (Inertial Momentum Glide · Smooth Edge Fade · Topmost 1s Pill)**:
   - Move into the comfortable lower-edge trigger zone (`118dp`, aligned with the 2nd-tallest thumbnail height) to reveal the centered control capsule and borderless, shadowless thumbnail strip.
-  - **Apple Photos-Style Flywheel Scrubbing + 3-Tier Progressive Resolution Pyramid (Zero Disk Cache, Instant Large-Photo Open)**: Whether **opening a brand-new 24MP–50MP photo (cold start / drag-and-drop) or flicking rapidly through the thumbnail strip**, Zero runs a unified **3-tier pyramid** — **Tier 1 (`112px` Dock thumb, WIC fast-scaled)** → **Tier 2 (`~1440px` crisp viewport preview via Windows 11 WIC DCT/Fant scaler in `5–15ms` + directional pre-warmer, capped at `128 MB` RAM)** → **Tier 3 (100% lossless full original upgraded silently in-place with zero flash, capped at `256 MB` RAM)** — paired with a **`160 MB` GPU texture ring cache**, background alpha detection, and deferred mipmaps during fast flight for unthrottled 60–120Hz scrubbing and instant opening with minimal CPU/GPU draw.
+  - **Windows 11 Native Thumbnail Cache Integration + Zero-Skip Flywheel + Parallel Cold-Start**:
+    - Queries Windows 11's built-in `thumbcache_256.db` & `thumbcache_1280.db` directly via `IShellItemImageFactory` (`SIIGBF_INCACHEONLY`, **`0.2–0.5 ms`**, zero file locks — seamlessly sharing cached thumbnails for both native formats and all 30+ extra formats provided by embedded `ZeroThumb.dll` with zero duplicate disk database!), falling back cleanly to zero-copy `IWICStream` + WIC DCT/Fant scaling on misses.
+    - **Parallel Zero-Contention Cold Start**: First-image preview decode, sibling directory scan, and D3D11/DirectComposition initialization execute in parallel while deferring background warmers until after `ShowWindow()` and skipping welcome wallpaper decoding when opening an image. High-speed flywheel scrubbing uses a **zero-skip flight delivery channel** that never drops freshly completed intermediate previews, then silently upgrades in-place to 100% lossless full-res (`96 MB` Preview / `160 MB` Full / `128 MB` GPU texture ring cache).
+  - **Deep Windows 11 Native Integration (True HDR · Pinch-to-Zoom · Native Print · Cloud Guard)**:
+    - **True 16-bit Float `scRGB` HDR Pipeline**: Detects Windows 11 HDR monitors via `IDXGIOutput6` and calibrates to the exact OS `SDRWhiteLevel` slider — automatically promoting `.exr`, `.hdr`, and floating-point WIC HDR images to `R16G16B16A16_FLOAT` scRGB with calibrated sRGB→scRGB UI compositing (zero overhead on SDR displays).
+    - **Precision Touchpad & Touchscreen Two-Finger Pinch Zoom**: Smooth continuous pinch-to-zoom for Windows 11 Precision Touchpads (`MK_CONTROL` fractional wheel) and native `WM_POINTER` (`PT_TOUCH`) touchscreens with midpoint-anchored zoom & two-finger pan.
+    - **Native Windows 11 Print Pictures Wizard (`Ctrl+P`)**: Invokes `photowiz.dll` directly via COM (`CLSID_PrintPhotosDropTarget`), supporting all 55+ formats and rotated views seamlessly.
+    - **OneDrive / iCloud Cloud Placeholder Guard**: Automatically detects `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS` so background thumbnail/preview warmers never trigger surprise cloud downloads.
   - **Tight Natural Spacing + 100% Uncropped Aspect + Smooth Edge Fade-In & Fade-Out**: Adjacent landscape and portrait photos flow naturally with tight uniform spacing, 4–6× faster Dock thumbnail loading via WIC scaled decode, and smooth opacity + subtle scale edge dissolve on entering/exiting cards.
   - **Calm Hover & Topmost 1-Second Fade Pill**: The active photo stays locked dead-center as the largest thumbnail with the white indicator dot fixed beneath it. Gliding across thumbnails never wobbles sizes or flashes text; resting on any card for **1.0 second** smoothly fades in its index & filename pill strictly above the tallest thumbnail (topmost Z-layer, zero occlusion), and moving away or scrolling smoothly fades it out (`0.00%` idle CPU while waiting).
   - **Seamless Loop Mode**: Enabled by default (toggle in Context Menu → Browse or `F5 → Browse`). Wraps seamlessly with zero duplicate clones on small folders and plays a clear damped micro-shake strictly on the thumbnail strip when crossing `#last ↔ #first` (main photo stays rock-still); when disabled, the first and last photos stay centered with a clean empty outer half.
@@ -189,7 +196,7 @@ On first launch, Zero automatically detects your Windows UI language (`GetUserDe
 
 ## Quick Start
 
-1. Download `Zero-v1.2.12-win11-x64.zip` from [GitHub Releases](https://github.com/yinyues2/zero/releases/latest) (portable, no installer, no background service).
+1. Download `Zero-v1.2.13-win11-x64.zip` from [GitHub Releases](https://github.com/yinyues2/zero/releases/latest) (portable, no installer, no background service).
 2. Extract anywhere and launch `Zero.exe`, or drag & drop any image, folder, or `.cbz`/`.zip` archive onto the window. Future updates can be installed in one click via **`F5 → About → Check Updates`** while preserving your `zero.toml`.
 3. Press `F5 → System` to toggle **"Open with Zero"** in Explorer's context menu, Windows Default App registration, or missing-format Explorer thumbnails (`HKCU`-only, no admin required, cleanly removed when turned off).
 
@@ -202,6 +209,7 @@ Every mouse button and hotkey is customizable via dropdowns in **`F5 → Control
 | Input | Default Action |
 | :--- | :--- |
 | **Wheel Up / Down** | On image: map-style 64-bit cursor-pinned whole-window zoom in / out (zero parabolic wobble, follows cursor accurately on all sides); over thumbnail strip: exact single-notch step when slow, speed-amplified flywheel coasting when flicked fast |
+| **Touchpad / Touch Pinch** | Continuous Windows 11 Precision Touchpad pinch zoom, plus native `WM_POINTER` touchscreen two-finger midpoint pinch zoom & pan |
 | **Middle Click** | Exit immediately and release all resources |
 | **Side Button Up / Down** | Next / Previous image (swappable in Settings) |
 | **Left Hold + Drag** | Borderless window drag & edge/corner resize (magnetic 4-edge snapping, hold `Shift` to bypass), or pan when zoomed past screen |
@@ -215,7 +223,7 @@ Every mouse button and hotkey is customizable via dropdowns in **`F5 → Control
 | **`Tab`** | Toggle top-left grouped Image Info HUD |
 | **`Space` / `,` / `.`** | Play/Pause / Previous Frame / Next Frame (animated images) |
 | **`Esc`** | Close active panel/overlay, or exit immediately |
-| **`Ctrl+T` / `Ctrl+C` / `Ctrl+Shift+C` / `Ctrl+E` / `Delete`** | Always on Top / Copy Image / Copy Path / Reveal in Explorer / Move to Recycle Bin (also via bottom-bar trash icon) |
+| **`Ctrl+T` / `Ctrl+C` / `Ctrl+Shift+C` / `Ctrl+E` / `Ctrl+P` / `Delete`** | Always on Top / Copy Image / Copy Path / Reveal in Explorer / Win11 Native Print / Move to Recycle Bin (also via bottom-bar trash icon) |
 
 ---
 

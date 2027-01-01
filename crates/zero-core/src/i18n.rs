@@ -257,6 +257,8 @@ pub struct Strings {
     pub menu_bg_white: &'static str,
     pub menu_fullscreen: &'static str,
     pub menu_set_wallpaper: &'static str,
+    pub menu_print_image: &'static str,
+    pub toast_print_failed: &'static str,
     pub menu_delete_file: &'static str,
     pub toast_deleted_recycle: &'static str,
     pub toast_delete_failed: &'static str,
@@ -502,6 +504,7 @@ pub fn action_display(action: Action, lang: UiLang) -> &'static str {
             Action::ReopenCurrent => "重新加载",
             Action::ContextMenu => "右键菜单",
             Action::SetWallpaper => "设为墙纸",
+            Action::PrintImage => "打印图片",
             Action::DeleteFile => "移至回收站",
             Action::None => "无动作",
         },
@@ -541,6 +544,7 @@ pub fn action_display(action: Action, lang: UiLang) -> &'static str {
             Action::ReopenCurrent => "Reload",
             Action::ContextMenu => "Context Menu",
             Action::SetWallpaper => "Set Wallpaper",
+            Action::PrintImage => "Print Image",
             Action::DeleteFile => "Move to Recycle Bin",
             Action::None => "None",
         },
@@ -580,6 +584,7 @@ pub fn action_display(action: Action, lang: UiLang) -> &'static str {
             Action::ReopenCurrent => "再読み込み",
             Action::ContextMenu => "メニュー",
             Action::SetWallpaper => "壁紙に設定",
+            Action::PrintImage => "画像を印刷",
             Action::DeleteFile => "ゴミ箱へ移動",
             Action::None => "なし",
         },
@@ -619,6 +624,7 @@ pub fn action_display(action: Action, lang: UiLang) -> &'static str {
             Action::ReopenCurrent => "다시 불러오기",
             Action::ContextMenu => "컨텍스트 메뉴",
             Action::SetWallpaper => "배경화면 설정",
+            Action::PrintImage => "이미지 인쇄",
             Action::DeleteFile => "휴지통으로 이동",
             Action::None => "없음",
         },
@@ -658,6 +664,7 @@ pub fn action_display(action: Action, lang: UiLang) -> &'static str {
             Action::ReopenCurrent => "Recargar",
             Action::ContextMenu => "Menú contextual",
             Action::SetWallpaper => "Establecer fondo",
+            Action::PrintImage => "Imprimir imagen",
             Action::DeleteFile => "Mover a la papelera",
             Action::None => "Ninguno",
         },
@@ -697,6 +704,7 @@ pub fn action_display(action: Action, lang: UiLang) -> &'static str {
             Action::ReopenCurrent => "Recharger",
             Action::ContextMenu => "Menu contextuel",
             Action::SetWallpaper => "Fond d'écran",
+            Action::PrintImage => "Imprimer l'image",
             Action::DeleteFile => "Mettre à la corbeille",
             Action::None => "Aucun",
         },
@@ -736,6 +744,7 @@ pub fn action_display(action: Action, lang: UiLang) -> &'static str {
             Action::ReopenCurrent => "Обновить",
             Action::ContextMenu => "Меню ПКМ",
             Action::SetWallpaper => "Сделать обоями",
+            Action::PrintImage => "Печать",
             Action::DeleteFile => "В корзину",
             Action::None => "Нет",
         },
@@ -821,6 +830,8 @@ static STR_ZH_CN: Strings = Strings {
     menu_bg_white: "纯白底",
     menu_fullscreen: "全屏",
     menu_set_wallpaper: "设为墙纸...",
+    menu_print_image: "打印...",
+    toast_print_failed: "无法打开打印向导",
     menu_delete_file: "移至回收站",
     toast_deleted_recycle: "已移至回收站",
     toast_delete_failed: "删除失败",
@@ -1098,6 +1109,8 @@ static STR_EN: Strings = Strings {
     menu_bg_white: "Pure White",
     menu_fullscreen: "Fullscreen",
     menu_set_wallpaper: "Set as Wallpaper...",
+    menu_print_image: "Print...",
+    toast_print_failed: "Failed to open Print wizard",
     menu_delete_file: "Move to Recycle Bin",
     toast_deleted_recycle: "Moved to Recycle Bin",
     toast_delete_failed: "Delete failed",
@@ -1375,6 +1388,8 @@ static STR_JA: Strings = Strings {
     menu_bg_white: "白背景",
     menu_fullscreen: "全画面",
     menu_set_wallpaper: "壁紙に設定...",
+    menu_print_image: "印刷...",
+    toast_print_failed: "印刷ウィザードを開けませんでした",
     menu_delete_file: "ゴミ箱へ移動",
     toast_deleted_recycle: "ゴミ箱へ移動しました",
     toast_delete_failed: "削除に失敗しました",
@@ -1652,6 +1667,8 @@ static STR_KO: Strings = Strings {
     menu_bg_white: "흰색 배경",
     menu_fullscreen: "전체 화면",
     menu_set_wallpaper: "배경화면으로 설정...",
+    menu_print_image: "인쇄...",
+    toast_print_failed: "인쇄 마법사를 열 수 없습니다",
     menu_delete_file: "휴지통으로 이동",
     toast_deleted_recycle: "휴지통으로 이동함",
     toast_delete_failed: "삭제 실패",
@@ -1929,6 +1946,8 @@ static STR_ES: Strings = Strings {
     menu_bg_white: "Blanco puro",
     menu_fullscreen: "Pantalla completa",
     menu_set_wallpaper: "Establecer como fondo...",
+    menu_print_image: "Imprimir...",
+    toast_print_failed: "No se pudo abrir el asistente de impresión",
     menu_delete_file: "Mover a la papelera",
     toast_deleted_recycle: "Movido a la papelera",
     toast_delete_failed: "Error al eliminar",
@@ -2206,6 +2225,8 @@ static STR_FR: Strings = Strings {
     menu_bg_white: "Blanc pur",
     menu_fullscreen: "Plein écran",
     menu_set_wallpaper: "Définir comme fond d'écran...",
+    menu_print_image: "Imprimer...",
+    toast_print_failed: "Impossible d'ouvrir l'assistant d'impression",
     menu_delete_file: "Mettre à la corbeille",
     toast_deleted_recycle: "Déplacé vers la corbeille",
     toast_delete_failed: "Échec de la suppression",
@@ -2483,6 +2504,8 @@ static STR_RU: Strings = Strings {
     menu_bg_white: "Белый фон",
     menu_fullscreen: "Полный экран",
     menu_set_wallpaper: "Сделать обоями...",
+    menu_print_image: "Печать...",
+    toast_print_failed: "Не удалось открыть мастер печати",
     menu_delete_file: "В корзину",
     toast_deleted_recycle: "Перемещено в корзину",
     toast_delete_failed: "Ошибка удаления",
@@ -2709,6 +2732,8 @@ mod tests {
             assert!(!s.shell_ctx_verb.is_empty());
             assert!(!s.prefs_header.is_empty());
             assert!(!s.menu_set_wallpaper.is_empty());
+            assert!(!s.menu_print_image.is_empty());
+            assert!(!s.toast_print_failed.is_empty());
             assert!(!s.menu_delete_file.is_empty());
             assert!(!s.toast_deleted_recycle.is_empty());
             assert!(!s.toast_delete_failed.is_empty());
@@ -2729,6 +2754,7 @@ mod tests {
             }
             assert!(!action_display(Action::ToggleFullscreen, lang).is_empty());
             assert!(!action_display(Action::SetWallpaper, lang).is_empty());
+            assert!(!action_display(Action::PrintImage, lang).is_empty());
             assert!(!action_display(Action::DeleteFile, lang).is_empty());
             assert!(!action_display(Action::None, lang).is_empty());
         }

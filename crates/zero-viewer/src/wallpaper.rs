@@ -1614,6 +1614,7 @@ mod tests {
                 rgba,
                 delay_ms: 0,
                 has_alpha: true,
+                hdr_rgba16f: None,
             }],
             format_name: "PNG".into(),
             color_info: "sRGB".into(),

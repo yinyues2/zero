@@ -6,14 +6,14 @@ use std::time::Instant;
 use image::codecs::gif::GifDecoder;
 use image::{AnimationDecoder, ImageFormat, ImageReader};
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_ContainerFormatHeif, GUID_WICPixelFormat32bppRGBA,
-    IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant,
-    WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
+    CLSID_WICImagingFactory, GUID_ContainerFormatHeif, GUID_WICPixelFormat128bppRGBAFloat,
+    GUID_WICPixelFormat32bppRGBA, GUID_WICPixelFormat64bppRGBAHalf, IWICImagingFactory,
+    WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
+    WICDecodeMetadataCacheOnDemand,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
-use windows::Win32::UI::Shell::SHCreateMemStream;
 
 use crate::archive::MemoryArchive;
 use crate::color_exif::{apply_icc_to_srgb_rgba, apply_orientation, extract_exif, extract_jpeg_icc, ExifSummary};
@@ -29,6 +29,87 @@ pub struct DecodedFrame {
     pub delay_ms: u32,
     /// Pre-computed transparency flag (computed on background decode thread so UI thread never scans millions of pixels).
     pub has_alpha: bool,
+    /// Optional true linear scRGB IEEE-754 `f16` RGBA pixels (`width * height * 4` u16s) for HDR formats
+    /// (OpenEXR, Radiance HDR, floating-point WIC HDR). Used automatically on Windows 11 HDR monitors!
+    pub hdr_rgba16f: Option<Vec<u16>>,
+}
+
+/// Exact IEEE-754 binary32 -> binary16 (half-precision float) bit encoder for `DXGI_FORMAT_R16G16B16A16_FLOAT`.
+#[inline]
+pub fn f32_to_f16_bits(val: f32) -> u16 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let frac = bits & 0x007F_FFFF;
+
+    if exp == 255 {
+        if frac != 0 {
+            return sign | 0x7E00;
+        }
+        return sign | 0x7C00;
+    }
+
+    let unbiased = exp - 127;
+    if unbiased > 15 {
+        return sign | 0x7BFF; // Clamp to max finite f16 (65504.0) to avoid Inf blooms on GPU
+    }
+    if unbiased < -24 {
+        return sign;
+    }
+    if unbiased < -14 {
+        let mant = frac | 0x0080_0000;
+        let shift = (-14 - unbiased) + 13;
+        let half_mant = (mant + (1u32 << (shift - 1))) >> shift;
+        return sign | (half_mant as u16);
+    }
+
+    let half_exp = ((unbiased + 15) as u16) << 10;
+    let half_frac = ((frac + 0x0000_1000) >> 13) as u16;
+    if half_frac >= 0x0400 {
+        let next_exp = (unbiased + 16) as u16;
+        if next_exp >= 31 {
+            return sign | 0x7BFF;
+        }
+        return sign | (next_exp << 10);
+    }
+    sign | half_exp | half_frac
+}
+
+fn apply_orientation_u16_rgba(
+    buf: Vec<u16>,
+    w: u32,
+    h: u32,
+    orientation: u32,
+) -> (Vec<u16>, u32, u32) {
+    if orientation <= 1 || orientation > 8 || w == 0 || h == 0 {
+        return (buf, w, h);
+    }
+    let wu = w as usize;
+    let hu = h as usize;
+    let (nw, nh) = if (5..=8).contains(&orientation) {
+        (hu, wu)
+    } else {
+        (wu, hu)
+    };
+    let mut out = vec![0u16; nw * nh * 4];
+    for y in 0..hu {
+        for x in 0..wu {
+            let (dx, dy) = match orientation {
+                2 => (wu - 1 - x, y),
+                3 => (wu - 1 - x, hu - 1 - y),
+                4 => (x, hu - 1 - y),
+                5 => (y, x),
+                6 => (hu - 1 - y, x),
+                7 => (hu - 1 - y, wu - 1 - x),
+                8 => (y, wu - 1 - x),
+                _ => (x, y),
+            };
+            let si = (y * wu + x) * 4;
+            let di = (dy * nw + dx) * 4;
+            out[di..di + 4].copy_from_slice(&buf[si..si + 4]);
+        }
+    }
+    (out, nw as u32, nh as u32)
 }
 
 #[derive(Debug, Clone)]
@@ -354,6 +435,7 @@ fn decode_svg(bytes: &[u8], target_max_edge: Option<u32>) -> Result<DecodedImage
             rgba,
             delay_ms: 0,
             has_alpha,
+            hdr_rgba16f: None,
         }],
         format_name: "SVG".to_string(),
         color_info: "sRGB Vector".to_string(),
@@ -414,6 +496,7 @@ pub fn rasterize_svg_region(
         rgba,
         delay_ms: 0,
         has_alpha,
+        hdr_rgba16f: None,
     })
 }
 
@@ -482,6 +565,7 @@ fn decode_jxl(bytes: &[u8], opts: DecodeOptions) -> Result<DecodedImage, String>
             rgba,
             delay_ms: 0,
             has_alpha,
+            hdr_rgba16f: None,
         }],
         format_name: "JPEG XL".to_string(),
         color_info,
@@ -536,6 +620,7 @@ fn decode_gif(bytes: &[u8]) -> Result<DecodedImage, String> {
             rgba: raw_rgba,
             delay_ms,
             has_alpha,
+            hdr_rgba16f: None,
         });
     }
     if frames.len() == 1 {
@@ -645,6 +730,7 @@ fn decode_png_or_apng(bytes: &[u8], opts: DecodeOptions) -> Result<DecodedImage,
                     rgba: snap,
                     delay_ms,
                     has_alpha,
+                    hdr_rgba16f: None,
                 });
 
                 match dispose {
@@ -708,6 +794,7 @@ fn decode_png_or_apng(bytes: &[u8], opts: DecodeOptions) -> Result<DecodedImage,
             rgba,
             delay_ms: 0,
             has_alpha,
+            hdr_rgba16f: None,
         }],
         format_name: "PNG".to_string(),
         color_info,
@@ -880,6 +967,7 @@ fn decode_webp(bytes: &[u8], opts: DecodeOptions) -> Result<DecodedImage, String
                 rgba,
                 delay_ms: if delay < 10 { 100 } else { delay },
                 has_alpha: frame_alpha,
+                hdr_rgba16f: None,
             });
         }
         if !frames.is_empty() {
@@ -931,6 +1019,7 @@ fn decode_webp(bytes: &[u8], opts: DecodeOptions) -> Result<DecodedImage, String
             rgba,
             delay_ms: 0,
             has_alpha: frame_alpha,
+            hdr_rgba16f: None,
         }],
         format_name: "WebP".to_string(),
         color_info,
@@ -1147,6 +1236,7 @@ fn decode_psd(bytes: &[u8]) -> Result<DecodedImage, String> {
             rgba,
             delay_ms: 0,
             has_alpha,
+            hdr_rgba16f: None,
         }],
         format_name: if is_psb { "PSB" } else { "PSD" }.to_string(),
         color_info: format!("{depth}-bit Composite"),
@@ -1363,21 +1453,27 @@ fn decode_via_image_crate(bytes: &[u8], ext: &str, opts: DecodeOptions) -> Resul
 
     let dyn_img = reader.decode().map_err(|e| format!("解码失败: {e}"))?;
 
-    let (w, h, mut rgba, mut color_info) = if matches!(format, Some(ImageFormat::OpenExr | ImageFormat::Hdr)) {
+    let (w, h, mut rgba, mut hdr_rgba16f, mut color_info) = if matches!(format, Some(ImageFormat::OpenExr | ImageFormat::Hdr)) {
         let f32_img = dyn_img.to_rgba32f();
         let (w, h) = f32_img.dimensions();
-        let mut out = vec![255u8; (w as usize) * (h as usize) * 4];
+        let px_count = (w as usize) * (h as usize);
+        let mut out = vec![255u8; px_count * 4];
+        let mut hdr16 = vec![0u16; px_count * 4];
         for (i, px) in f32_img.pixels().enumerate() {
             out[i * 4] = linear_to_srgb_u8(px[0]);
             out[i * 4 + 1] = linear_to_srgb_u8(px[1]);
             out[i * 4 + 2] = linear_to_srgb_u8(px[2]);
             out[i * 4 + 3] = float_to_u8(px[3]);
+            hdr16[i * 4] = f32_to_f16_bits(px[0]);
+            hdr16[i * 4 + 1] = f32_to_f16_bits(px[1]);
+            hdr16[i * 4 + 2] = f32_to_f16_bits(px[2]);
+            hdr16[i * 4 + 3] = f32_to_f16_bits(px[3].clamp(0.0, 1.0));
         }
-        (w, h, out, "Linear Float → sRGB".to_string())
+        (w, h, out, Some(hdr16), "Linear Float HDR (scRGB)".to_string())
     } else {
         let rgba8 = dyn_img.to_rgba8();
         let (w, h) = rgba8.dimensions();
-        (w, h, rgba8.into_raw(), "sRGB".to_string())
+        (w, h, rgba8.into_raw(), None, "sRGB".to_string())
     };
 
     if opts.enable_icc && format == Some(ImageFormat::Jpeg) {
@@ -1390,6 +1486,10 @@ fn decode_via_image_crate(bytes: &[u8], ext: &str, opts: DecodeOptions) -> Resul
 
     let exif = extract_exif(bytes);
     let (rgba, w, h) = if opts.enable_exif_orient {
+        if let Some(h16) = hdr_rgba16f.take() {
+            let (rh16, _, _) = apply_orientation_u16_rgba(h16, w, h, exif.orientation);
+            hdr_rgba16f = Some(rh16);
+        }
         apply_orientation(rgba, w, h, exif.orientation)
     } else {
         (rgba, w, h)
@@ -1407,6 +1507,7 @@ fn decode_via_image_crate(bytes: &[u8], ext: &str, opts: DecodeOptions) -> Resul
             rgba,
             delay_ms: 0,
             has_alpha,
+            hdr_rgba16f,
         }],
         format_name,
         color_info,
@@ -1544,6 +1645,7 @@ fn decode_dds_uncompressed(bytes: &[u8]) -> Result<DecodedImage, String> {
             rgba,
             delay_ms: 0,
             has_alpha,
+            hdr_rgba16f: None,
         }],
         format_name: "DDS".to_string(),
         color_info,
@@ -1659,17 +1761,22 @@ fn is_heif_or_avif_container(bytes: &[u8]) -> bool {
     false
 }
 
-/// Zero-lock Windows 11 WIC decoder using `SHCreateMemStream` (unlocks HEIC, HEIF, AVIF, JXR, WDP, installed RAW codecs).
+/// Zero-lock, zero-copy Windows 11 WIC decoder using `IWICStream::InitializeFromMemory`
+/// (eliminates `SHCreateMemStream` full-file heap duplication; preserves 16-bit float HDR when present).
 fn decode_via_wic_memstream(bytes: &[u8], ext: &str, opts: DecodeOptions) -> Result<DecodedImage, String> {
     if bytes.is_empty() || bytes.len() > u32::MAX as usize {
         return Err("WIC 输入大小越界".into());
     }
     let factory = get_thread_wic_factory()?;
     unsafe {
-        let stream = SHCreateMemStream(Some(bytes))
-            .ok_or_else(|| "SHCreateMemStream 失败".to_string())?;
+        let wic_stream = factory
+            .CreateStream()
+            .map_err(|e| format!("WIC Stream 创建失败: {e}"))?;
+        wic_stream
+            .InitializeFromMemory(bytes)
+            .map_err(|e| format!("WIC 零拷贝流初始化失败: {e}"))?;
         let decoder = factory
-            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+            .CreateDecoderFromStream(&wic_stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
             .map_err(|e| format!("WIC 解码器打开失败: {e}"))?;
         let frame = decoder
             .GetFrame(0)
@@ -1682,6 +1789,42 @@ fn decode_via_wic_memstream(bytes: &[u8], ext: &str, opts: DecodeOptions) -> Res
             .map_err(|e| format!("WIC 获取尺寸失败: {e}"))?;
         if w == 0 || h == 0 {
             return Err("WIC 返回空尺寸".into());
+        }
+
+        // Preserve true linear floating-point HDR pixels for HDR JXR / floating-point WIC images!
+        let native_fmt = frame.GetPixelFormat().ok();
+        let is_float_hdr = matches!(
+            native_fmt,
+            Some(fmt) if fmt == GUID_WICPixelFormat64bppRGBAHalf || fmt == GUID_WICPixelFormat128bppRGBAFloat
+        );
+        let mut hdr_rgba16f: Option<Vec<u16>> = None;
+        if is_float_hdr {
+            if let Ok(hdr_conv) = factory.CreateFormatConverter() {
+                if hdr_conv
+                    .Initialize(
+                        &frame,
+                        &GUID_WICPixelFormat64bppRGBAHalf,
+                        WICBitmapDitherTypeNone,
+                        None,
+                        0.0,
+                        WICBitmapPaletteTypeCustom,
+                    )
+                    .is_ok()
+                {
+                    if let Some(stride16) = w.checked_mul(8) {
+                        if let Some(total_bytes16) = (stride16 as usize).checked_mul(h as usize) {
+                            let mut raw16 = vec![0u8; total_bytes16];
+                            if hdr_conv.CopyPixels(std::ptr::null(), stride16, &mut raw16).is_ok() {
+                                let u16_buf: Vec<u16> = raw16
+                                    .chunks_exact(2)
+                                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                                    .collect();
+                                hdr_rgba16f = Some(u16_buf);
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         let converter = factory
@@ -1718,6 +1861,10 @@ fn decode_via_wic_memstream(bytes: &[u8], ext: &str, opts: DecodeOptions) -> Res
 
         let exif = extract_exif(bytes);
         let (rgba, w, h) = if opts.enable_exif_orient && !wic_auto_oriented {
+            if let Some(h16) = hdr_rgba16f.take() {
+                let (rh16, _, _) = apply_orientation_u16_rgba(h16, w, h, exif.orientation);
+                hdr_rgba16f = Some(rh16);
+            }
             apply_orientation(rgba, w, h, exif.orientation)
         } else {
             (rgba, w, h)
@@ -1726,6 +1873,11 @@ fn decode_via_wic_memstream(bytes: &[u8], ext: &str, opts: DecodeOptions) -> Res
             "WIC".to_string()
         } else {
             format!("{} (WIC)", ext.to_ascii_uppercase())
+        };
+        let color_info = if hdr_rgba16f.is_some() {
+            "HDR scRGB (WIC)".to_string()
+        } else {
+            "sRGB (WIC)".to_string()
         };
 
         let has_alpha = !matches!(ext, "jpg" | "jpeg" | "jfif" | "jpe" | "jfi" | "bmp" | "dib")
@@ -1739,9 +1891,10 @@ fn decode_via_wic_memstream(bytes: &[u8], ext: &str, opts: DecodeOptions) -> Res
                 rgba,
                 delay_ms: 0,
                 has_alpha,
+                hdr_rgba16f,
             }],
             format_name: label,
-            color_info: "sRGB (WIC)".to_string(),
+            color_info,
             exif,
             source_bytes: 0,
             decode_ms: 0.0,
@@ -1893,10 +2046,14 @@ fn decode_via_wic_scaled(
     }
     let factory = get_thread_wic_factory()?;
     unsafe {
-        let stream = SHCreateMemStream(Some(bytes))
-            .ok_or_else(|| "SHCreateMemStream 失败".to_string())?;
+        let wic_stream = factory
+            .CreateStream()
+            .map_err(|e| format!("WIC Stream 创建失败: {e}"))?;
+        wic_stream
+            .InitializeFromMemory(bytes)
+            .map_err(|e| format!("WIC 零拷贝流初始化失败: {e}"))?;
         let decoder = factory
-            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+            .CreateDecoderFromStream(&wic_stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
             .map_err(|e| format!("WIC 解码器打开失败: {e}"))?;
         let frame = decoder
             .GetFrame(0)
@@ -2013,6 +2170,7 @@ fn decode_via_wic_scaled(
                 rgba,
                 delay_ms: 0,
                 has_alpha,
+                hdr_rgba16f: None,
             }],
             format_name,
             color_info,
@@ -2099,6 +2257,7 @@ pub fn decode_preview_bytes(
                         rgba,
                         delay_ms: 0,
                         has_alpha,
+                        hdr_rgba16f: None,
                     }],
                     format_name: "GIF".to_string(),
                     color_info: "sRGB".to_string(),
@@ -2922,5 +3081,15 @@ mod tests {
             .expect("full decode");
         assert!(!full.is_preview);
         assert_eq!((full.width, full.height), (preview.width, preview.height));
+    }
+
+    #[test]
+    fn f32_to_f16_bits_matches_ieee754_half_float() {
+        assert_eq!(f32_to_f16_bits(0.0), 0x0000);
+        assert_eq!(f32_to_f16_bits(1.0), 0x3C00);
+        assert_eq!(f32_to_f16_bits(-2.0), 0xC000);
+        assert_eq!(f32_to_f16_bits(0.5), 0x3800);
+        assert_eq!(f32_to_f16_bits(4.0), 0x4400);
+        assert_eq!(f32_to_f16_bits(100_000.0), 0x7BFF);
     }
 }

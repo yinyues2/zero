@@ -15,6 +15,7 @@ pub const CMD_COPY_IMAGE: u32 = 1005;
 pub const CMD_SET_WALLPAPER: u32 = 1006;
 pub const CMD_REVEAL_EXPLORER: u32 = 1007;
 pub const CMD_DELETE_FILE: u32 = 1008;
+pub const CMD_PRINT_IMAGE: u32 = 1009;
 
 pub const CMD_PREV_IMAGE: u32 = 1010;
 pub const CMD_NEXT_IMAGE: u32 = 1011;
@@ -250,6 +251,7 @@ pub fn show_context_menu(
                 MenuEntry::item(CMD_OPEN_FILE, t.menu_open_file, "F3"),
                 MenuEntry::item(CMD_COPY_IMAGE, t.menu_copy_image, "Ctrl+C"),
                 MenuEntry::item(CMD_SET_WALLPAPER, t.menu_set_wallpaper, ""),
+                MenuEntry::item(CMD_PRINT_IMAGE, t.menu_print_image, "Ctrl+P"),
                 MenuEntry::item(CMD_REVEAL_EXPLORER, t.menu_reveal_file, "Ctrl+E"),
             ];
             if st.can_delete {

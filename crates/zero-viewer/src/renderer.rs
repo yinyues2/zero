@@ -4,6 +4,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use windows::core::Interface;
+use windows::Win32::Devices::Display::{
+    DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
+    DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL,
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
+};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
@@ -24,10 +30,10 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11BlendState, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext,
     ID3D11PixelShader, ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
     ID3D11Texture2D, ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET,
-    D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_DESC, D3D11_BLEND_OP_ADD, D3D11_BLEND_SRC_ALPHA,
-    D3D11_BLEND_SRC_COLOR, D3D11_BLEND_ZERO, D3D11_BUFFER_DESC, D3D11_COLOR_WRITE_ENABLE_ALL,
-    D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_READ, D3D11_CPU_ACCESS_WRITE,
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE,
+    D3D11_BLEND_OP_ADD, D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_SRC_COLOR, D3D11_BLEND_ZERO,
+    D3D11_BUFFER_DESC, D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_READ,
+    D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
     D3D11_FILTER_MIN_MAG_MIP_POINT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
     D3D11_MAP_WRITE_DISCARD, D3D11_RENDER_TARGET_BLEND_DESC, D3D11_RESOURCE_MISC_GENERATE_MIPS,
     D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_SHADER_RESOURCE_VIEW_DESC,
@@ -43,19 +49,24 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
-    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+    DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
+    DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIDevice, IDXGIDevice1, IDXGIFactory2, IDXGIFactory5, IDXGISurface, IDXGISwapChain1,
-    IDXGISwapChain2, DXGI_FEATURE_PRESENT_ALLOW_TEARING, DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING,
-    DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
-    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
-    DXGI_SWAP_EFFECT_DISCARD, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    IDXGIDevice, IDXGIDevice1, IDXGIFactory2, IDXGIFactory5, IDXGIOutput6, IDXGISurface,
+    IDXGISwapChain1, IDXGISwapChain2, IDXGISwapChain3, DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+    DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+    DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
+    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_DISCARD,
+    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromWindow, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::Threading::WaitForSingleObject;
 
-use zero_core::{DecodedFrame, ThemeTone, UiLang, UiTheme};
+use zero_core::{f32_to_f16_bits, DecodedFrame, ThemeTone, UiLang, UiTheme};
 
 use crate::glass::{draw_glass_text, GlassPipeline, GlassQuad, SceneBackdropKey};
 use crate::osc::{
@@ -125,9 +136,9 @@ pub struct GpuTile {
     pub srv: ID3D11ShaderResourceView,
 }
 
-/// Bounded GPU texture ring cache ceiling (160 MB VRAM / 12 entries max) for 0.05ms back-and-forth scrubbing.
-const GPU_TEX_CACHE_MAX_ENTRIES: usize = 12;
-const GPU_TEX_CACHE_MAX_BYTES: usize = 160 * 1024 * 1024;
+/// Bounded GPU texture ring cache ceiling (128 MB VRAM / 10 entries max) for 0.05ms back-and-forth scrubbing.
+const GPU_TEX_CACHE_MAX_ENTRIES: usize = 10;
+const GPU_TEX_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GpuTexKey {
@@ -135,6 +146,7 @@ pub struct GpuTexKey {
     pub img_idx: usize,
     pub frame_idx: usize,
     pub is_preview: bool,
+    pub is_hdr: bool,
     pub rot: u8,
     pub flip_h: bool,
     pub flip_v: bool,
@@ -151,6 +163,7 @@ pub struct TileGrid {
     /// Backing GPU texture pixel height.
     pub img_h: u32,
     pub is_preview: bool,
+    pub is_hdr: bool,
     pub has_mips: bool,
     pub approx_vram_bytes: usize,
     pub tiles: Vec<GpuTile>,
@@ -200,6 +213,7 @@ pub struct Renderer {
     ps: ID3D11PixelShader,
     corner_mask_ps: ID3D11PixelShader,
     blend_multiply: ID3D11BlendState,
+    blend_alpha_over: ID3D11BlendState,
     cb: ID3D11Buffer,
     samp_point: ID3D11SamplerState,
     samp_linear: ID3D11SamplerState,
@@ -213,6 +227,13 @@ pub struct Renderer {
     gpu_tex_order: VecDeque<GpuTexKey>,
     gpu_tex_map: HashMap<GpuTexKey, Arc<TileGrid>>,
     gpu_tex_bytes: usize,
+    hwnd: HWND,
+    monitor_hdr_enabled: bool,
+    hdr_sdr_scale: f32,
+    hdr_swapchain_active: bool,
+    hdr_ui_tex: Option<ID3D11Texture2D>,
+    hdr_ui_srv: Option<ID3D11ShaderResourceView>,
+    hdr_ui_d2d_bmp: Option<ID2D1Bitmap1>,
     glass: GlassPipeline,
     width: u32,
     height: u32,
@@ -227,6 +248,9 @@ impl Drop for Renderer {
                 dc.SetTarget(None);
             }
             self.d2d_target_bmp = None;
+            self.hdr_ui_d2d_bmp = None;
+            self.hdr_ui_srv = None;
+            self.hdr_ui_tex = None;
             if let Some(h) = self.frame_wait_handle.take() {
                 if !h.is_invalid() && !h.0.is_null() {
                     let _ = CloseHandle(h);
@@ -305,6 +329,24 @@ impl Renderer {
                 .map_err(|e| format!("CreateBlendState(multiply) 失败: {e}"))?;
             let blend_multiply = blend_multiply.ok_or("Multiply BlendState 为空")?;
 
+            // Premultiplied alpha-over blend state for compositing Direct2D UI onto scRGB HDR backbuffers
+            let mut over_desc = D3D11_BLEND_DESC::default();
+            over_desc.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+                BlendEnable: true.into(),
+                SrcBlend: D3D11_BLEND_ONE,
+                DestBlend: D3D11_BLEND_INV_SRC_ALPHA,
+                BlendOp: D3D11_BLEND_OP_ADD,
+                SrcBlendAlpha: D3D11_BLEND_ONE,
+                DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA,
+                BlendOpAlpha: D3D11_BLEND_OP_ADD,
+                RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+            };
+            let mut blend_alpha_over = None;
+            device
+                .CreateBlendState(&over_desc, Some(&mut blend_alpha_over))
+                .map_err(|e| format!("CreateBlendState(alpha_over) 失败: {e}"))?;
+            let blend_alpha_over = blend_alpha_over.ok_or("AlphaOver BlendState 为空")?;
+
             let cb_desc = D3D11_BUFFER_DESC {
                 ByteWidth: size_of::<ViewCB>() as u32,
                 Usage: D3D11_USAGE_DYNAMIC,
@@ -379,6 +421,7 @@ impl Renderer {
                 ps,
                 corner_mask_ps,
                 blend_multiply,
+                blend_alpha_over,
                 cb,
                 samp_point,
                 samp_linear,
@@ -392,6 +435,13 @@ impl Renderer {
                 gpu_tex_order: VecDeque::new(),
                 gpu_tex_map: HashMap::new(),
                 gpu_tex_bytes: 0,
+                hwnd: HWND::default(),
+                monitor_hdr_enabled: false,
+                hdr_sdr_scale: 1.0,
+                hdr_swapchain_active: false,
+                hdr_ui_tex: None,
+                hdr_ui_srv: None,
+                hdr_ui_d2d_bmp: None,
                 glass,
                 width: 1,
                 height: 1,
@@ -405,23 +455,27 @@ impl Renderer {
         &self,
         width: u32,
         height: u32,
-    ) -> Result<(IDXGISwapChain1, u32, Option<HANDLE>), String> {
+        use_hdr_scrgb: bool,
+    ) -> Result<(IDXGISwapChain1, u32, Option<HANDLE>, bool), String> {
         let factory = self
             .dxgi_factory
             .as_ref()
             .ok_or_else(|| "IDXGIFactory2 未初始化".to_string())?;
+        let fmt = if use_hdr_scrgb {
+            DXGI_FORMAT_R16G16B16A16_FLOAT
+        } else {
+            DXGI_FORMAT_B8G8R8A8_UNORM
+        };
         let desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: width.max(1),
             Height: height.max(1),
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            Format: fmt,
             Stereo: false.into(),
             SampleDesc: DXGI_SAMPLE_DESC {
                 Count: 1,
                 Quality: 0,
             },
             BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-            // FLIP_DISCARD + BufferCount=2 minimizes VRAM and avoids FLIP_SEQUENTIAL backbuffer-preservation copies,
-            // while hardware VBlank pacing is strictly locked 1:1 via DwmFlush + high-res waitable timer!
             BufferCount: 2,
             Scaling: DXGI_SCALING_STRETCH,
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
@@ -442,6 +496,17 @@ impl Renderer {
                     .CreateSwapChainForComposition(&self.device, &desc, None)
                     .map_err(|e| format!("CreateSwapChainForComposition 失败: {e}"))?,
             };
+            let mut hdr_ok = false;
+            if use_hdr_scrgb {
+                if let Ok(sc3) = swap_chain.cast::<IDXGISwapChain3>() {
+                    if sc3
+                        .SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)
+                        .is_ok()
+                    {
+                        hdr_ok = true;
+                    }
+                }
+            }
             let mut wait_h = None;
             if used_flags != 0 {
                 if let Ok(sc2) = swap_chain.cast::<IDXGISwapChain2>() {
@@ -452,7 +517,263 @@ impl Renderer {
                     }
                 }
             }
-            Ok((swap_chain, used_flags, wait_h))
+            Ok((swap_chain, used_flags, wait_h, hdr_ok))
+        }
+    }
+
+    /// Detect whether the monitor hosting `hwnd` currently has Windows 11 HDR enabled (`IDXGIOutput6`)
+    /// and query its exact Windows 11 SDR Content Brightness Slider (`sdr_white_nits / 80.0`).
+    pub fn refresh_display_hdr_info(&mut self, hwnd: HWND) {
+        self.hwnd = hwnd;
+        let mut hdr_on = false;
+        let mut sdr_scale = 2.5f32;
+
+        unsafe {
+            let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            if let Some(ref factory) = self.dxgi_factory {
+                let mut ai = 0u32;
+                'outer: while let Ok(adapter) = factory.EnumAdapters1(ai) {
+                    let mut oi = 0u32;
+                    while let Ok(output) = adapter.EnumOutputs(oi) {
+                        if let Ok(out6) = output.cast::<IDXGIOutput6>() {
+                            if let Ok(desc1) = out6.GetDesc1() {
+                                if desc1.Monitor == hmon {
+                                    hdr_on = desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+                                    break 'outer;
+                                }
+                            }
+                        }
+                        oi += 1;
+                    }
+                    ai += 1;
+                }
+            }
+
+            if hdr_on {
+                let mut mi = MONITORINFOEXW::default();
+                mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+                if GetMonitorInfoW(hmon, &mut mi.monitorInfo as *mut _).as_bool() {
+                    let mut path_count = 0u32;
+                    let mut mode_count = 0u32;
+                    if GetDisplayConfigBufferSizes(
+                        QDC_ONLY_ACTIVE_PATHS,
+                        &mut path_count,
+                        &mut mode_count,
+                    )
+                    .0 == 0
+                    {
+                        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+                        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+                        if QueryDisplayConfig(
+                            QDC_ONLY_ACTIVE_PATHS,
+                            &mut path_count,
+                            paths.as_mut_ptr(),
+                            &mut mode_count,
+                            modes.as_mut_ptr(),
+                            None,
+                        )
+                        .0 == 0
+                        {
+                            for p in &paths[..path_count as usize] {
+                                let mut src_name = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+                                src_name.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+                                src_name.header.size = size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
+                                src_name.header.adapterId = p.sourceInfo.adapterId;
+                                src_name.header.id = p.sourceInfo.id;
+                                if DisplayConfigGetDeviceInfo(&mut src_name.header) == 0
+                                    && src_name.viewGdiDeviceName == mi.szDevice
+                                {
+                                    let mut sdr = DISPLAYCONFIG_SDR_WHITE_LEVEL::default();
+                                    sdr.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
+                                    sdr.header.size = size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32;
+                                    sdr.header.adapterId = p.targetInfo.adapterId;
+                                    sdr.header.id = p.targetInfo.id;
+                                    if DisplayConfigGetDeviceInfo(&mut sdr.header) == 0
+                                        && sdr.SDRWhiteLevel > 0
+                                    {
+                                        sdr_scale = (sdr.SDRWhiteLevel as f32 / 1000.0).clamp(1.0, 6.0);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        self.monitor_hdr_enabled = hdr_on;
+        self.hdr_sdr_scale = sdr_scale;
+    }
+
+    /// Seamlessly promote/demote the DirectComposition SwapChain between lean 8-bit SDR (`B8G8R8A8_UNORM`)
+    /// and 16-bit floating-point scRGB HDR (`R16G16B16A16_FLOAT`) strictly when displaying true HDR images
+    /// on a Windows 11 HDR monitor (zero overhead on SDR monitors or normal 8-bit photos!).
+    fn sync_hdr_swapchain(&mut self, want_hdr: bool) {
+        let target_hdr = want_hdr && self.monitor_hdr_enabled && self.has_dcomp();
+        if target_hdr == self.hdr_swapchain_active {
+            return;
+        }
+        let w = self.width.max(1);
+        let h = self.height.max(1);
+        if let Ok((new_sc, used_flags, new_wait_h, hdr_ok)) =
+            self.create_dcomp_swapchain(w, h, target_hdr)
+        {
+            if target_hdr && !hdr_ok {
+                return;
+            }
+            unsafe {
+                if let Some(ref dc) = self.d2d_ctx {
+                    dc.SetTarget(None);
+                }
+                self.d2d_target_bmp = None;
+                self.hdr_ui_d2d_bmp = None;
+                self.hdr_ui_srv = None;
+                self.hdr_ui_tex = None;
+                self.context.OMSetRenderTargets(None, None);
+                self.rtv = None;
+                if let Some(old_h) = self.frame_wait_handle.take() {
+                    if !old_h.is_invalid() && !old_h.0.is_null() {
+                        let _ = CloseHandle(old_h);
+                    }
+                }
+            }
+            self.swap_chain = Some(new_sc);
+            self.swap_chain_flags = used_flags;
+            self.frame_wait_handle = new_wait_h;
+            self.hdr_swapchain_active = target_hdr;
+            if self.rebuild_rtv().is_ok() {
+                if let (Some(ref visual), Some(ref sc), Some(ref dcomp)) =
+                    (&self.dcomp_visual, &self.swap_chain, &self.dcomp_device)
+                {
+                    unsafe {
+                        let _ = visual.SetContent(sc);
+                        let _ = dcomp.Commit();
+                    }
+                }
+            }
+        }
+    }
+
+    fn ensure_hdr_ui_surface(&mut self) -> Result<(), String> {
+        let w = self.width.max(1);
+        let h = self.height.max(1);
+        let need_new = match &self.hdr_ui_tex {
+            Some(tex) => unsafe {
+                let mut d = D3D11_TEXTURE2D_DESC::default();
+                tex.GetDesc(&mut d);
+                d.Width != w || d.Height != h
+            },
+            None => true,
+        };
+        if !need_new && self.hdr_ui_srv.is_some() && self.hdr_ui_d2d_bmp.is_some() {
+            return Ok(());
+        }
+        unsafe {
+            if let Some(ref dc) = self.d2d_ctx {
+                dc.SetTarget(None);
+            }
+            self.hdr_ui_d2d_bmp = None;
+            self.hdr_ui_srv = None;
+            self.hdr_ui_tex = None;
+
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut tex = None;
+            self.device
+                .CreateTexture2D(&desc, None, Some(&mut tex))
+                .map_err(|e| format!("HDR UI tex 失败: {e}"))?;
+            let tex = tex.ok_or("HDR UI tex 为空")?;
+            let mut srv = None;
+            self.device
+                .CreateShaderResourceView(&tex, None, Some(&mut srv))
+                .map_err(|e| format!("HDR UI SRV 失败: {e}"))?;
+            let surface: IDXGISurface = tex.cast().map_err(|e| format!("HDR UI surface 失败: {e}"))?;
+            if let Some(ref dc) = self.d2d_ctx {
+                let props = D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                    bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                    ..Default::default()
+                };
+                if let Ok(bmp) = dc.CreateBitmapFromDxgiSurface(&surface, Some(&props)) {
+                    self.hdr_ui_d2d_bmp = Some(bmp);
+                }
+            }
+            self.hdr_ui_tex = Some(tex);
+            self.hdr_ui_srv = srv;
+        }
+        Ok(())
+    }
+
+    fn composite_hdr_ui_overlay(&self, rtv: &ID3D11RenderTargetView) {
+        let Some(ref ui_srv) = self.hdr_ui_srv else {
+            return;
+        };
+        let vp_w = self.width.max(1) as f32;
+        let vp_h = self.height.max(1) as f32;
+        let cb_data = ViewCB {
+            viewport_size: [vp_w, vp_h, 0.0, self.hdr_sdr_scale],
+            quad_rect: [0.0, 0.0, vp_w, vp_h],
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            tex_params: [vp_w, vp_h, 1.0, 1.0],
+            bg_color: [0.0, 0.0, 0.0, 3.0],
+            uv_clamp: [0.0, 0.0, 1.0, 1.0],
+        };
+        unsafe {
+            let vp = D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: vp_w,
+                Height: vp_h,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            self.context.RSSetViewports(Some(&[vp]));
+            self.context.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+            self.context.OMSetBlendState(&self.blend_alpha_over, None, 0xFFFF_FFFF);
+            self.context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            self.context.IASetInputLayout(None);
+            self.context.VSSetShader(&self.vs, None);
+            self.context.PSSetShader(&self.ps, None);
+            self.context.VSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
+            self.context.PSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
+            self.context.PSSetSamplers(
+                0,
+                Some(&[Some(self.samp_point.clone()), Some(self.samp_linear.clone())]),
+            );
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            if self
+                .context
+                .Map(&self.cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
+                .is_ok()
+            {
+                std::ptr::copy_nonoverlapping(
+                    &cb_data as *const ViewCB as *const u8,
+                    mapped.pData as *mut u8,
+                    size_of::<ViewCB>(),
+                );
+                self.context.Unmap(&self.cb, 0);
+            }
+            self.context.PSSetShaderResources(0, Some(&[Some(ui_srv.clone())]));
+            self.context.Draw(4, 0);
+            self.context.PSSetShaderResources(0, Some(&[None]));
+            self.context.OMSetBlendState(None, None, 0xFFFF_FFFF);
+            self.context.OMSetRenderTargets(None, None);
         }
     }
 
@@ -472,9 +793,10 @@ impl Renderer {
                 .GetParent()
                 .map_err(|e| format!("获取 IDXGIFactory2 失败: {e}"))?;
             self.dxgi_factory = Some(factory.clone());
+            self.refresh_display_hdr_info(hwnd);
 
             if use_dcomp {
-                let (swap_chain, used_flags, wait_h) = self.create_dcomp_swapchain(width, height)?;
+                let (swap_chain, used_flags, wait_h, _) = self.create_dcomp_swapchain(width, height, false)?;
 
                 let dcomp_device: IDCompositionDevice = DCompositionCreateDevice(&dxgi_device)
                     .map_err(|e| format!("DCompositionCreateDevice 失败: {e}"))?;
@@ -612,6 +934,9 @@ impl Renderer {
                 dc.SetTarget(None);
             }
             self.d2d_target_bmp = None;
+            self.hdr_ui_d2d_bmp = None;
+            self.hdr_ui_srv = None;
+            self.hdr_ui_tex = None;
             self.rtv = None;
             let Some(ref sc) = self.swap_chain else {
                 return Ok(());
@@ -670,12 +995,16 @@ impl Renderer {
                 old_wait_handle: None,
             });
         }
-        let (new_sc, used_flags, new_wait_h) = self.create_dcomp_swapchain(w, h)?;
+        let (new_sc, used_flags, new_wait_h, _) =
+            self.create_dcomp_swapchain(w, h, self.hdr_swapchain_active)?;
         unsafe {
             if let Some(ref dc) = self.d2d_ctx {
                 dc.SetTarget(None);
             }
             self.d2d_target_bmp = None;
+            self.hdr_ui_d2d_bmp = None;
+            self.hdr_ui_srv = None;
+            self.hdr_ui_tex = None;
             self.context.OMSetRenderTargets(None, None);
             self.rtv = None;
         }
@@ -801,8 +1130,20 @@ impl Renderer {
             (logical_orig_w.max(1), logical_orig_h.max(1))
         };
 
+        let use_hdr_tex = self.monitor_hdr_enabled
+            && !is_preview
+            && frame.hdr_rgba16f.is_some()
+            && frame.width <= SINGLE_TEX_MAX
+            && frame.height <= SINGLE_TEX_MAX
+            && rot == 0
+            && !flip_h
+            && !flip_v;
+        let cache_key = cache_key.map(|mut k| {
+            k.is_hdr = use_hdr_tex;
+            k
+        });
+
         if let Some(k) = cache_key {
-            // Never downgrade a cached full-res texture back to a Tier 2 preview!
             let full_k = GpuTexKey {
                 is_preview: false,
                 ..k
@@ -827,24 +1168,49 @@ impl Renderer {
             }
         }
 
-        let (rgba_owned, img_w, img_h) = if rot == 0 && !flip_h && !flip_v {
-            (None, frame.width, frame.height)
+        let grid = if use_hdr_tex {
+            let h16 = frame.hdr_rgba16f.as_deref().unwrap();
+            let tile = self.create_tile_texture_hdr16f(h16, frame.width, frame.height, with_mips, frame.has_alpha)?;
+            let base_bytes = (frame.width as usize)
+                .saturating_mul(frame.height as usize)
+                .saturating_mul(8);
+            let approx_vram_bytes = if with_mips {
+                base_bytes.saturating_add(base_bytes / 3)
+            } else {
+                base_bytes
+            };
+            Arc::new(TileGrid {
+                grid_id: NEXT_RESOURCE_ID.fetch_add(1, Ordering::Relaxed),
+                logical_w,
+                logical_h,
+                img_w: frame.width,
+                img_h: frame.height,
+                is_preview: false,
+                is_hdr: true,
+                has_mips: with_mips,
+                approx_vram_bytes,
+                tiles: vec![tile],
+            })
         } else {
-            let (rot_buf, nw, nh) =
-                transform_rgba(&frame.rgba, frame.width, frame.height, rot, flip_h, flip_v);
-            (Some(rot_buf), nw, nh)
+            let (rgba_owned, img_w, img_h) = if rot == 0 && !flip_h && !flip_v {
+                (None, frame.width, frame.height)
+            } else {
+                let (rot_buf, nw, nh) =
+                    transform_rgba(&frame.rgba, frame.width, frame.height, rot, flip_h, flip_v);
+                (Some(rot_buf), nw, nh)
+            };
+            let src = rgba_owned.as_deref().unwrap_or(&frame.rgba);
+            Arc::new(self.build_tile_grid_ex(
+                src,
+                img_w,
+                img_h,
+                logical_w,
+                logical_h,
+                frame.has_alpha,
+                is_preview,
+                with_mips,
+            )?)
         };
-        let src = rgba_owned.as_deref().unwrap_or(&frame.rgba);
-        let grid = Arc::new(self.build_tile_grid_ex(
-            src,
-            img_w,
-            img_h,
-            logical_w,
-            logical_h,
-            frame.has_alpha,
-            is_preview,
-            with_mips,
-        )?);
         if let Some(k) = cache_key {
             // Drop stale preview texture for the same slot once full-res lands!
             if !k.is_preview {
@@ -1073,6 +1439,7 @@ impl Renderer {
                 img_w,
                 img_h,
                 is_preview,
+                is_hdr: false,
                 has_mips: with_mips,
                 approx_vram_bytes,
                 tiles: vec![tile],
@@ -1111,10 +1478,89 @@ impl Renderer {
             img_w,
             img_h,
             is_preview,
+            is_hdr: false,
             has_mips: with_mips,
             approx_vram_bytes,
             tiles,
         })
+    }
+
+    fn create_tile_texture_hdr16f(
+        &self,
+        hdr_rgba16f: &[u16],
+        tex_w: u32,
+        tex_h: u32,
+        with_mips: bool,
+        has_alpha: bool,
+    ) -> Result<GpuTile, String> {
+        unsafe {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: tex_w,
+                Height: tex_h,
+                MipLevels: if with_mips { 0 } else { 1 },
+                ArraySize: 1,
+                Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: if with_mips {
+                    (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32
+                } else {
+                    D3D11_BIND_SHADER_RESOURCE.0 as u32
+                },
+                CPUAccessFlags: 0,
+                MiscFlags: if with_mips {
+                    D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32
+                } else {
+                    0
+                },
+            };
+            let mut tex = None;
+            self.device
+                .CreateTexture2D(&desc, None, Some(&mut tex))
+                .map_err(|e| format!("CreateTexture2D(HDR16F {tex_w}x{tex_h}) 失败: {e}"))?;
+            let tex = tex.ok_or("HDR16F Texture2D 为空")?;
+            self.context.UpdateSubresource(
+                &tex,
+                0,
+                None,
+                hdr_rgba16f.as_ptr() as *const _,
+                tex_w * 8,
+                0,
+            );
+            let srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+                ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_SRV {
+                        MostDetailedMip: 0,
+                        MipLevels: if with_mips { u32::MAX } else { 1 },
+                    },
+                },
+            };
+            let mut srv = None;
+            self.device
+                .CreateShaderResourceView(&tex, Some(&srv_desc), Some(&mut srv))
+                .map_err(|e| format!("CreateShaderResourceView(HDR16F) 失败: {e}"))?;
+            let srv = srv.ok_or("HDR16F SRV 为空")?;
+            if with_mips {
+                self.context.GenerateMips(&srv);
+            }
+            Ok(GpuTile {
+                x: 0,
+                y: 0,
+                w: tex_w,
+                h: tex_h,
+                tex_w,
+                tex_h,
+                u0: 0.0,
+                v0: 0.0,
+                u1: 1.0,
+                v1: 1.0,
+                has_alpha,
+                _tex: tex,
+                srv,
+            })
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1264,14 +1710,18 @@ impl Renderer {
         mut prefs: Option<&mut EmbeddedPrefs>,
         mut wallpaper_crop: Option<&mut EmbeddedWallpaperCrop>,
     ) -> Result<(), String> {
-        let Some(rtv) = self.rtv.clone() else {
-            return Ok(());
-        };
         let ui_theme = osc.map(|o| o.ui_theme).unwrap_or(UiTheme::LightCard);
         let is_glass = ui_theme == UiTheme::LiquidGlass;
         let dpr = osc.map(|o| o.dpi_scale.clamp(1.0, 2.5)).unwrap_or(1.0);
         let has_image = self.current_grid.is_some();
         let has_modal = prefs.is_some() || wallpaper_crop.is_some();
+        let want_hdr_sc = has_image
+            && !has_modal
+            && self.current_grid.as_ref().map(|g| g.is_hdr).unwrap_or(false);
+        self.sync_hdr_swapchain(want_hdr_sc);
+        let Some(rtv) = self.rtv.clone() else {
+            return Ok(());
+        };
 
         let osc_layout = osc.map(OscLayout::compute);
         let osd_anim = osc.map(|o| o.osd_anim).unwrap_or(1.0);
@@ -1429,7 +1879,7 @@ impl Renderer {
                     }
                 }
             }
-        } else if (!has_image && is_glass) || !glass_quads.is_empty() {
+        } else if !self.hdr_swapchain_active && ((!has_image && is_glass) || !glass_quads.is_empty()) {
             // Frosted blur / optical Liquid Glass pass with stationary backdrop mip-pyramid caching!
             self.glass.ensure_targets(&self.device, self.width, self.height)?;
             if has_image {
@@ -1830,8 +2280,17 @@ impl Renderer {
                         (mip as f32, mw, mh, sc, md)
                     };
 
+                    let hdr_mode_w = if self.hdr_swapchain_active {
+                        if grid.is_hdr {
+                            -self.hdr_sdr_scale
+                        } else {
+                            self.hdr_sdr_scale
+                        }
+                    } else {
+                        0.0
+                    };
                     let cb_data = ViewCB {
-                        viewport_size: [vp_w as f32, vp_h as f32, mip_level, 0.0],
+                        viewport_size: [vp_w as f32, vp_h as f32, mip_level, hdr_mode_w],
                         quad_rect: [
                             cl_l as f32,
                             cl_t as f32,
@@ -1976,9 +2435,13 @@ impl Renderer {
             }
         }
 
+        if self.hdr_swapchain_active {
+            let _ = self.ensure_hdr_ui_surface();
+        }
+
         unsafe {
             // Ensure cached Direct2D target bitmap exists (reused across frames; cleared before ResizeBuffers!)
-            if self.d2d_ctx.is_some() && self.d2d_target_bmp.is_none() {
+            if !self.hdr_swapchain_active && self.d2d_ctx.is_some() && self.d2d_target_bmp.is_none() {
                 if let (Some(ref dc), Ok(surface)) = (&self.d2d_ctx, sc.GetBuffer::<IDXGISurface>(0)) {
                     let bmp_props = D2D1_BITMAP_PROPERTIES1 {
                         pixelFormat: D2D1_PIXEL_FORMAT {
@@ -2218,6 +2681,22 @@ impl Renderer {
                 }
             };
 
+            if self.hdr_swapchain_active {
+                if let (Some(ref dc), Some(ref hdr_bmp)) = (&self.d2d_ctx, &self.hdr_ui_d2d_bmp) {
+                    dc.SetTarget(hdr_bmp);
+                    dc.BeginDraw();
+                    dc.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+                    let rt_ref: ID2D1RenderTarget = dc.cast().unwrap();
+                    draw_content(&rt_ref);
+                    let _ = dc.EndDraw(None, None);
+                    dc.SetTarget(None);
+                }
+                if let Some(ref rtv) = self.rtv {
+                    self.composite_hdr_ui_overlay(rtv);
+                }
+                return Ok(());
+            }
+
             if let (Some(ref dc), Some(ref bmp)) = (&self.d2d_ctx, &self.d2d_target_bmp) {
                 dc.SetTarget(bmp);
                 dc.BeginDraw();
@@ -2250,6 +2729,115 @@ impl Renderer {
             let _ = rt.EndDraw(None, None);
             Ok(())
         }
+    }
+
+    /// Headless GPU self-test verifying 16-bit floating-point scRGB HDR pipeline preserves uncapped >1.0 radiance!
+    pub fn self_test_hdr_shader(&self) -> Result<(), String> {
+        let w = 16u32;
+        let h = 16u32;
+        let mut hdr_px = Vec::with_capacity((w * h * 4) as usize);
+        for _ in 0..(w * h) {
+            hdr_px.push(f32_to_f16_bits(2.5));
+            hdr_px.push(f32_to_f16_bits(0.5));
+            hdr_px.push(f32_to_f16_bits(0.0));
+            hdr_px.push(f32_to_f16_bits(1.0));
+        }
+        let tile = self.create_tile_texture_hdr16f(&hdr_px, w, h, false, false)?;
+        unsafe {
+            let rt_desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut rt_tex = None;
+            self.device
+                .CreateTexture2D(&rt_desc, None, Some(&mut rt_tex))
+                .map_err(|e| format!("HDR self-test RT 失败: {e}"))?;
+            let rt_tex = rt_tex.ok_or("HDR self-test RT 为空")?;
+            let mut rtv = None;
+            self.device
+                .CreateRenderTargetView(&rt_tex, None, Some(&mut rtv))
+                .map_err(|e| format!("HDR self-test RTV 失败: {e}"))?;
+            let rtv = rtv.ok_or("HDR self-test RTV 为空")?;
+
+            let vp = D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: w as f32,
+                Height: h as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            let cb_data = ViewCB {
+                viewport_size: [w as f32, h as f32, 0.0, -2.5],
+                quad_rect: [0.0, 0.0, w as f32, h as f32],
+                uv_rect: [0.0, 0.0, 1.0, 1.0],
+                tex_params: [w as f32, h as f32, 1.0, 2.0],
+                bg_color: [0.0, 0.0, 0.0, 0.0],
+                uv_clamp: [0.0, 0.0, 1.0, 1.0],
+            };
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context
+                .Map(&self.cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
+                .map_err(|e| format!("HDR CB Map 失败: {e}"))?;
+            std::ptr::copy_nonoverlapping(
+                &cb_data as *const ViewCB as *const u8,
+                mapped.pData as *mut u8,
+                size_of::<ViewCB>(),
+            );
+            self.context.Unmap(&self.cb, 0);
+
+            self.context.OMSetBlendState(None, None, 0xFFFF_FFFF);
+            self.context.RSSetViewports(Some(&[vp]));
+            self.context.OMSetRenderTargets(Some(&[Some(rtv)]), None);
+            self.context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            self.context.IASetInputLayout(None);
+            self.context.VSSetShader(&self.vs, None);
+            self.context.PSSetShader(&self.ps, None);
+            self.context.VSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
+            self.context.PSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
+            self.context.PSSetSamplers(
+                0,
+                Some(&[Some(self.samp_point.clone()), Some(self.samp_linear.clone())]),
+            );
+            self.context.PSSetShaderResources(0, Some(&[Some(tile.srv)]));
+            self.context.Draw(4, 0);
+            self.context.PSSetShaderResources(0, Some(&[None]));
+            self.context.OMSetRenderTargets(None, None);
+
+            let stg_desc = D3D11_TEXTURE2D_DESC {
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                ..rt_desc
+            };
+            let mut stg = None;
+            self.device
+                .CreateTexture2D(&stg_desc, None, Some(&mut stg))
+                .map_err(|e| format!("HDR staging 失败: {e}"))?;
+            let stg = stg.ok_or("HDR staging 为空")?;
+            self.context.CopyResource(&stg, &rt_tex);
+
+            let mut rm = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context
+                .Map(&stg, 0, D3D11_MAP_READ, 0, Some(&mut rm))
+                .map_err(|e| format!("HDR readback 失败: {e}"))?;
+            let row_ptr = (rm.pData as *const u8).add((rm.RowPitch as usize) * 8) as *const u16;
+            let r_bits = *row_ptr.add(8 * 4);
+            self.context.Unmap(&stg, 0);
+
+            if r_bits <= 0x4400 {
+                return Err(format!("HDR scRGB 输出被错误截断: r_f16=0x{r_bits:04X}"));
+            }
+        }
+        Ok(())
     }
 
     /// Headless GPU self-test verifying Liquid Silk + Mipmap Pyramid + optical Liquid Glass HLSL execute cleanly.

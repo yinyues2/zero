@@ -44,6 +44,7 @@ pub enum Action {
     ReopenCurrent,
     ContextMenu,
     SetWallpaper,
+    PrintImage,
     DeleteFile,
     #[serde(alias = "toggle_maximize")]
     None,
@@ -438,6 +439,7 @@ impl Default for ZeroConfig {
         keyboard.insert("Ctrl+C".into(), Action::CopyImage);
         keyboard.insert("Ctrl+Shift+C".into(), Action::CopyPath);
         keyboard.insert("Ctrl+E".into(), Action::RevealInExplorer);
+        keyboard.insert("Ctrl+P".into(), Action::PrintImage);
         keyboard.insert("Delete".into(), Action::DeleteFile);
         keyboard.insert("Ctrl+O".into(), Action::OpenFile);
         keyboard.insert("Ctrl+Y".into(), Action::ReopenCurrent);

@@ -6,13 +6,24 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::HWND;
-use windows::Win32::System::Environment::SetCurrentDirectoryW;
-use windows::Win32::UI::Shell::{
-    SHFileOperationW, StrCmpLogicalW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
-    FO_DELETE, SHFILEOPSTRUCTW,
+use windows::core::{GUID, PCWSTR};
+use windows::Win32::Foundation::{HWND, POINTL};
+use windows::Win32::Storage::FileSystem::{
+    GetFileAttributesW, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+    FILE_ATTRIBUTE_RECALL_ON_OPEN, INVALID_FILE_ATTRIBUTES,
 };
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, IDataObject, CLSCTX_INPROC_SERVER,
+    COINIT_APARTMENTTHREADED,
+};
+use windows::Win32::System::Environment::SetCurrentDirectoryW;
+use windows::Win32::System::Ole::{IDropTarget, DROPEFFECT_COPY};
+use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
+use windows::Win32::UI::Shell::{
+    IShellItem, SHCreateItemFromParsingName, SHFileOperationW, ShellExecuteW, StrCmpLogicalW,
+    FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE, SHFILEOPSTRUCTW,
+};
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 use crate::config::SortOrder;
 
@@ -225,6 +236,90 @@ pub fn normalize_shell_path(path: &Path) -> PathBuf {
     }
 }
 
+/// Windows 11 `CLSID_PrintPhotosDropTarget` (`photowiz.dll`) — opens the native Windows 11
+/// "Print Pictures / 打印图片" wizard regardless of default app file associations.
+const CLSID_PRINT_PHOTOS_DROP_TARGET: GUID =
+    GUID::from_u128(0x60fd46de_f830_4894_a628_6fa81bc0190d);
+const BHID_DATA_OBJECT: GUID = GUID::from_u128(0xb8c0bd9f_ed24_455c_83e6_d5390c4fe8c4);
+
+/// Returns `true` when `path` is a cloud-only placeholder (OneDrive Files On-Demand, iCloud Drive
+/// for Windows, Dropbox Smart Sync, etc.) whose data is NOT yet resident on local disk.
+/// Background thumbnail / preview pre-warmers skip these files so scrolling never triggers
+/// surprise multi-GB cloud downloads!
+pub fn is_cloud_placeholder_file(path: &Path) -> bool {
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let attrs = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
+    if attrs == INVALID_FILE_ATTRIBUTES {
+        return false;
+    }
+    let cloud_mask =
+        FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0 | FILE_ATTRIBUTE_RECALL_ON_OPEN.0 | FILE_ATTRIBUTE_OFFLINE.0;
+    (attrs & cloud_mask) != 0
+}
+
+/// Launch the Windows 11 native "Print Pictures / 打印图片" wizard (`photowiz.dll`) for `path`
+/// on a dedicated STA thread so the viewer UI stays 100% responsive and never stalls.
+pub fn launch_win11_print_pictures(path: &Path) -> Result<(), String> {
+    let clean = normalize_shell_path(path);
+    if !clean.exists() {
+        return Err("file does not exist".to_string());
+    }
+    std::thread::spawn(move || {
+        let wide: Vec<u16> = clean
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let com_ok = hr.is_ok();
+            let mut invoked = false;
+            if let Ok(item) =
+                SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(wide.as_ptr()), None)
+            {
+                if let Ok(data_obj) = item.BindToHandler::<_, IDataObject>(None, &BHID_DATA_OBJECT)
+                {
+                    if let Ok(drop_target) = CoCreateInstance::<_, IDropTarget>(
+                        &CLSID_PRINT_PHOTOS_DROP_TARGET,
+                        None,
+                        CLSCTX_INPROC_SERVER,
+                    ) {
+                        let mut eff = DROPEFFECT_COPY;
+                        let pt = POINTL { x: 0, y: 0 };
+                        if drop_target
+                            .DragEnter(&data_obj, MODIFIERKEYS_FLAGS(0), pt, &mut eff)
+                            .is_ok()
+                        {
+                            eff = DROPEFFECT_COPY;
+                            if drop_target
+                                .Drop(&data_obj, MODIFIERKEYS_FLAGS(0), pt, &mut eff)
+                                .is_ok()
+                            {
+                                invoked = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !invoked {
+                let verb: Vec<u16> = "print\0".encode_utf16().collect();
+                let _ = ShellExecuteW(
+                    HWND::default(),
+                    PCWSTR(verb.as_ptr()),
+                    PCWSTR(wide.as_ptr()),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    SW_SHOWNORMAL,
+                );
+            }
+            if com_ok {
+                CoUninitialize();
+            }
+        }
+    });
+    Ok(())
+}
+
 /// Safely move a file to the Windows Recycle Bin (`FO_DELETE | FOF_ALLOWUNDO`) without
 /// confirmation dialogs or stealing window focus. Users can restore deleted photos anytime
 /// from the Windows Recycle Bin or Explorer `Ctrl+Z`.
@@ -277,5 +372,16 @@ mod tests {
             normalize_shell_path(Path::new(r"D:\Work\pic.webp")),
             PathBuf::from(r"D:\Work\pic.webp")
         );
+    }
+
+    #[test]
+    fn cloud_placeholder_returns_false_for_local_or_missing_files() {
+        assert!(!is_cloud_placeholder_file(Path::new(
+            r"C:\nonexistent_zero_cloud_test_file_12345.jpg"
+        )));
+        let tmp = std::env::temp_dir().join(format!("zero_local_attr_{}.bin", std::process::id()));
+        std::fs::write(&tmp, b"ok").unwrap();
+        assert!(!is_cloud_placeholder_file(&tmp));
+        let _ = std::fs::remove_file(&tmp);
     }
 }

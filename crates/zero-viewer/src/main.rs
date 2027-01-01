@@ -221,6 +221,7 @@ fn run_gpu_self_test(optional_image: Option<&std::path::Path>) -> i32 {
         rgba: src_rgba.clone(),
         delay_ms: 0,
         has_alpha: false,
+        hdr_rgba16f: None,
     };
     let Ok(readback) = r.render_offscreen_1to1(&frame) else {
         return 11;
@@ -243,6 +244,7 @@ fn run_gpu_self_test(optional_image: Option<&std::path::Path>) -> i32 {
         rgba: vec![128u8; (gw as usize) * (gh as usize) * 4],
         delay_ms: 0,
         has_alpha: false,
+        hdr_rgba16f: None,
     };
     if r.upload_frame(&giant, 0, false, false).is_err() {
         return 13;
@@ -252,9 +254,12 @@ fn run_gpu_self_test(optional_image: Option<&std::path::Path>) -> i32 {
         return 14;
     }
 
-    // Test C: Optical Liquid Glass HLSL pipeline (ambient + Gaussian frost + SDF refraction)
+    // Test C: Optical Liquid Glass HLSL pipeline + Windows 11 scRGB HDR 16-bit float pipeline
     if r.self_test_glass_shader().is_err() {
         return 17;
+    }
+    if r.self_test_hdr_shader().is_err() {
+        return 18;
     }
 
     if let Some(path) = optional_image {
